@@ -276,11 +276,11 @@ def test_chain_reaction_blocked_by_pillar() -> None:
 def test_zero_sum_loop_immunity_pbrs() -> None:
     """Force a player to pick up BLAST_UP then BLAST_DOWN 10 times in a row.
 
-    Hand-solved for gamma=0.995, Phi(blast+1) = 0.03: each pickup pays gamma*0.03 = 0.02985 and
-    each drop pays -0.03, so the undiscounted cycle sum is -0.00015 while the gamma-discounted
+    Hand-solved for gamma=0.997, Phi(blast+1) = 0.03: each pickup pays gamma*0.03 = 0.02991 and
+    each drop pays -0.03, so the undiscounted cycle sum is -0.00009 while the gamma-discounted
     sum, sum_t gamma^t F_t = gamma^T Phi_T - Phi_0 = 0, vanishes exactly.
     """
-    g = 0.995
+    g = 0.997
     state_prev = create_clean_game_state()
     tracker = RewardTracker(gamma=g)
     tracker.reset(state_prev)
@@ -298,7 +298,7 @@ def test_zero_sum_loop_immunity_pbrs() -> None:
             terminated=False,
             truncated=False,
         )
-        assert telemetry["player_0"]["pbrs_stats"] == pytest.approx(0.02985, abs=1e-12)
+        assert telemetry["player_0"]["pbrs_stats"] == pytest.approx(0.02991, abs=1e-12)
         shaping.append(telemetry["player_0"]["pbrs_stats"])
         state_prev = state_after_up
 
@@ -316,7 +316,7 @@ def test_zero_sum_loop_immunity_pbrs() -> None:
         shaping.append(telemetry["player_0"]["pbrs_stats"])
         state_prev = state_after_down
 
-    assert sum(shaping) == pytest.approx(-0.0015, abs=1e-12)
+    assert sum(shaping) == pytest.approx(-0.0009, abs=1e-12)
     discounted = sum(f * g ** t for t, f in enumerate(shaping))
     assert discounted == pytest.approx(0.0, abs=1e-12), (
         f"Discounted PBRS loop immunity violated! Cumulative reward after 10 loops: {discounted}"
@@ -602,10 +602,10 @@ def test_chain_reaction_blocked_by_brick_no_early_penetration() -> None:
 def test_shield_pbrs_zero_sum_cycle() -> None:
     """Verify shield pickup, active ticks, and expiration have a gamma-discounted PBRS sum of exactly 0.0.
 
-    Hand-solved for gamma=0.995, Phi(shield) = 0.05: pickup = 0.04975, each active tick = -0.00025,
+    Hand-solved for gamma=0.997, Phi(shield) = 0.05: pickup = 0.04985, each active tick = -0.00015,
     expiry = -0.05.
     """
-    g = 0.995
+    g = 0.997
     state_prev = create_clean_game_state()
     tracker = RewardTracker(gamma=g)
     tracker.reset(state_prev)
@@ -617,7 +617,7 @@ def test_shield_pbrs_zero_sum_cycle() -> None:
     state_shield.players[0].shield_timer = 100
     _, tel = tracker.step(state_prev, [(0, 0), (0, 0)], state_shield, False, False)
     shaping.append(tel["player_0"]["pbrs_stats"])
-    assert tel["player_0"]["pbrs_stats"] == pytest.approx(0.04975, abs=1e-12)
+    assert tel["player_0"]["pbrs_stats"] == pytest.approx(0.04985, abs=1e-12)
 
     # 2. 5 steps of shield countdown while active (timer > 0)
     curr_state = state_shield
@@ -626,7 +626,7 @@ def test_shield_pbrs_zero_sum_cycle() -> None:
         next_state.players[0].shield_timer = t
         _, tel = tracker.step(curr_state, [(0, 0), (0, 0)], next_state, False, False)
         shaping.append(tel["player_0"]["pbrs_stats"])
-        assert tel["player_0"]["pbrs_stats"] == pytest.approx(-0.00025, abs=1e-12)
+        assert tel["player_0"]["pbrs_stats"] == pytest.approx(-0.00015, abs=1e-12)
         curr_state = next_state
 
     # 3. Shield expires (timer = 0)
@@ -808,7 +808,7 @@ def test_pbrs_potential_is_zeroed_on_terminal_transition() -> None:
     initial_phi = compute_pbrs_potential(state_before.players[0])
     assert initial_phi == pytest.approx(0.29, abs=1e-12)
 
-    tracker = RewardTracker(gamma=0.995)
+    tracker = RewardTracker(gamma=0.997)
     tracker.reset(state_before)
 
     # Player 0 dies from opponent's flame
@@ -1015,9 +1015,9 @@ def test_double_ko_and_time_limit_are_zero_reward_draws(both_dead: bool, truncat
 
 
 def test_stat_pbrs_telescopes_to_zero_with_terminal_potential_zeroed() -> None:
-    """Hand-solved for gamma=0.995, BLAST_UP picked at t=0, terminal at t=3:
-    F = [0.995*0.03, (0.995-1)*0.03, (0.995-1)*0.03, -0.03]; sum_t gamma^t F_t = 0."""
-    g = 0.995
+    """Hand-solved for gamma=0.997, BLAST_UP picked at t=0, terminal at t=3:
+    F = [0.997*0.03, (0.997-1)*0.03, (0.997-1)*0.03, -0.03]; sum_t gamma^t F_t = 0."""
+    g = 0.997
     s0 = _pillars_only_state()
     tracker = RewardTracker(gamma=g)
     tracker.reset(s0)
@@ -1029,7 +1029,7 @@ def test_stat_pbrs_telescopes_to_zero_with_terminal_potential_zeroed() -> None:
     for before, after, term in ((s0, s1, False), (s1, s2, False), (s2, s3, False), (s3, s4, True)):
         _, tel = tracker.step(before, [(0, 0), (0, 0)], after, term, False)
         F.append(tel["player_0"]["pbrs_stats"])
-    assert F == pytest.approx([0.02985, -0.00015, -0.00015, -0.03], abs=1e-12)
+    assert F == pytest.approx([0.02991, -0.00009, -0.00009, -0.03], abs=1e-12)
     assert sum(f * g ** t for t, f in enumerate(F)) == pytest.approx(0.0, abs=1e-12)
 
 
@@ -1037,7 +1037,7 @@ def test_debuff_pickup_is_negative_shaping() -> None:
     """(guard)"""
     s0 = _pillars_only_state()
     s0.players[0].blast_radius = 2
-    tracker = RewardTracker(gamma=0.995)
+    tracker = RewardTracker(gamma=0.997)
     tracker.reset(s0)
     s1 = s0.clone(); s1.players[0].blast_radius = 1
     _, tel = tracker.step(s0, [(0, 0), (0, 0)], s1, False, False)

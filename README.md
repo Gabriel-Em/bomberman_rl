@@ -215,7 +215,7 @@ python archive.py
 This:
 1. Moves all generated `.pt` models and `.npz` replays into a timestamped folder in `./archives/archive_YYYYMMDD_HHMMSS/`.
 2. Creates a compressed `archive_YYYYMMDD_HHMMSS.tar.gz` archive.
-3. Keeps baseline sample fixtures (`test_match.npz` and `.gitkeep`) intact in `./replays` and `./checkpoints`.
+3. Keeps the `.gitkeep` placeholders intact in `./replays` and `./checkpoints`.
 4. Leaves the archive directory untracked by Git (enforced via `.gitignore`).
 
 You can also archive automatically before starting a new training session:
@@ -260,13 +260,13 @@ python replay.py --list
 Or view a specific replay trajectory:
 
 ```bash
-python replay.py ./replays/test_match.npz
+python replay.py ./tests/fixtures/test_match.npz
 ```
 
 You can also use the full module interface with custom options:
 
 ```bash
-python -m bomberman_rl.visualizer.play_interactive --mode replay --replay ./replays/test_match.npz
+python -m bomberman_rl.visualizer.play_interactive --mode replay --replay ./tests/fixtures/test_match.npz
 ```
 
 ### Live Agent vs Agent

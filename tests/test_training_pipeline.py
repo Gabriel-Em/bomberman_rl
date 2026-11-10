@@ -435,8 +435,6 @@ def test_archive_training_data() -> None:
 
         # Create mock replays
         open(os.path.join(replays_dir, ".gitkeep"), "w").close()
-        with open(os.path.join(replays_dir, "test_match.npz"), "w") as f:
-            f.write("fixture sample")
         with open(os.path.join(replays_dir, "gen_0000_showcase.npz"), "w") as f:
             f.write("mock replay")
 
@@ -458,9 +456,9 @@ def test_archive_training_data() -> None:
         remaining_ckpts = os.listdir(ckpt_dir)
         assert remaining_ckpts == [".gitkeep"]
 
-        # Replays directory must only retain .gitkeep and test_match.npz
+        # Replays directory must only retain .gitkeep
         remaining_replays = sorted(os.listdir(replays_dir))
-        assert remaining_replays == [".gitkeep", "test_match.npz"]
+        assert remaining_replays == [".gitkeep"]
 
         # Verify archive dir contents
         archived_ckpts = sorted(os.listdir(os.path.join(res["archive_dir"], "checkpoints")))
@@ -503,10 +501,8 @@ def test_clean_training_data() -> None:
         with open(os.path.join(ckpt_dir, "checkpoint_gen_0001.pt"), "w") as f:
             f.write("mock weights 1")
 
-        # Create mock replay files and test fixture
+        # Create mock replay files
         open(os.path.join(replays_dir, ".gitkeep"), "w").close()
-        with open(os.path.join(replays_dir, "test_match.npz"), "w") as f:
-            f.write("fixture sample")
         with open(os.path.join(replays_dir, "gen_0000_showcase.npz"), "w") as f:
             f.write("mock replay")
         with open(os.path.join(replays_dir, "gen_0010_showcase.npz"), "w") as f:
@@ -522,8 +518,8 @@ def test_clean_training_data() -> None:
         # Checkpoints directory must only retain .gitkeep
         assert os.listdir(ckpt_dir) == [".gitkeep"]
 
-        # Replays directory must only retain .gitkeep and test_match.npz
-        assert sorted(os.listdir(replays_dir)) == [".gitkeep", "test_match.npz"]
+        # Replays directory must only retain .gitkeep
+        assert os.listdir(replays_dir) == [".gitkeep"]
 
         # Calling clean again on already clean directories should report cleaned=False
         res_empty = clean_training_data(checkpoint_dir=ckpt_dir, replays_dir=replays_dir)
@@ -1194,8 +1190,8 @@ def test_gamma_is_plumbed_from_trainer_to_reward_tracker(tmp_path) -> None:
 @pytest.mark.parametrize(
     "max_ticks, start_tick, expected_final_shaping",
     [
-        # Shortened (curriculum) horizon: artificial truncation, Phi continues -> F = (0.995 - 1) * 0.03.
-        (5, 0, -0.00015),
+        # Shortened (curriculum) horizon: artificial truncation, Phi continues -> F = (0.997 - 1) * 0.03.
+        (5, 0, -0.00009),
         # Full MAX_TICKS horizon: genuine draw, Phi is zeroed -> F = -0.03.
         (MAX_TICKS, MAX_TICKS - 1, -0.03),
     ],
@@ -1203,7 +1199,7 @@ def test_gamma_is_plumbed_from_trainer_to_reward_tracker(tmp_path) -> None:
 def test_only_genuine_truncation_is_a_terminal_transition_for_rewards(
     max_ticks: int, start_tick: int, expected_final_shaping: float
 ) -> None:
-    env = BombermanMatchEnv(seed=3, max_episode_ticks=max_ticks, gamma=0.995)
+    env = BombermanMatchEnv(seed=3, max_episode_ticks=max_ticks, gamma=0.997)
     env.reset(seed=3)
     env.opponent_type = "latest"
     env.env.state.players[0].blast_radius = 2  # Phi = 0.03 held for the whole episode
@@ -1265,9 +1261,9 @@ def test_bomb_logit_gradient_is_not_blocked() -> None:
     assert net.bomb_head.bias.grad[1].item() == pytest.approx(4.0, rel=1e-6)
 
 
-@pytest.mark.parametrize("gen, expected", [(-5, 0.5), (0, 0.5), (50, 0.25), (99, 0.005), (100, 0.0), (10_000, 0.0)])
+@pytest.mark.parametrize("gen, expected", [(-5, 0.5), (0, 0.5), (50, 0.375), (100, 0.25), (199, 0.0025), (200, 0.0), (10_000, 0.0)])
 def test_escape_guidance_schedule(gen: int, expected: float) -> None:
-    """Contract: escape guidance anneals linearly 0.5 -> 0.0 over generations 0..100 and is clamped outside."""
+    """Contract: escape guidance anneals linearly 0.5 -> 0.0 over generations 0..200 and is clamped outside."""
     assert escape_guidance_prob_for_generation(gen) == pytest.approx(expected, abs=1e-12)
 
 
@@ -1295,7 +1291,7 @@ def test_action_filter_does_not_touch_global_numpy_rng() -> None:
 
 def test_artificial_truncation_bootstraps_from_final_state_value(tmp_path) -> None:
     """Contract: with max_episode_ticks=5 the 5th step truncates; with a constant critic (0.5) the stored reward
-    is r + gamma*0.5 = 0.995*0.5 and the transition is terminal for GAE."""
+    is r + gamma*0.5 = 0.997*0.5 and the transition is terminal for GAE."""
     trainer = PPOTrainer(num_envs=1, rollout_steps=8, max_episode_ticks=5, use_async=False, seed=0,
                          checkpoint_dir=str(tmp_path / "ck"), replays_dir=str(tmp_path / "rp"))
     with torch.no_grad():
@@ -1303,7 +1299,7 @@ def test_artificial_truncation_bootstraps_from_final_state_value(tmp_path) -> No
         trainer.policy.critic_head.bias.fill_(0.5)
     trainer.train_generation(0)
     assert bool(trainer.buf_dones[4, 0]) and not bool(trainer.buf_truncated[4, 0])
-    assert trainer.buf_rewards[4, 0].item() == pytest.approx(0.995 * 0.5, abs=1e-6)
+    assert trainer.buf_rewards[4, 0].item() == pytest.approx(0.997 * 0.5, abs=1e-6)
     trainer.close()
 
 
@@ -1320,7 +1316,7 @@ def test_resume_restores_schedule_and_optimizer_without_hidden_state(tmp_path) -
     step_after = max(float(s["step"]) for s in t2.optimizer.state_dict()["state"].values())
     assert step_after == step_before
     t2.train_generation(1)
-    assert t2.vec_env.envs[0].action_filter.escape_guidance_prob == pytest.approx(0.495)
+    assert t2.vec_env.envs[0].action_filter.escape_guidance_prob == pytest.approx(0.4975)
     assert all(e.env.max_ticks == MAX_TICKS for e in t2.vec_env.envs)
     t2.close()
 

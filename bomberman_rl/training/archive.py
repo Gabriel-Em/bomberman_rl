@@ -13,7 +13,7 @@ def archive_training_data(
     replays_dir: str = "./replays",
     archive_dir: str = "./archives",
     timestamp: str | None = None,
-    keep_samples: tuple[str, ...] = ("test_match.npz", ".gitkeep"),
+    keep_samples: tuple[str, ...] = (".gitkeep",),
     create_compressed: bool = True,
 ) -> dict[str, Any]:
     """Archive training snapshots and recorded showcase replays.
@@ -103,7 +103,7 @@ def archive_training_data(
 def clean_training_data(
     checkpoint_dir: str = "./checkpoints",
     replays_dir: str = "./replays",
-    keep_samples: tuple[str, ...] = ("test_match.npz", ".gitkeep"),
+    keep_samples: tuple[str, ...] = (".gitkeep",),
 ) -> dict[str, Any]:
     """Remove training checkpoints and showcase replays to prepare clean directories for a fresh run.
 

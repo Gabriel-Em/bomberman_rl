@@ -8,7 +8,7 @@ Usage:
     python -m bomberman_rl.visualizer.play_interactive --mode agent_vs_agent
 
     # Inspect a recorded replay file:
-    python -m bomberman_rl.visualizer.play_interactive --mode replay --replay ./replays/test_match.npz
+    python -m bomberman_rl.visualizer.play_interactive --mode replay --replay ./tests/fixtures/test_match.npz
 
     # Record live match:
     python -m bomberman_rl.visualizer.play_interactive --mode agent_vs_agent --record ./replays/live_match.npz
@@ -17,6 +17,7 @@ Usage:
 from __future__ import annotations
 import argparse
 import os
+import re
 import sys
 import time
 from typing import Any
@@ -208,6 +209,26 @@ class HeuristicAgent:
         return (chosen_m, chosen_b), full_probs, v
 
 
+def build_replay_title(replay_path: str, metadata: dict[str, Any]) -> str:
+    """Window title naming the replayed match (generation) and its interest score."""
+    parts = ["Bomberman MARL - REPLAY"]
+    gen = metadata.get("generation")
+    name = os.path.basename(replay_path)
+    if gen is None:
+        m = re.match(r"gen_(\d+)", name)
+        gen = int(m.group(1)) if m else None
+    if gen is not None:
+        parts.append(f"Match (Gen) {int(gen)}")
+    m = re.search(r"score_(\d+(?:\.\d+)?)", name)
+    if m:
+        parts.append(f"Score {float(m.group(1)):.1f}")
+    else:
+        m = re.search(r"sample_([A-Za-z0-9_]+)\.npz$", name)
+        if m:
+            parts.append(f"Sample: {m.group(1)}")
+    return " | ".join(parts)
+
+
 def run_interactive(
     mode: str = "agent_vs_agent",
     replay_path: str | None = None,
@@ -239,6 +260,9 @@ def run_interactive(
         if total_frames == 0:
             print("Replay contains zero frames.")
             return
+
+        if not headless:
+            pygame.display.set_caption(build_replay_title(replay_path, episode.metadata))
 
         curr_frame_idx = 0
         running = True

@@ -46,11 +46,11 @@ from bomberman_rl.training.archive import clean_training_data
 
 
 ESCAPE_GUIDANCE_INITIAL_PROB: float = 0.5
-ESCAPE_GUIDANCE_ANNEAL_GENERATIONS: int = 100
+ESCAPE_GUIDANCE_ANNEAL_GENERATIONS: int = 200
 
 
 def escape_guidance_prob_for_generation(generation: int) -> float:
-    """Linearly anneal escape-guidance masking from 0.5 at gen 0 to 0.0 at gen 100."""
+    """Linearly anneal escape-guidance masking from 0.5 at gen 0 to 0.0 at gen 200."""
     progress = min(1.0, max(0.0, generation / ESCAPE_GUIDANCE_ANNEAL_GENERATIONS))
     return ESCAPE_GUIDANCE_INITIAL_PROB * (1.0 - progress)
 
@@ -98,8 +98,8 @@ class PPOTrainer:
         gae_lambda: float = 0.95,
         clip_ratio: float = 0.2,
         value_loss_coef: float = 0.5,
-        entropy_coef: float = 0.01,
-        entropy_coef_move: float = 0.002,
+        entropy_coef: float = 0.05,
+        entropy_coef_move: float = 0.01,
         entropy_coef_bomb: float = 0.01,
         max_grad_norm: float = 0.5,
         num_epochs: int = 4,

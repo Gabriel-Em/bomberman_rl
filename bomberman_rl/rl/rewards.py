@@ -23,7 +23,7 @@ import numpy as np
 from bomberman_rl.engine.config import BASE_PLAYER_SPEED, SPEED_UP_INCREMENT, TileType
 from bomberman_rl.engine.state import GameState, PlayerState
 
-DEFAULT_GAMMA: float = 0.995
+DEFAULT_GAMMA: float = 0.997
 
 WEIGHT_BLAST: float = 0.03
 WEIGHT_BOMBS: float = 0.03

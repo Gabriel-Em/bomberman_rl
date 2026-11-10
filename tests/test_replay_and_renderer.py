@@ -915,10 +915,52 @@ def test_current_width_replays_load_unchanged(tmp_path) -> None:
 
 def test_tracked_legacy_fixture_loads() -> None:
     """The checked-in old-format fixture replay loads at the current reward width."""
-    path = os.path.join(os.path.dirname(__file__), "..", "replays", "test_match.npz")
-    if not os.path.isfile(path):
-        pytest.skip("fixture not present")
+    path = os.path.join(os.path.dirname(__file__), "fixtures", "test_match.npz")
     ep = ReplayEpisode.load(path)
     assert len(ep) == 200
     assert ep.rewards_p0.shape[1] == len(REWARD_COMPONENT_NAMES)
     assert ep.cumulative_rewards_p1.shape[1] == len(REWARD_COMPONENT_NAMES)
+
+
+def test_replay_title_includes_generation_and_score():
+    from bomberman_rl.visualizer.play_interactive import build_replay_title
+
+    assert (
+        build_replay_title("replays/gen_0012_score_34.5.npz", {"generation": 12})
+        == "Bomberman MARL - REPLAY | Match (Gen) 12 | Score 34.5"
+    )
+    assert (
+        build_replay_title("replays/gen_0007_sample_win_p0.npz", {})
+        == "Bomberman MARL - REPLAY | Match (Gen) 7 | Sample: win_p0"
+    )
+    assert build_replay_title("x.npz", {}) == "Bomberman MARL - REPLAY"
+
+
+def test_policy_arrows_follow_recorded_probabilities():
+    import os
+    os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
+    import numpy as np
+    from bomberman_rl.engine.state import GameState
+    from bomberman_rl.visualizer.renderer import Renderer, COLOR_P0_CYAN
+
+    r = Renderer(headless=True)
+    state = GameState.create_initial(1)
+    p = state.players[0]
+    cx = int((p.c + 1.0) * r.TILE_SIZE) + r.TILE_SIZE // 2
+    cy = int((p.r + 1.0) * r.TILE_SIZE) + r.TILE_SIZE // 2
+
+    def render(probs):
+        surf = r.screen.copy()
+        surf.fill((0, 0, 0))
+        r._render_policy_arrows(surf, state, {"action_probs_p0": np.array(probs + [0.5, 0.5])})
+        return surf
+
+    right = render([0.0, 0.0, 0.0, 0.0, 1.0])
+    left = render([0.0, 0.0, 0.0, 1.0, 0.0])
+    assert tuple(right.get_at((cx + 20, cy)))[:3] == COLOR_P0_CYAN[:3]
+    assert tuple(right.get_at((cx - 20, cy)))[:3] == (0, 0, 0)
+    assert tuple(left.get_at((cx - 20, cy)))[:3] == COLOR_P0_CYAN[:3]
+    # No telemetry -> nothing drawn
+    blank = r.screen.copy(); blank.fill((0, 0, 0))
+    r._render_policy_arrows(blank, state, None)
+    assert tuple(blank.get_at((cx + 20, cy)))[:3] == (0, 0, 0)

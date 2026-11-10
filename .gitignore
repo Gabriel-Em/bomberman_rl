@@ -229,7 +229,6 @@ __marimo__/
 checkpoints/*
 !checkpoints/.gitkeep
 replays/*.npz
-!replays/test_match.npz
 !replays/.gitkeep
 
 # Training Archives

@@ -262,6 +262,7 @@ class Renderer:
         state: GameState,
         prev_state: GameState | None = None,
         interp_alpha: float = 1.0,
+        telemetry: dict[str, Any] | None = None,
     ) -> None:
         # Detect new brick destructions for particle spawning
         if self._prev_grid_state is not None:
@@ -341,7 +342,7 @@ class Renderer:
 
         # 8. Spatial Value Gradient Policy Arrow Overlay
         if self.overlay_policy_arrow:
-            self._render_policy_arrows(surface, state)
+            self._render_policy_arrows(surface, state, telemetry)
 
         # 9. Crumbling debris particles
         self.render_particles(surface)
@@ -507,29 +508,44 @@ class Renderer:
                         self._overlay_surf.fill((*col, alpha))
                         surface.blit(self._overlay_surf, (px, py))
 
-    def _render_policy_arrows(self, surface: pygame.Surface, state: GameState) -> None:
-        """Draw spatial value gradient arrow from each player toward best local move."""
-        move_vecs = {
-            MoveAction.UP: (0, -1),
-            MoveAction.DOWN: (0, 1),
-            MoveAction.LEFT: (-1, 0),
-            MoveAction.RIGHT: (1, 0),
-        }
+    def _render_policy_arrows(
+        self,
+        surface: pygame.Surface,
+        state: GameState,
+        telemetry: dict[str, Any] | None = None,
+    ) -> None:
+        """Draw each living player's move distribution as arrows from its tile.
+
+        One arrow per direction with length proportional to the policy probability;
+        the most likely move is drawn bright with a gold tip. A ring means NOOP is
+        the most likely move. Nothing is drawn without recorded action probabilities.
+        """
+        if not telemetry:
+            return
+        # Index order matches the telemetry bars: NOOP, UP, DOWN, LEFT, RIGHT
+        dirs = ((0, -1), (0, 1), (-1, 0), (1, 0))
+        max_len = 40.0
         for p in state.players:
             if not p.alive:
                 continue
-            cx = int((p.c + 1.0) * self.TILE_SIZE)
-            cy = int((p.r + 1.0) * self.TILE_SIZE)
+            probs = telemetry.get(f"action_probs_p{p.id}")
+            if probs is None or len(probs) < 5:
+                continue
+            move_p = np.asarray(probs[:5], dtype=np.float64)
+            best = int(np.argmax(move_p))
+            cx = int((p.c + 1.0) * self.TILE_SIZE) + self.TILE_SIZE // 2
+            cy = int((p.r + 1.0) * self.TILE_SIZE) + self.TILE_SIZE // 2
             col = COLOR_P0_CYAN if p.id == 0 else COLOR_P1_RED
-
-            # Arrow pointing toward center or open tile
-            arrow_len = 24
-            dr = -1 if p.r > 4.5 else 1
-            dc = -1 if p.c > 4.5 else 1
-            ex = cx + int(dc * arrow_len)
-            ey = cy + int(dr * arrow_len)
-            pygame.draw.line(surface, col, (cx, cy), (ex, ey), 3)
-            pygame.draw.circle(surface, COLOR_GOLD, (ex, ey), 4)
+            for i, (dx, dy) in enumerate(dirs, start=1):
+                length = int(max_len * float(move_p[i]))
+                if length < 3:
+                    continue
+                ex, ey = cx + dx * length, cy + dy * length
+                is_best = i == best
+                pygame.draw.line(surface, col, (cx, cy), (ex, ey), 4 if is_best else 2)
+                pygame.draw.circle(surface, COLOR_GOLD if is_best else col, (ex, ey), 5 if is_best else 3)
+            if best == 0:
+                pygame.draw.circle(surface, COLOR_GOLD, (cx, cy), int(8 + 14 * float(move_p[0])), 2)
 
     # --- Right Panel: Telemetry & Neural Inspector ---
     def render_right_panel(
@@ -757,13 +773,12 @@ class Renderer:
         w_l = cum_rew.get("win", 0.0) + cum_rew.get("loss", 0.0) + cum_rew.get("draw", 0.0)
         brk = cum_rew.get("brick_destruction", 0.0)
         pbr = cum_rew.get("pbrs_stats", 0.0)
-        con = cum_rew.get("connectivity", 0.0)
 
         step_tot = rew.get("total", 0.0)
 
         r_y = bomb_y + 36
         r_line1 = f"Reward: {tot:+.3f} (Step: {step_tot:+.3f}) | Terminal: {w_l:+.2f}"
-        r_line2 = f"Bricks: {brk:+.3f} | PBRS: {pbr:+.3f} | Conn: {con:+.3f}"
+        r_line2 = f"Bricks: {brk:+.3f} | PBRS: {pbr:+.3f}"
         lbl_r1 = self.font_sm.render(r_line1, True, COLOR_TEXT_PRIMARY)
         lbl_r2 = self.font_sm.render(r_line2, True, COLOR_TEXT_MUTED)
         surface.blit(lbl_r1, (x, r_y))
@@ -1055,7 +1070,7 @@ class Renderer:
         self.screen.fill(COLOR_BG)
 
         # Arena
-        self.render_arena(self.screen, state, prev_state, interp_alpha)
+        self.render_arena(self.screen, state, prev_state, interp_alpha, telemetry)
 
         # Right Panel Diagnostics
         self.render_right_panel(self.screen, state, telemetry)
