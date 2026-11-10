@@ -23,8 +23,6 @@ from bomberman_rl.rl.rewards import (
 )
 from bomberman_rl.rl.action_filter import (
     SafetyActionFilter,
-    ActionFilter,
-    is_cul_de_sac,
     is_bomb_placement_safe,
 )
 
@@ -47,7 +45,5 @@ __all__ = [
     "TERMINAL_DRAW",
     "REWARD_COMPONENTS",
     "SafetyActionFilter",
-    "ActionFilter",
-    "is_cul_de_sac",
     "is_bomb_placement_safe",
 ]

@@ -57,7 +57,9 @@ class HeuristicOpponent:
 
     def __init__(self, seed: int | None = None) -> None:
         self.rng = np.random.RandomState(seed)
-        self.action_filter = SafetyActionFilter(enabled=True, safety_filter_prob=1.0)
+        self.action_filter = SafetyActionFilter(
+            enabled=True, escape_guidance_prob=1.0, rng=np.random.default_rng(seed)
+        )
 
     def act(self, state: GameState, player_id: int = 1) -> tuple[int, int]:
         player = state.players[player_id]
@@ -172,8 +174,7 @@ class BombermanMatchEnv:
     def __init__(
         self,
         seed: int | None = None,
-        self_damage_scale: float = 0.25,
-        safety_filter_prob: float = 1.0,
+        escape_guidance_prob: float = 0.0,
         checkpoint_dir: str = "./checkpoints",
         max_episode_ticks: int = MAX_TICKS,
         gamma: float = DEFAULT_GAMMA,
@@ -183,12 +184,12 @@ class BombermanMatchEnv:
         self.env = BombermanEnv(seed=seed, max_ticks=max_episode_ticks)
         self.obs_builder = ObservationBuilder(scalar_dim=DEFAULT_SCALAR_DIM)
         self.reward_tracker = RewardTracker(gamma=gamma)
-        self.action_filter = SafetyActionFilter(enabled=True, safety_filter_prob=safety_filter_prob)
+        self.action_filter = SafetyActionFilter(
+            enabled=True, escape_guidance_prob=escape_guidance_prob, rng=np.random.default_rng(seed)
+        )
         self.heuristic = HeuristicOpponent(seed=seed)
         self.checkpoint_dir = checkpoint_dir
 
-        self.self_damage_scale = self_damage_scale
-        self.safety_filter_prob = safety_filter_prob
         self.past_checkpoint_paths: list[str] = []
         self.opponent_type = "latest"  # "latest", "checkpoint", or "heuristic"
         self.opponent_checkpoint_path: str | None = None
@@ -197,21 +198,9 @@ class BombermanMatchEnv:
         # Telemetry tracking for current match
         self._match_stats = MatchStats()
 
-    def set_curriculum(
-        self,
-        self_damage_scale: float,
-        safety_filter_prob: float,
-        max_episode_ticks: int | None = None,
-        escape_guidance_prob: float | None = None,
-    ) -> None:
-        self.self_damage_scale = float(self_damage_scale)
-        self.safety_filter_prob = float(safety_filter_prob)
-        self.action_filter.placement_filter_prob = self.safety_filter_prob
-        if escape_guidance_prob is not None:
-            self.action_filter.escape_guidance_prob = float(escape_guidance_prob)
-        if max_episode_ticks is not None:
-            self.max_episode_ticks = int(max_episode_ticks)
-            self.env.max_ticks = int(max_episode_ticks)
+    def set_escape_guidance(self, prob: float) -> None:
+        """Set the probability that threat-escape movement masking is applied on a given tick."""
+        self.action_filter.escape_guidance_prob = float(np.clip(prob, 0.0, 1.0))
 
     def set_opponent_pool(self, past_checkpoint_paths: list[str] | None) -> None:
         """Update candidate checkpoint pool for subsequent opponent matchmaking."""
@@ -354,6 +343,7 @@ class BombermanMatchEnv:
         done = terminated or truncated
         match_stats_record = None
         final_state = None
+        final_0 = final_1 = None
 
         if done:
             # Determine winner and suicide
@@ -387,6 +377,9 @@ class BombermanMatchEnv:
             match_stats_record = MatchStats(**self._match_stats.__dict__)
             final_state = self.env.state.clone()
 
+            if bool(env_info.get("truncated", False)):
+                final_0, final_1 = self.obs_builder.build_both(self.env.state, copy=True)
+
             # Auto-reset environment for the next match
             self.env.reset()
             self.reward_tracker.reset(self.env.state)
@@ -408,6 +401,8 @@ class BombermanMatchEnv:
             "tick": self.env.state.tick,
             "state_before": state_before,
             "final_state": final_state,
+            "final_obs_0": final_0,
+            "final_obs_1": final_1,
             "step_rewards_p0": step_tel["player_0"],
             "step_rewards_p1": step_tel["player_1"],
             "action_0": action_p0,
@@ -424,8 +419,7 @@ class SyncVectorEnv:
         self,
         num_envs: int = 4,
         seed: int | None = 42,
-        self_damage_scale: float = 0.25,
-        safety_filter_prob: float = 1.0,
+        escape_guidance_prob: float = 0.0,
         max_episode_ticks: int = MAX_TICKS,
         gamma: float = DEFAULT_GAMMA,
     ) -> None:
@@ -433,23 +427,16 @@ class SyncVectorEnv:
         self.envs = [
             BombermanMatchEnv(
                 seed=None if seed is None else seed + i,
-                self_damage_scale=self_damage_scale,
-                safety_filter_prob=safety_filter_prob,
+                escape_guidance_prob=escape_guidance_prob,
                 max_episode_ticks=max_episode_ticks,
                 gamma=gamma,
             )
             for i in range(num_envs)
         ]
 
-    def set_curriculum(
-        self,
-        self_damage_scale: float,
-        safety_filter_prob: float,
-        max_episode_ticks: int | None = None,
-        escape_guidance_prob: float | None = None,
-    ) -> None:
+    def set_escape_guidance(self, prob: float) -> None:
         for env in self.envs:
-            env.set_curriculum(self_damage_scale, safety_filter_prob, max_episode_ticks, escape_guidance_prob)
+            env.set_escape_guidance(prob)
 
     def set_opponent_pool(self, past_checkpoint_paths: list[str] | None) -> None:
         for env in self.envs:
@@ -581,15 +568,13 @@ class SyncVectorEnv:
 def _worker_fn(
     pipe: mp.connection.Connection,
     seed: int | None,
-    self_damage_scale: float,
-    safety_filter_prob: float,
+    escape_guidance_prob: float,
     max_episode_ticks: int = MAX_TICKS,
     gamma: float = DEFAULT_GAMMA,
 ) -> None:
     env = BombermanMatchEnv(
         seed=seed,
-        self_damage_scale=self_damage_scale,
-        safety_filter_prob=safety_filter_prob,
+        escape_guidance_prob=escape_guidance_prob,
         max_episode_ticks=max_episode_ticks,
         gamma=gamma,
     )
@@ -607,16 +592,8 @@ def _worker_fn(
             act_0, act_1 = data
             result = env.step(act_0, act_1)
             pipe.send(result)
-        elif cmd == "set_curriculum":
-            if len(data) == 4:
-                scale, prob, max_ticks, esc_prob = data
-                env.set_curriculum(scale, prob, max_ticks, esc_prob)
-            elif len(data) == 3:
-                scale, prob, max_ticks = data
-                env.set_curriculum(scale, prob, max_ticks)
-            else:
-                scale, prob = data
-                env.set_curriculum(scale, prob)
+        elif cmd == "set_escape_guidance":
+            env.set_escape_guidance(data)
             pipe.send(True)
         elif cmd == "set_opponent_pool":
             env.set_opponent_pool(data)
@@ -633,8 +610,7 @@ class AsyncVectorEnv:
         self,
         num_envs: int = 4,
         seed: int | None = 42,
-        self_damage_scale: float = 0.25,
-        safety_filter_prob: float = 1.0,
+        escape_guidance_prob: float = 0.0,
         max_episode_ticks: int = MAX_TICKS,
         gamma: float = DEFAULT_GAMMA,
     ) -> None:
@@ -650,7 +626,7 @@ class AsyncVectorEnv:
             w_seed = None if seed is None else seed + i
             proc = ctx.Process(
                 target=_worker_fn,
-                args=(child_pipe, w_seed, self_damage_scale, safety_filter_prob, max_episode_ticks, gamma),
+                args=(child_pipe, w_seed, escape_guidance_prob, max_episode_ticks, gamma),
                 daemon=True,
             )
             proc.start()
@@ -658,16 +634,9 @@ class AsyncVectorEnv:
             self.pipes.append(parent_pipe)
             self.workers.append(proc)
 
-    def set_curriculum(
-        self,
-        self_damage_scale: float,
-        safety_filter_prob: float,
-        max_episode_ticks: int | None = None,
-        escape_guidance_prob: float | None = None,
-    ) -> None:
-        msg = ("set_curriculum", (self_damage_scale, safety_filter_prob, max_episode_ticks, escape_guidance_prob))
+    def set_escape_guidance(self, prob: float) -> None:
         for pipe in self.pipes:
-            pipe.send(msg)
+            pipe.send(("set_escape_guidance", prob))
         for pipe in self.pipes:
             pipe.recv()
 

@@ -233,76 +233,18 @@ def is_bomb_placement_safe(
     return False
 
 
-def is_cul_de_sac(
-    state: GameState,
-    player_id: int,
-    max_ticks: int = 60,
-) -> bool:
-    """Check if placing a bomb at player's current tile is an unsafe cul-de-sac self-trap."""
-    return not is_bomb_placement_safe(state, player_id)
-
-
 class SafetyActionFilter:
     """Computes valid action masks to eliminate trivial 1-tick suicide actions and syntax violations."""
 
     def __init__(
         self,
-        active_prob: float = 1.0,
         enabled: bool = True,
-        safety_filter_prob: float | None = None,
-        placement_filter_prob: float | None = None,
-        escape_guidance_prob: float | None = None,
-        threat_escape_filter_prob: float | None = None,
-        bomb_placement_filter_prob: float | None = None,
+        escape_guidance_prob: float = 0.0,
+        rng: np.random.Generator | None = None,
     ) -> None:
-        self.active_prob = float(np.clip(active_prob, 0.0, 1.0))
         self.enabled = enabled
-
-        # Placement filter probability (defaults to 1.0)
-        p_prob = 1.0
-        if bomb_placement_filter_prob is not None:
-            p_prob = bomb_placement_filter_prob
-        elif placement_filter_prob is not None:
-            p_prob = placement_filter_prob
-        elif safety_filter_prob is not None:
-            p_prob = safety_filter_prob
-        self.placement_filter_prob = float(np.clip(p_prob, 0.0, 1.0))
-
-        # Threat escape guidance probability (defaults to 0.5)
-        e_prob = 0.5
-        if threat_escape_filter_prob is not None:
-            e_prob = threat_escape_filter_prob
-        elif escape_guidance_prob is not None:
-            e_prob = escape_guidance_prob
-        elif safety_filter_prob is not None:
-            e_prob = safety_filter_prob
-        self.escape_guidance_prob = float(np.clip(e_prob, 0.0, 1.0))
-
-    @property
-    def safety_filter_prob(self) -> float:
-        return self.placement_filter_prob
-
-    @safety_filter_prob.setter
-    def safety_filter_prob(self, val: float) -> None:
-        v = float(np.clip(val, 0.0, 1.0))
-        self.placement_filter_prob = v
-        self.escape_guidance_prob = v
-
-    @property
-    def bomb_placement_filter_prob(self) -> float:
-        return self.placement_filter_prob
-
-    @bomb_placement_filter_prob.setter
-    def bomb_placement_filter_prob(self, val: float) -> None:
-        self.placement_filter_prob = float(np.clip(val, 0.0, 1.0))
-
-    @property
-    def threat_escape_filter_prob(self) -> float:
-        return self.escape_guidance_prob
-
-    @threat_escape_filter_prob.setter
-    def threat_escape_filter_prob(self, val: float) -> None:
-        self.escape_guidance_prob = float(np.clip(val, 0.0, 1.0))
+        self.escape_guidance_prob = float(np.clip(escape_guidance_prob, 0.0, 1.0))
+        self.rng = rng if rng is not None else np.random.default_rng()
 
     def get_action_mask(
         self,
@@ -340,11 +282,8 @@ class SafetyActionFilter:
             if state.flame_timer[cur_tr, cur_tc] > 0:
                 bomb_mask[BombAction.PLACE_BOMB] = False
 
-        # Check movement filter bypass: shielded immunity or stochastic active_prob
-        skip_move_filter = (
-            player.shield_timer > 0
-            or (self.active_prob < 1.0 and np.random.random() > self.active_prob)
-        )
+        # Shielded players are immune to flames, so movement filtering is skipped
+        skip_move_filter = player.shield_timer > 0
 
         if not skip_move_filter:
             # Check lethal flame risk for each move action
@@ -410,7 +349,7 @@ class SafetyActionFilter:
                 in_threat = (danger_map[cur_tr, cur_tc] > 0.0 or is_tile_threatened(state, cur_tr, cur_tc))
                 trigger_curriculum = (
                     self.escape_guidance_prob >= 1.0
-                    or (self.escape_guidance_prob > 0.0 and np.random.random() < self.escape_guidance_prob)
+                    or (self.escape_guidance_prob > 0.0 and self.rng.random() < self.escape_guidance_prob)
                 )
                 if in_threat:
                     if trigger_curriculum:
@@ -483,22 +422,11 @@ class SafetyActionFilter:
                 else:
                     move_mask[int(m_act)] = is_safe
 
-        # Cul-de-sac suicide filter (annealed via placement_filter_prob)
-        if bomb_mask[BombAction.PLACE_BOMB] and self.placement_filter_prob > 0.0:
-            if self.placement_filter_prob >= 1.0 or np.random.random() < self.placement_filter_prob:
-                if is_cul_de_sac(state, player_id):
-                    bomb_mask[BombAction.PLACE_BOMB] = False
+        # Self-trap filter: never place a bomb without a reachable escape tile
+        if bomb_mask[BombAction.PLACE_BOMB] and not is_bomb_placement_safe(state, player_id):
+            bomb_mask[BombAction.PLACE_BOMB] = False
 
         return {"move_mask": move_mask, "bomb_mask": bomb_mask}
-
-    def get_action_masks(
-        self,
-        state: GameState,
-        player_id: int,
-        ego_perspective: bool = True,
-    ) -> dict[str, np.ndarray]:
-        """Alias for get_action_mask."""
-        return self.get_action_mask(state, player_id, ego_perspective=ego_perspective)
 
     def filter_action(
         self,
@@ -542,8 +470,3 @@ class SafetyActionFilter:
             b_act = int(BombAction.NOOP)
 
         return (m_act, b_act)
-
-
-# Alias for convenience
-ActionFilter = SafetyActionFilter
-

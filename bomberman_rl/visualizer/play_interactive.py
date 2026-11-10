@@ -101,7 +101,7 @@ class HeuristicAgent:
 
     def __init__(self, player_id: int) -> None:
         self.player_id = player_id
-        self.action_filter = SafetyActionFilter(enabled=True)
+        self.action_filter = SafetyActionFilter(enabled=True, escape_guidance_prob=0.5)
 
     def compute_action_and_telemetry(
         self,

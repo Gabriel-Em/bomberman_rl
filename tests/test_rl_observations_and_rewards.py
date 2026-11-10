@@ -834,17 +834,12 @@ def test_safety_action_filter_masks_boundary_entering_flame_timer_1() -> None:
     assert mask["move_mask"][int(MoveAction.DOWN)] == False
 
 
-def test_safety_action_filter_active_prob_and_single_int() -> None:
-    """Verify active_prob stochastic bypass and single integer action compatibility."""
+def test_safety_action_filter_single_int_action() -> None:
+    """Verify single integer action compatibility of filter_action."""
     state = create_clean_game_state()
     state.flame_timer[1, 0] = 5
     state.players[0].r = 0.95
     state.players[0].c = 0.5
-
-    # With active_prob=0.0, filter is never active
-    saf_disabled = SafetyActionFilter(active_prob=0.0, enabled=True)
-    mask_dis = saf_disabled.get_action_mask(state, player_id=0, ego_perspective=False)
-    assert np.all(mask_dis["move_mask"])
 
     # Single integer action filtering
     saf = SafetyActionFilter(enabled=True)
@@ -885,8 +880,8 @@ def test_opponent_suicide_pays_survivor_full_win() -> None:
 
 def test_threat_escape_action_mask() -> None:
     """Verify threat escape action masking:
-    With bomb at (1, 0), Player 0 at (1.5, 0.5), and safety_filter_prob = 1.0,
-    get_action_masks sets move_mask[NOOP] = False, move_mask[DOWN] = False,
+    With bomb at (1, 0), Player 0 at (1.5, 0.5), and escape_guidance_prob = 1.0,
+    get_action_mask sets move_mask[NOOP] = False, move_mask[DOWN] = False,
     and keeps move_mask[UP] = True (toward waypoint (0, 0)).
     """
     state = GameState.create_initial(seed=42)
@@ -894,8 +889,8 @@ def test_threat_escape_action_mask() -> None:
     state.players[0].r = 1.5
     state.players[0].c = 0.5
 
-    saf = SafetyActionFilter(safety_filter_prob=1.0)
-    masks = saf.get_action_masks(state, player_id=0)
+    saf = SafetyActionFilter(enabled=True, escape_guidance_prob=1.0, rng=np.random.default_rng(0))
+    masks = saf.get_action_mask(state, player_id=0)
     move_mask = masks["move_mask"]
 
     assert bool(move_mask[MoveAction.NOOP]) is False, f"Expected NOOP to be False, got {move_mask[MoveAction.NOOP]}"
@@ -913,7 +908,7 @@ def test_action_filter_no_state_mutation_on_kickable_bomb() -> None:
     b = BombState(id=0, owner_id=1, r=2.5, c=0.5, timer=50, blast_radius=2)
     state.bombs = [b]
 
-    saf = SafetyActionFilter(safety_filter_prob=1.0)
+    saf = SafetyActionFilter(enabled=True, escape_guidance_prob=1.0, rng=np.random.default_rng(0))
     _ = saf.get_action_mask(state, player_id=0)
 
     assert b.velocity_r == 0.0, f"Expected b.velocity_r == 0.0, got {b.velocity_r}"

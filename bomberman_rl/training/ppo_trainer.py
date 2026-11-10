@@ -2,9 +2,9 @@
 
 Features:
 - PPO with GAE (Generalized Advantage Estimation)
-- Action Masking (syntax and cul-de-sac self-trap filter)
+- Action Masking (syntax, self-trap placement filter, annealed threat-escape guidance)
 - League Self-Play (70% latest, 20% past checkpoint, 10% heuristic)
-- Curriculum Scheduler (self_damage_scale: 0.25 -> 1.0, safety_filter_prob: 1.0 -> 0.0)
+- Escape-guidance schedule (threat-escape movement masking anneals 0.5 -> 0.0 over generations)
 - Automatic Emergent Behavior Diagnostics
 - Periodic Showcase Match Replay Recording (.npz)
 """
@@ -13,8 +13,6 @@ from __future__ import annotations
 import glob
 import os
 import re
-import sys
-import dis
 import time
 from datetime import datetime
 from typing import Any
@@ -42,19 +40,14 @@ from bomberman_rl.training.vec_env import SyncVectorEnv, AsyncVectorEnv, Heurist
 from bomberman_rl.training.archive import clean_training_data
 
 
-def get_curriculum(generation: int) -> tuple[float, float]:
-    """Calculate self_damage_scale and safety_filter_prob for the given generation.
+ESCAPE_GUIDANCE_INITIAL_PROB: float = 0.5
+ESCAPE_GUIDANCE_ANNEAL_GENERATIONS: int = 100
 
-    self_damage_scale: Anneals linearly from 0.25 at Gen 0 to 1.0 at Gen 300.
-    safety_filter_prob: Anneals linearly from 1.0 at Gen 0 to 0.0 by Gen 400.
-    """
-    scale_prog = min(1.0, max(0.0, generation / 300.0))
-    self_damage_scale = 0.25 + 0.75 * scale_prog
 
-    prob_prog = min(1.0, max(0.0, generation / 400.0))
-    safety_filter_prob = max(0.0, 1.0 - prob_prog)
-
-    return self_damage_scale, safety_filter_prob
+def escape_guidance_prob_for_generation(generation: int) -> float:
+    """Linearly anneal escape-guidance masking from 0.5 at gen 0 to 0.0 at gen 100."""
+    progress = min(1.0, max(0.0, generation / ESCAPE_GUIDANCE_ANNEAL_GENERATIONS))
+    return ESCAPE_GUIDANCE_INITIAL_PROB * (1.0 - progress)
 
 
 def compute_gae_advantages(
@@ -86,88 +79,8 @@ def compute_gae_advantages(
     return advantages
 
 
-class CompetenceCurriculum(tuple):
-    """Curriculum parameters with named attributes and backwards-compatible tuple unpacking."""
-
-    def __new__(
-        cls,
-        self_damage_scale: float,
-        placement_filter_prob: float,
-        escape_guidance_prob: float,
-        max_episode_ticks: int,
-    ):
-        return super().__new__(
-            cls,
-            (float(self_damage_scale), float(placement_filter_prob), float(escape_guidance_prob), int(max_episode_ticks)),
-        )
-
-    @property
-    def self_damage_scale(self) -> float:
-        return self[0]
-
-    @property
-    def placement_filter_prob(self) -> float:
-        return self[1]
-
-    @property
-    def safety_filter_prob(self) -> float:
-        return self[1]
-
-    @property
-    def bomb_placement_filter_prob(self) -> float:
-        return self[1]
-
-    @property
-    def escape_guidance_prob(self) -> float:
-        return self[2]
-
-    @property
-    def threat_escape_filter_prob(self) -> float:
-        return self[2]
-
-    @property
-    def max_episode_ticks(self) -> int:
-        return self[3]
-
-    def __iter__(self):
-        try:
-            for depth in (1, 2):
-                f = sys._getframe(depth)
-                op = f.f_code.co_code[f.f_lasti]
-                if dis.opname[op] == "UNPACK_SEQUENCE":
-                    arg = f.f_code.co_code[f.f_lasti + 1]
-                    if arg == 3:
-                        return iter((self[0], self[1], self[3]))
-                    elif arg == 4:
-                        return iter((self[0], self[1], self[2], self[3]))
-        except Exception:
-            pass
-        return iter((self[0], self[1], self[2], self[3]))
-
-
-def get_competence_curriculum(ema_bricks: float) -> CompetenceCurriculum:
-    """Calculate competence curriculum parameters based on rolling EMA bricks destroyed.
-
-    - placement_filter_prob = 1.00 - 0.90 * progress (1.00 -> 0.10)
-    - escape_guidance_prob = max(0.0, 0.50 - 1.50 * progress) (0.50 -> 0.00 at ema_bricks >= 4.0)
-    - self_damage_scale = 0.15 + 0.85 * progress (0.15 -> 1.00)
-    - max_episode_ticks = int(600 + 3000 * progress) (600 -> 3600)
-    """
-    progress = float(np.clip(ema_bricks / 12.0, 0.0, 1.0))
-    self_damage_scale = float(0.15 + 0.85 * progress)
-    placement_filter_prob = float(1.00 - 0.90 * progress)
-    escape_guidance_prob = float(max(0.0, 0.50 - 1.50 * progress))
-    max_episode_ticks = int(600 + 3000 * progress)
-    return CompetenceCurriculum(
-        self_damage_scale=self_damage_scale,
-        placement_filter_prob=placement_filter_prob,
-        escape_guidance_prob=escape_guidance_prob,
-        max_episode_ticks=max_episode_ticks,
-    )
-
-
 class PPOTrainer:
-    """Vectorized Self-Play PPO Trainer with League Opponent Pool & Curriculum."""
+    """Vectorized Self-Play PPO Trainer with League Opponent Pool."""
 
     def __init__(
         self,
@@ -195,6 +108,7 @@ class PPOTrainer:
         use_async: bool = False,
         seed: int = 42,
         show_telemetry: bool = False,
+        max_episode_ticks: int = MAX_TICKS,
     ) -> None:
         self.device = torch.device(device)
         self.num_envs = num_envs
@@ -217,10 +131,7 @@ class PPOTrainer:
         self.showcase_interval = showcase_interval
         self.seed = seed
         self.show_telemetry = show_telemetry
-
-        # Rolling Competence Metric based on EMA bricks destroyed per match
-        self.ema_bricks = 0.0
-        self.ema_alpha = 0.05
+        self.max_episode_ticks = max_episode_ticks
 
         if clean_existing:
             clean_training_data(self.checkpoint_dir, self.replays_dir)
@@ -300,25 +211,15 @@ class PPOTrainer:
             (self.rollout_steps, buf_envs), dtype=torch.bool, device=self.device
         )
 
-        # Initialize Vectorized Environment with Stage 1 competence curriculum
-        curriculum = get_competence_curriculum(self.ema_bricks)
+        # Initialize Vectorized Environment
         vec_cls = AsyncVectorEnv if use_async else SyncVectorEnv
         self.vec_env = vec_cls(
             num_envs=num_envs,
             seed=seed,
-            self_damage_scale=curriculum.self_damage_scale,
-            safety_filter_prob=curriculum.placement_filter_prob,
-            max_episode_ticks=curriculum.max_episode_ticks,
+            escape_guidance_prob=escape_guidance_prob_for_generation(start_generation),
+            max_episode_ticks=self.max_episode_ticks,
             gamma=self.gamma,
         )
-
-    @property
-    def ema_bricks_per_match(self) -> float:
-        return self.ema_bricks
-
-    @ema_bricks_per_match.setter
-    def ema_bricks_per_match(self, val: float) -> None:
-        self.ema_bricks = float(val)
 
     def toggle_telemetry(self, show: bool | None = None) -> bool:
         """Toggle showing/hiding telemetry table during training."""
@@ -355,6 +256,10 @@ class PPOTrainer:
         """Save model checkpoint for the current generation."""
         path = os.path.join(self.checkpoint_dir, f"checkpoint_gen_{generation:04d}.pt")
         torch.save(self.policy.state_dict(), path)
+        torch.save(
+            {"generation": generation, "optimizer": self.optimizer.state_dict()},
+            os.path.join(self.checkpoint_dir, "optimizer_latest.pt"),
+        )
         return path
 
     def cleanup_replays(self, keep_count: int = 50) -> list[str]:
@@ -386,19 +291,14 @@ class PPOTrainer:
         # Parse generation number from filename (e.g. checkpoint_gen_0042.pt)
         filename = os.path.basename(path)
         match = re.search(r"checkpoint_gen_(\d+)\.pt", filename)
-        if match:
-            self.start_generation = int(match.group(1)) + 1
-        else:
-            self.start_generation = 0
+        loaded_generation = int(match.group(1)) if match else None
+        self.start_generation = loaded_generation + 1 if loaded_generation is not None else 0
 
-        # Update competence curriculum on vec_env for the resumed generation
-        curriculum = get_competence_curriculum(self.ema_bricks)
-        self.vec_env.set_curriculum(
-            curriculum.self_damage_scale,
-            curriculum.placement_filter_prob,
-            curriculum.max_episode_ticks,
-            escape_guidance_prob=curriculum.escape_guidance_prob,
-        )
+        optimizer_path = os.path.join(self.checkpoint_dir, "optimizer_latest.pt")
+        if os.path.isfile(optimizer_path):
+            payload = torch.load(optimizer_path, map_location=self.device)
+            if loaded_generation is not None and int(payload["generation"]) == loaded_generation:
+                self.optimizer.load_state_dict(payload["optimizer"])
 
         return self.start_generation
 
@@ -420,7 +320,9 @@ class PPOTrainer:
         env = BombermanEnv(seed=self.seed + generation * 1000 + 7)
         obs_builder = ObservationBuilder(scalar_dim=DEFAULT_SCALAR_DIM)
         reward_tracker = RewardTracker(gamma=self.gamma)
-        action_filter = SafetyActionFilter(enabled=True, safety_filter_prob=0.0)
+        action_filter = SafetyActionFilter(
+            enabled=True, escape_guidance_prob=0.0, rng=np.random.default_rng(self.seed + generation)
+        )
 
         obs_builder.build_both(env.state)
         reward_tracker.reset(env.state)
@@ -534,19 +436,9 @@ class PPOTrainer:
         highest_interest_score = 0.0
         best_episode_trajectory: ReplayEpisode | None = None
 
-        # Update curriculum scale & safety filter probability via rolling competence metric
-        curriculum = get_competence_curriculum(self.ema_bricks)
-        self_damage_scale = curriculum.self_damage_scale
-        safety_filter_prob = curriculum.placement_filter_prob
-        placement_filter_prob = curriculum.placement_filter_prob
-        escape_guidance_prob = curriculum.escape_guidance_prob
-        max_episode_ticks = curriculum.max_episode_ticks
-        self.vec_env.set_curriculum(
-            self_damage_scale,
-            placement_filter_prob,
-            max_episode_ticks,
-            escape_guidance_prob=escape_guidance_prob,
-        )
+        # Escape guidance is a pure function of the generation index
+        escape_guidance_prob = escape_guidance_prob_for_generation(generation)
+        self.vec_env.set_escape_guidance(escape_guidance_prob)
 
         # Candidate pool of past checkpoints (up to 20 most recent prior to this generation)
         past_checkpoints = self.get_past_checkpoints(max_generation=generation - 1)[-20:]
@@ -687,10 +579,27 @@ class PPOTrainer:
             ) = self.vec_env.step(act_0_np, act_1_np)
 
             dones = terminateds | truncateds
-            # Artificial (curriculum) time-limit truncations bootstrap from the value function.
-            artificial_trunc = np.array([bool(info.get("truncated", False)) for info in step_infos], dtype=bool)
-            truncated_t = torch.as_tensor(artificial_trunc & dones, dtype=torch.bool, device=self.device)
+            # Artificial time-limit truncations are folded into the reward as gamma * V(final state),
+            # so every episode end is terminal for GAE.
+            artificial_trunc = np.array([bool(info.get("truncated", False)) for info in step_infos], dtype=bool) & dones
+            rewards_0 = np.asarray(rewards_0, dtype=np.float32).copy()
             rewards_1 = np.array([info.get("p1_reward", 0.0) for info in step_infos], dtype=np.float32)
+            if artificial_trunc.any():
+                idx = np.nonzero(artificial_trunc)[0]
+
+                def _stack(key: str, part: str) -> torch.Tensor:
+                    return torch.as_tensor(
+                        np.stack([step_infos[i][key][part] for i in idx]),
+                        dtype=torch.float32,
+                        device=self.device,
+                    )
+
+                with torch.no_grad():
+                    v0 = self.policy.get_value(_stack("final_obs_0", "spatial"), _stack("final_obs_0", "scalars")).cpu().numpy()
+                    v1 = self.policy.get_value(_stack("final_obs_1", "spatial"), _stack("final_obs_1", "scalars")).cpu().numpy()
+                rewards_0[idx] += self.gamma * v0
+                rewards_1[idx] += self.gamma * v1
+            truncated_t = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
 
             for i in range(self.num_envs):
                 if act_1_send[i] == (-1, -1):
@@ -780,7 +689,7 @@ class PPOTrainer:
                         else:
                             end_reason = "double_ko"
                         self._episode_trajectories[i].metadata["end_reason"] = end_reason
-                        self._episode_trajectories[i].metadata["max_episode_ticks"] = int(max_episode_ticks)
+                        self._episode_trajectories[i].metadata["max_episode_ticks"] = int(self.max_episode_ticks)
                         score = compute_interest_score(
                             bricks_destroyed=m_stats.bricks_destroyed,
                             powerups_collected=m_stats.powerups_collected,
@@ -806,11 +715,6 @@ class PPOTrainer:
             obs_1 = next_obs_1
             mask_1 = next_mask_1
             infos = step_infos
-
-        # Update rolling competence metric (EMA bricks destroyed per match)
-        if self.diagnostics.matches:
-            gen_avg_bricks = sum(m.bricks_destroyed for m in self.diagnostics.matches) / len(self.diagnostics.matches)
-            self.ema_bricks = float(0.95 * self.ema_bricks + 0.05 * gen_avg_bricks)
 
         # Save latest persistent state across generations
         self._last_obs_0 = obs_0
@@ -931,13 +835,8 @@ class PPOTrainer:
             "checkpoint_path": ckpt_path,
             "replay_path": replay_path,
             "highest_interest_score": highest_interest_score,
-            "self_damage_scale": self_damage_scale,
-            "safety_filter_prob": safety_filter_prob,
-            "placement_filter_prob": placement_filter_prob,
             "escape_guidance_prob": escape_guidance_prob,
-            "max_episode_ticks": max_episode_ticks,
-            "ema_bricks_per_match": self.ema_bricks,
-            "ema_bricks": self.ema_bricks,
+            "max_episode_ticks": self.max_episode_ticks,
         })
 
         return diag_metrics
@@ -965,10 +864,7 @@ class PPOTrainer:
                 f"[Gen {gen:04d}] Time: {elapsed:.2f}s | "
                 f"Actor Loss: {metrics['actor_loss']:.4f} | "
                 f"Critic Loss: {metrics['critic_loss']:.4f} | "
-                f"Damage Scale: {metrics['self_damage_scale']:.2f} | "
-                f"Placement Prob: {metrics['placement_filter_prob']:.2f} | "
-                f"Escape Guidance: {metrics['escape_guidance_prob']:.2f} | "
-                f"EMA Bricks: {metrics.get('ema_bricks', 0.0):.2f}"
+                f"Escape Guidance: {metrics['escape_guidance_prob']:.2f}"
             )
             if metrics.get("replay_path"):
                 print(f" Interest Replay Saved: {metrics['replay_path']} (Score: {metrics.get('highest_interest_score', 0.0):.1f})")

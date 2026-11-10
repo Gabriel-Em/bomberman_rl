@@ -23,14 +23,14 @@ from bomberman_rl.engine.config import (
 from bomberman_rl.engine.env import BombermanEnv
 from bomberman_rl.engine.state import GameState, PlayerState, BombState
 from bomberman_rl.rl.observation import ObservationBuilder, DEFAULT_SCALAR_DIM
-from bomberman_rl.rl.action_filter import SafetyActionFilter, is_cul_de_sac, is_bomb_placement_safe
+from bomberman_rl.rl.action_filter import SafetyActionFilter, is_bomb_placement_safe
 from bomberman_rl.rl.rewards import RewardTracker, BRICK_REWARD
 from bomberman_rl.replays.recorder import ReplayEpisode
 from bomberman_rl.visualizer.renderer import Renderer
 from bomberman_rl.training.network import ActorCriticNetwork, ResidualBlock
 from bomberman_rl.training.vec_env import SyncVectorEnv, AsyncVectorEnv, BombermanMatchEnv, HeuristicOpponent
 from bomberman_rl.training.diagnostics import BehaviorDiagnostics, MatchStats
-from bomberman_rl.training.ppo_trainer import PPOTrainer, get_curriculum, get_competence_curriculum
+from bomberman_rl.training.ppo_trainer import PPOTrainer, escape_guidance_prob_for_generation
 from bomberman_rl.training.archive import archive_training_data, clean_training_data
 
 
@@ -82,7 +82,7 @@ def test_action_masking_zeroes_invalid_bomb_prob() -> None:
 
 
 def test_cul_de_sac_suicide_filter() -> None:
-    """Verify is_cul_de_sac identifies when an agent cannot escape its own bomb."""
+    """Verify is_bomb_placement_safe rejects placement when an agent cannot escape its own bomb."""
     state = GameState.create_initial(seed=42)
     # Trap Player 0 in corner (0, 0) by setting (0, 1) and (1, 0) to BRICK
     state.players[0].r = 0.5
@@ -90,40 +90,13 @@ def test_cul_de_sac_suicide_filter() -> None:
     state.grid[0, 1] = TileType.BRICK
     state.grid[1, 0] = TileType.BRICK
 
-    assert is_cul_de_sac(state, player_id=0) == True
+    assert not is_bomb_placement_safe(state, player_id=0)
 
     # Open (0, 1) and (0, 2)
     state.grid[0, 1] = TileType.EMPTY
     state.grid[0, 2] = TileType.EMPTY
     # With blast radius 1, bomb at (0, 0) hits (0, 1). Tile (0, 2) is safe and reachable!
-    assert is_cul_de_sac(state, player_id=0) == False
-
-
-def test_curriculum_annealing_schedule() -> None:
-    """Verify self_damage_scale (0.25 -> 1.0 @ 300) and safety_filter_prob (1.0 -> 0.0 @ 400)."""
-    # Gen 0
-    s0, p0 = get_curriculum(0)
-    assert np.isclose(s0, 0.25)
-    assert np.isclose(p0, 1.0)
-
-    # Gen 150 (halfway for scale)
-    s150, p150 = get_curriculum(150)
-    assert np.isclose(s150, 0.25 + 0.75 * 0.5)
-
-    # Gen 300 (full scale)
-    s300, p300 = get_curriculum(300)
-    assert np.isclose(s300, 1.0)
-    assert np.isclose(p300, 0.25)
-
-    # Gen 400 (zero filter prob)
-    s400, p400 = get_curriculum(400)
-    assert np.isclose(s400, 1.0)
-    assert np.isclose(p400, 0.0)
-
-    # Gen 500 (remains clamped)
-    s500, p500 = get_curriculum(500)
-    assert np.isclose(s500, 1.0)
-    assert np.isclose(p500, 0.0)
+    assert is_bomb_placement_safe(state, player_id=0)
 
 
 def test_throughput_benchmark_assertion() -> None:
@@ -272,7 +245,7 @@ def test_async_vector_env_multiprocess() -> None:
             o0, rews, terms, truncs, step_infos, m0, o1, m1 = venv.step(acts_0, acts_1)
             assert rews.shape == (2,)
 
-        venv.set_curriculum(self_damage_scale=0.5, safety_filter_prob=0.8)
+        venv.set_escape_guidance(0.5)
     finally:
         venv.close()
 
@@ -762,51 +735,19 @@ def test_spawn_corner_trap_verification() -> None:
 
 
 def test_network_bomb_head_bias_initialization() -> None:
-    """Verify bomb_head.bias is initialized to [1.0, -1.0] (~73% NO_BOMB, ~27% PLACE_BOMB)."""
+    """Verify bomb_head.bias is initialized to [1.0, -1.0], giving P(PLACE_BOMB) = sigmoid(-2) ~ 0.1192 on a zero-weight head."""
     net = ActorCriticNetwork()
     bias = net.bomb_head.bias.detach().cpu()
     assert torch.allclose(bias, torch.tensor([1.0, -1.0]), atol=1e-5)
 
-    # Initial probability of PLACE_BOMB at generation 0 is calibrated to ~12-27%
+    with torch.no_grad():
+        net.bomb_head.weight.zero_()
     spatial = torch.zeros(10, 18, 9, 9)
     scalars = torch.zeros(10, 18)
     with torch.no_grad():
-        _, _, _, probs = net.get_action(spatial, scalars)
-    bomb_prob = float(probs["bomb"][:, 1].mean().item())
-    assert 0.10 <= bomb_prob <= 0.30, f"Expected initial bomb prob in [0.10, 0.30], got {bomb_prob:.4f}"
-
-
-def test_competence_curriculum_schedule() -> None:
-    """Verify smooth linear competence curriculum based on ema_bricks_per_match."""
-    # ema_bricks = 0.0
-    scale0, prob0, ticks0 = get_competence_curriculum(0.0)
-    assert np.isclose(scale0, 0.15)
-    assert np.isclose(prob0, 1.00)
-    assert ticks0 == 600
-
-    # ema_bricks = 6.0 (midway: progress = 0.5)
-    scale6, prob6, ticks6 = get_competence_curriculum(6.0)
-    assert np.isclose(scale6, 0.15 + 0.85 * 0.5)
-    assert np.isclose(prob6, 1.00 - 0.90 * 0.5)
-    assert ticks6 == int(600 + 3000 * 0.5)
-
-    # ema_bricks = 12.0 (progress = 1.0)
-    scale12, prob12, ticks12 = get_competence_curriculum(12.0)
-    assert np.isclose(scale12, 1.00)
-    assert np.isclose(prob12, 0.10)
-    assert ticks12 == 3600
-
-    # ema_bricks > 12.0 (clamped)
-    scale20, prob20, ticks20 = get_competence_curriculum(20.0)
-    assert np.isclose(scale20, 1.00)
-    assert np.isclose(prob20, 0.10)
-    assert ticks20 == 3600
-
-    # ema_bricks < 0.0 (clamped)
-    scale_neg, prob_neg, ticks_neg = get_competence_curriculum(-1.0)
-    assert np.isclose(scale_neg, 0.15)
-    assert np.isclose(prob_neg, 1.00)
-    assert ticks_neg == 600
+        _, _, _, probs = net.get_action(spatial, scalars, torch.ones(10, 5, dtype=torch.bool),
+                                        torch.ones(10, 2, dtype=torch.bool))
+    assert probs["bomb"][:, 1].numpy() == pytest.approx(0.1192, abs=1e-4)
 
 
 def test_adversarial_safety_filter_boundaries() -> None:
@@ -935,7 +876,7 @@ def test_shielded_cul_de_sac_remains_masked() -> None:
     # Shield active
     state.players[0].shield_timer = 15
 
-    saf = SafetyActionFilter(safety_filter_prob=1.0)
+    saf = SafetyActionFilter(enabled=True, escape_guidance_prob=1.0, rng=np.random.default_rng(0))
     masks = saf.get_action_mask(state, player_id=0)
 
     # Movement should not be restricted by flames when shielded
@@ -1141,23 +1082,8 @@ def test_dual_player_rollout_buffer() -> None:
         trainer.close()
 
 
-def test_ema_smoothing_and_escape_guidance_decay():
-    """Verify ema_bricks updates with 0.95 / 0.05 smoothing, escape_guidance_prob reaches 0.0 at ema_bricks >= 4.0, and telemetry toggle."""
-    # Check escape_guidance_prob decay via competence curriculum
-    curr0 = get_competence_curriculum(0.0)
-    assert np.isclose(curr0.escape_guidance_prob, 0.50)
-
-    curr2 = get_competence_curriculum(2.0)
-    # progress = 2 / 12 = 1 / 6; 0.50 - 1.50 * (1/6) = 0.25
-    assert np.isclose(curr2.escape_guidance_prob, 0.25)
-
-    curr4 = get_competence_curriculum(4.0)
-    assert np.isclose(curr4.escape_guidance_prob, 0.0)
-
-    curr8 = get_competence_curriculum(8.0)
-    assert np.isclose(curr8.escape_guidance_prob, 0.0)
-
-    # Check trainer ema_bricks initialization and 0.95 / 0.05 update
+def test_trainer_telemetry_toggle() -> None:
+    """Verify telemetry display is off by default and toggles explicitly and implicitly."""
     trainer = PPOTrainer(
         num_envs=2,
         rollout_steps=4,
@@ -1169,75 +1095,25 @@ def test_ema_smoothing_and_escape_guidance_decay():
         seed=42,
     )
     try:
-        assert trainer.ema_bricks == 0.0
-        assert trainer.show_telemetry is False  # toggle off by default
-
-        # Test toggle
+        assert trainer.show_telemetry is False
         trainer.toggle_telemetry()
         assert trainer.show_telemetry is True
         trainer.toggle_telemetry(False)
         assert trainer.show_telemetry is False
-
-        # Simulate diagnostic matches with 10.0 avg bricks
-        from bomberman_rl.training.diagnostics import MatchStats
-        m = MatchStats()
-        m.bricks_destroyed = 10
-        trainer.diagnostics.matches = [m]
-        # Simulate update logic: 0.95 * 0.0 + 0.05 * 10.0 = 0.50
-        gen_avg = sum(m.bricks_destroyed for m in trainer.diagnostics.matches) / len(trainer.diagnostics.matches)
-        trainer.ema_bricks = 0.95 * trainer.ema_bricks + 0.05 * gen_avg
-        assert np.isclose(trainer.ema_bricks, 0.50)
     finally:
         trainer.close()
 
 
-def test_decoupled_action_filter_and_curriculum_boundaries() -> None:
-    """Verify boundary clamping on competence curriculum and independent decoupling of placement vs escape filters."""
-    # Clamping below 0.0
-    curr_neg = get_competence_curriculum(-50.0)
-    assert np.isclose(curr_neg.self_damage_scale, 0.15)
-    assert np.isclose(curr_neg.placement_filter_prob, 1.00)
-    assert np.isclose(curr_neg.escape_guidance_prob, 0.50)
-    assert curr_neg.max_episode_ticks == 600
-
-    # Clamping above 12.0
-    curr_high = get_competence_curriculum(100.0)
-    assert np.isclose(curr_high.self_damage_scale, 1.00)
-    assert np.isclose(curr_high.placement_filter_prob, 0.10)
-    assert np.isclose(curr_high.escape_guidance_prob, 0.00)
-    assert curr_high.max_episode_ticks == 3600
-
-    # Decoupled behavior at ema_bricks = 4.0:
-    # placement_filter_prob is still active (0.70), but escape_guidance_prob is 0.00!
-    curr_mid = get_competence_curriculum(4.0)
-    assert np.isclose(curr_mid.placement_filter_prob, 1.00 - 0.90 * (4.0 / 12.0))
-    assert np.isclose(curr_mid.escape_guidance_prob, 0.0)
-
-    # Action filter with escape_guidance_prob=0.0 does NOT puppeteer escape (e.g. does not mask NOOP when threatened)
-    from bomberman_rl.rl.action_filter import SafetyActionFilter
-    from bomberman_rl.engine.state import GameState, BombState
+def test_zero_escape_guidance_does_not_mask_noop_under_threat() -> None:
+    """With escape_guidance_prob=0.0 the filter does not force escape movement (NOOP stays legal under threat)."""
     state = GameState.create_initial(seed=42)
     state.bombs = [BombState(id=0, owner_id=1, r=1.5, c=0.5, timer=50, blast_radius=2)]
     state.players[0].r = 1.5
     state.players[0].c = 0.5
 
-    saf = SafetyActionFilter(placement_filter_prob=1.0, escape_guidance_prob=0.0)
+    saf = SafetyActionFilter(enabled=True, escape_guidance_prob=0.0, rng=np.random.default_rng(0))
     masks = saf.get_action_mask(state, player_id=0, ego_perspective=False)
-    # When escape guidance is disabled, NOOP is not masked out to force escape
-    assert masks["move_mask"][int(MoveAction.NOOP)] == True
-
-
-
-
-
-
-
-
-
-
-
-
-
+    assert masks["move_mask"][int(MoveAction.NOOP)]
 
 
 def test_interest_replay_metadata_records_end_reason_and_tick_cap() -> None:
@@ -1256,8 +1132,8 @@ def test_interest_replay_metadata_records_end_reason_and_tick_cap() -> None:
             device="cpu",
             use_async=False,
             seed=7,
+            max_episode_ticks=40,
         )
-        trainer.vec_env.set_curriculum(1.0, 0.0, 40)
         trainer.train(generations=1)
         files = glob.glob(os.path.join(temp_dir, "replays", "*.npz"))
         assert len(files) == 1
@@ -1341,3 +1217,107 @@ def test_only_genuine_truncation_is_a_terminal_transition_for_rewards(
             break
     assert truncated
     assert reward == pytest.approx(expected_final_shaping, abs=1e-12)
+
+
+# ---------------------------------------------------------------------------
+# Permanent placement mask, no bomb floor, generation-based escape guidance,
+# artificial-truncation bootstrapping, optimizer persistence
+# ---------------------------------------------------------------------------
+
+
+def _pillars_only_state(seed: int = 0) -> GameState:
+    """Standard map with every brick removed; default player stats; no bombs or power-ups."""
+    state = GameState.create_initial(seed=seed)
+    state.grid[state.grid == TileType.BRICK] = TileType.EMPTY
+    return state
+
+
+def _net_strongly_preferring_no_bomb() -> ActorCriticNetwork:
+    torch.manual_seed(0)
+    net = ActorCriticNetwork()
+    with torch.no_grad():
+        net.bomb_head.weight.zero_()
+        net.bomb_head.bias.copy_(torch.tensor([10.0, -10.0]))
+    return net
+
+
+def test_bomb_probability_has_no_hardcoded_floor() -> None:
+    """Contract: P(bomb) follows the bomb logits exactly whenever the bomb is unmasked (no minimum floor)."""
+    net = _net_strongly_preferring_no_bomb()
+    spatial = torch.zeros(1, net.spatial_channels, 9, 9)
+    scalars = torch.zeros(1, net.scalar_dim)
+    _, _, _, probs = net.get_action(spatial, scalars, torch.ones(1, 5, dtype=torch.bool),
+                                    torch.ones(1, 2, dtype=torch.bool))
+    assert probs["bomb"][0, 1].item() < 1e-6          # sigmoid(-20) ~ 2.1e-9
+
+
+def test_bomb_logit_gradient_is_not_blocked() -> None:
+    """Contract: d log pi(PLACE)/d b1 = 1 - p1 ~ 1 per sample (the bomb logit always receives gradient)."""
+    net = _net_strongly_preferring_no_bomb()
+    spatial = torch.zeros(4, net.spatial_channels, 9, 9)
+    scalars = torch.zeros(4, net.scalar_dim)
+    actions = torch.tensor([[0, 1]] * 4)
+    log_probs, _, _ = net.evaluate_actions(spatial, scalars, actions,
+                                           torch.ones(4, 5, dtype=torch.bool), torch.ones(4, 2, dtype=torch.bool))
+    log_probs.sum().backward()
+    assert net.bomb_head.bias.grad[1].item() == pytest.approx(4.0, rel=1e-6)
+
+
+@pytest.mark.parametrize("gen, expected", [(-5, 0.5), (0, 0.5), (50, 0.25), (99, 0.005), (100, 0.0), (10_000, 0.0)])
+def test_escape_guidance_schedule(gen: int, expected: float) -> None:
+    """Contract: escape guidance anneals linearly 0.5 -> 0.0 over generations 0..100 and is clamped outside."""
+    assert escape_guidance_prob_for_generation(gen) == pytest.approx(expected, abs=1e-12)
+
+
+def test_self_trap_bomb_is_always_masked() -> None:
+    """Contract: (0,0) with bricks at (0,1) and (1,0): every reachable tile is in the blast, so the mask is unconditional."""
+    state = _pillars_only_state()
+    state.grid[0, 1] = state.grid[1, 0] = TileType.BRICK
+    f = SafetyActionFilter(enabled=True, escape_guidance_prob=0.0, rng=np.random.default_rng(0))
+    for _ in range(200):
+        assert not f.get_action_mask(state, 0)["bomb_mask"][1]
+
+
+def test_action_filter_does_not_touch_global_numpy_rng() -> None:
+    """Contract: the filter draws randomness only from its own generator, never from the global NumPy RNG."""
+    state = _pillars_only_state()
+    state.bombs.append(BombState(id=0, owner_id=0, r=0.5, c=0.5, timer=40, blast_radius=1))
+    f = SafetyActionFilter(enabled=True, escape_guidance_prob=0.5, rng=np.random.default_rng(1))
+    np.random.seed(123)
+    keys_before, pos_before = np.random.get_state()[1].copy(), np.random.get_state()[2]
+    for _ in range(50):
+        f.get_action_mask(state, 0)
+    keys_after, pos_after = np.random.get_state()[1], np.random.get_state()[2]
+    assert np.array_equal(keys_before, keys_after) and pos_before == pos_after
+
+
+def test_artificial_truncation_bootstraps_from_final_state_value(tmp_path) -> None:
+    """Contract: with max_episode_ticks=5 the 5th step truncates; with a constant critic (0.5) the stored reward
+    is r + gamma*0.5 = 0.995*0.5 and the transition is terminal for GAE."""
+    trainer = PPOTrainer(num_envs=1, rollout_steps=8, max_episode_ticks=5, use_async=False, seed=0,
+                         checkpoint_dir=str(tmp_path / "ck"), replays_dir=str(tmp_path / "rp"))
+    with torch.no_grad():
+        trainer.policy.critic_head.weight.zero_()
+        trainer.policy.critic_head.bias.fill_(0.5)
+    trainer.train_generation(0)
+    assert bool(trainer.buf_dones[4, 0]) and not bool(trainer.buf_truncated[4, 0])
+    assert trainer.buf_rewards[4, 0].item() == pytest.approx(0.995 * 0.5, abs=1e-6)
+    trainer.close()
+
+
+def test_resume_restores_schedule_and_optimizer_without_hidden_state(tmp_path) -> None:
+    """Contract: resuming restores the Adam state and the escape-guidance schedule is a pure function of the generation."""
+    kw = dict(num_envs=2, rollout_steps=16, use_async=False, seed=0,
+              checkpoint_dir=str(tmp_path / "ck"), replays_dir=str(tmp_path / "rp"))
+    t1 = PPOTrainer(**kw)
+    t1.train_generation(0)
+    step_before = max(float(s["step"]) for s in t1.optimizer.state_dict()["state"].values())
+    t1.close()
+    t2 = PPOTrainer(**kw)
+    assert t2.load_checkpoint("latest") == 1
+    step_after = max(float(s["step"]) for s in t2.optimizer.state_dict()["state"].values())
+    assert step_after == step_before
+    t2.train_generation(1)
+    assert t2.vec_env.envs[0].action_filter.escape_guidance_prob == pytest.approx(0.495)
+    assert all(e.env.max_ticks == MAX_TICKS for e in t2.vec_env.envs)
+    t2.close()

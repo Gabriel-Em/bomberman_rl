@@ -17,9 +17,7 @@ from bomberman_rl.training.diagnostics import (
 )
 from bomberman_rl.training.ppo_trainer import (
     PPOTrainer,
-    get_curriculum,
-    get_competence_curriculum,
-    CompetenceCurriculum,
+    escape_guidance_prob_for_generation,
 )
 from bomberman_rl.training.archive import archive_training_data, clean_training_data
 
@@ -34,9 +32,7 @@ __all__ = [
     "MatchStats",
     "compute_interest_score",
     "PPOTrainer",
-    "get_curriculum",
-    "get_competence_curriculum",
-    "CompetenceCurriculum",
+    "escape_guidance_prob_for_generation",
     "archive_training_data",
     "clean_training_data",
 ]
