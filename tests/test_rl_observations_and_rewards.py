@@ -20,8 +20,16 @@ from bomberman_rl.engine.state import GameState, PlayerState, BombState
 from bomberman_rl.engine.physics import BombermanPhysics
 from bomberman_rl.rl.observation import (
     SPATIAL_CHANNELS,
-    DEFAULT_SCALAR_DIM,
-    FULL_SCALAR_DIM,
+    SCALAR_DIM,
+    CH_EMPTY,
+    CH_BRICK,
+    CH_BOMB,
+    CH_SELF,
+    CH_OPP,
+    CH_REACH,
+    CH_OWN_BOMB,
+    CH_POWERUP_BASE,
+    WORLD_CHANNELS,
     ObservationBuilder,
     compute_danger_map,
     compute_reachable_safe_tiles,
@@ -161,7 +169,7 @@ def test_180_degree_perspective_symmetry() -> None:
     state.players[0].can_kick = True
     state.players[1].can_kick = True
 
-    obs_builder = ObservationBuilder(scalar_dim=FULL_SCALAR_DIM)
+    obs_builder = ObservationBuilder()
     obs_p0, obs_p1 = obs_builder.build_both(state)
 
     spatial_p0 = obs_p0["spatial"]
@@ -518,23 +526,28 @@ def test_compute_reachable_safe_tiles_with_bomb_block() -> None:
 
 
 def test_observation_builder_preallocation_and_dimensions() -> None:
-    """Verify ObservationBuilder updates in-place without memory reallocations."""
-    builder_18 = ObservationBuilder(scalar_dim=DEFAULT_SCALAR_DIM)
-    builder_19 = ObservationBuilder(scalar_dim=FULL_SCALAR_DIM)
+    """Verify ObservationBuilder has a single fixed layout (23x9x9 spatial, 19 scalars), that copy=False
+    returns its preallocated buffers across calls, and that copy=True returns independent arrays."""
+    builder = ObservationBuilder()
     state = create_clean_game_state()
 
-    obs_18 = builder_18.build(state, player_id=0, copy=False)
-    obs_19 = builder_19.build(state, player_id=0, copy=False)
+    obs = builder.build(state, player_id=0, copy=False)
+    again = builder.build(state, player_id=0, copy=False)
 
-    assert obs_18["spatial"].shape == (18, 9, 9)
-    assert obs_18["scalars"].shape == (18,)
-    assert obs_19["scalars"].shape == (19,)
+    assert obs["spatial"].shape == (23, 9, 9)
+    assert obs["scalars"].shape == (19,)
+    assert np.shares_memory(obs["spatial"], again["spatial"])
+    assert np.shares_memory(obs["scalars"], again["scalars"])
+
+    owned = builder.build(state, player_id=0, copy=True)
+    assert not np.shares_memory(owned["spatial"], obs["spatial"])
+    assert not np.shares_memory(owned["scalars"], obs["scalars"])
 
     # Verify normalization bounds
-    assert np.all(obs_18["spatial"] >= -1.0)
-    assert np.all(obs_18["spatial"] <= 1.0)
-    assert np.all(obs_18["scalars"] >= -1.0)
-    assert np.all(obs_18["scalars"] <= 1.0)
+    assert np.all(obs["spatial"] >= -1.0)
+    assert np.all(obs["spatial"] <= 1.0)
+    assert np.all(obs["scalars"] >= -1.0)
+    assert np.all(obs["scalars"] <= 1.0)
 
 
 # ==============================================================================
@@ -665,14 +678,14 @@ def test_observation_builder_state_update_in_place() -> None:
     state1.grid[2, 2] = TileType.BRICK
 
     obs1 = builder.build(state1, player_id=0, copy=True)
-    assert obs1["spatial"][2, 2, 2] == 1.0  # Brick wall
+    assert obs1["spatial"][CH_BRICK, 2, 2] == 1.0  # Brick wall
 
     state2 = create_clean_game_state()
     state2.grid[2, 2] = TileType.EMPTY
 
     obs2 = builder.build(state2, player_id=0, copy=True)
-    assert obs2["spatial"][2, 2, 2] == 0.0
-    assert obs2["spatial"][0, 2, 2] == 1.0  # Empty
+    assert obs2["spatial"][CH_BRICK, 2, 2] == 0.0
+    assert obs2["spatial"][CH_EMPTY, 2, 2] == 1.0  # Empty
 
 
 # ==============================================================================
@@ -690,8 +703,15 @@ def test_perspective_symmetry_integer_and_continuous_coordinates() -> None:
     state.players[1].r = 8.0
     state.players[1].c = 8.5
 
+    # Symmetric power-up pair and symmetric owned-bomb pair exercise the one-hot and own-bomb channels
+    state.powerups[0, 2] = PowerUpType.SHIELD
+    state.powerups[8, 6] = PowerUpType.SHIELD
+    state.bombs.append(BombState(id=0, owner_id=0, r=2.25, c=3.75, timer=33, blast_radius=1))
+    state.bombs.append(BombState(id=1, owner_id=1, r=9.0 - 2.25, c=9.0 - 3.75, timer=33, blast_radius=1))
+
     builder = ObservationBuilder()
     obs0, obs1 = builder.build_both(state)
+    assert obs0["spatial"][CH_OWN_BOMB].sum() == 1.0 and obs1["spatial"][CH_OWN_BOMB].sum() == 1.0
 
     for ch in range(SPATIAL_CHANNELS):
         np.testing.assert_allclose(
@@ -1065,11 +1085,13 @@ def _load_golden_generator():
 
 def test_hot_path_matches_golden_master() -> None:
     """Replays the fixture generator's seeded trajectory and requires bit-exact equality of
-    observations, masks, placement safety and danger maps with the stored fixture."""
+    masks, placement safety and danger maps with the stored fixture. The observation arrays use a
+    different layout than the stored fixture and are compared channel by channel in
+    ``test_layout_v2_preserves_unchanged_channels_against_golden``."""
     golden = np.load(GOLDEN)
     fresh = _load_golden_generator().record_trajectory()
     assert set(fresh) == set(golden.files)
-    for name in golden.files:
+    for name in sorted(set(golden.files) - {"spatial", "scalars"}):
         assert fresh[name].shape == golden[name].shape, name
         np.testing.assert_array_equal(fresh[name], golden[name], err_msg=name)
 
@@ -1164,8 +1186,69 @@ def test_player_one_reachability_channel_routes_around_a_blocking_bomb() -> None
     that tile; the route to ego (0,2) is (1,0),(2,0),(2,1),(2,2),(1,2),(0,2) = 6 steps. Hand-solved."""
     s = _pillars_only_state()
     s.bombs.append(BombState(id=0, owner_id=0, r=8.5, c=7.5, timer=50, blast_radius=1))
-    reach = ObservationBuilder().build_both(s)[1]["spatial"][17]
+    reach = ObservationBuilder().build_both(s)[1]["spatial"][CH_REACH]
     assert reach[0, 0] == pytest.approx(1.0)
     assert reach[1, 0] == pytest.approx(1.0 - 1.0 / 8.0)
     assert reach[0, 1] == 0.0
     assert reach[0, 2] == pytest.approx(1.0 - 6.0 / 8.0)
+
+
+EXPECTED_POWERUP_CHANNEL = {   # hard-coded oracle, independent of the implementation formula
+    PowerUpType.BLAST_UP: 10, PowerUpType.BOMB_UP: 11, PowerUpType.SPEED_UP: 12,
+    PowerUpType.BLAST_DOWN: 13, PowerUpType.BOMB_DOWN: 14, PowerUpType.KICK: 15,
+    PowerUpType.BOMB_PASS: 16, PowerUpType.SHIELD: 17, PowerUpType.MAX_BLAST: 18,
+}
+
+
+def test_observation_shapes() -> None:
+    o0, o1 = ObservationBuilder().build_both(_pillars_only_state())
+    assert SPATIAL_CHANNELS == 23 and SCALAR_DIM == 19
+    assert o0["spatial"].shape == o1["spatial"].shape == (23, 9, 9)
+    assert o0["scalars"].shape == o1["scalars"].shape == (19,)
+
+
+def test_channel_constants_match_layout() -> None:
+    """The named channel indices are the documented layout: world channels 0..18, then self, opponent,
+    reachability and own-bomb."""
+    assert (CH_EMPTY, CH_BOMB, CH_POWERUP_BASE) == (0, 3, 10)
+    assert (CH_SELF, CH_OPP, CH_REACH, CH_OWN_BOMB) == (19, 20, 21, 22)
+    assert WORLD_CHANNELS == 19
+
+
+@pytest.mark.parametrize("ptype, channel", list(EXPECTED_POWERUP_CHANNEL.items()))
+def test_powerups_are_one_hot_non_negative(ptype: PowerUpType, channel: int) -> None:
+    s = _pillars_only_state()
+    s.powerups[0, 2] = ptype
+    o0, o1 = ObservationBuilder().build_both(s)
+    block0 = o0["spatial"][10:19]
+    assert block0.min() == 0.0 and block0.sum() == 1.0
+    assert o0["spatial"][channel, 0, 2] == 1.0
+    assert o1["spatial"][channel, 8, 6] == 1.0        # (0,2) rotated 180 degrees
+
+
+def test_own_bomb_channel_and_opponent_active_bombs_scalar() -> None:
+    s = _pillars_only_state()
+    s.bombs.append(BombState(id=0, owner_id=1, r=2.5, c=0.5, timer=40, blast_radius=1))
+    o0, o1 = ObservationBuilder().build_both(s)
+    assert o0["spatial"][CH_OWN_BOMB].sum() == 0.0
+    assert o1["spatial"][CH_OWN_BOMB][6, 8] == 1.0
+    assert o0["spatial"][CH_BOMB][2, 0] == 1.0 and o1["spatial"][CH_BOMB][6, 8] == 1.0
+    assert o0["scalars"][11] == 1.0     # opponent has 1 of 1 bombs active
+    assert o1["scalars"][4] == 1.0      # self (P1) has 1 of 1 bombs active
+
+
+def test_layout_v2_preserves_unchanged_channels_against_golden() -> None:
+    """(guard) Channels 0-9 equal golden channels 0-9; CH_SELF/CH_OPP/CH_REACH equal golden 15/16/17.
+    Scalars 0-10 equal golden 0-10 and scalars 12-18 equal golden 11-17 (the golden layout lacks the
+    opponent-active-bombs scalar at index 11)."""
+    golden = np.load(GOLDEN)
+    assert golden["spatial"].shape[2] == 18 and golden["scalars"].shape[2] == 18   # stored fixture is the old layout
+    fresh = _load_golden_generator().record_trajectory()
+    g_sp, f_sp = golden["spatial"], fresh["spatial"]
+    np.testing.assert_array_equal(f_sp[:, :, 0:10], g_sp[:, :, 0:10], err_msg="channels 0-9")
+    np.testing.assert_array_equal(f_sp[:, :, CH_SELF], g_sp[:, :, 15], err_msg="self")
+    np.testing.assert_array_equal(f_sp[:, :, CH_OPP], g_sp[:, :, 16], err_msg="opponent")
+    np.testing.assert_array_equal(f_sp[:, :, CH_REACH], g_sp[:, :, 17], err_msg="reachability")
+    g_sc, f_sc = golden["scalars"], fresh["scalars"]
+    np.testing.assert_array_equal(f_sc[:, :, 0:11], g_sc[:, :, 0:11], err_msg="scalars 0-10")
+    np.testing.assert_array_equal(f_sc[:, :, 12:19], g_sc[:, :, 11:18], err_msg="scalars 12-18")

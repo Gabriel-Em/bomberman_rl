@@ -1,6 +1,6 @@
 """Vectorized ego-centric observation builder for 1v1 Bomberman.
 
-Constructs 18x9x9 spatial feature tensors and normalized scalar vectors
+Constructs 23x9x9 spatial feature tensors and 19-float normalized scalar vectors
 with canonical 180-degree perspective invariance for self-play agents.
 """
 
@@ -19,19 +19,35 @@ from bomberman_rl.engine.config import (
     MAX_BOMBS_LIMIT,
     MAX_PLAYER_SPEED,
     BASE_PLAYER_SPEED,
-    SPEED_UP_INCREMENT,
     SHIELD_DURATION,
     TileType,
     MoveAction,
     BombAction,
-    PowerUpType,
 )
 from bomberman_rl.engine.state import GameState, PlayerState, BombState
 from bomberman_rl.engine.physics import BombermanPhysics
 
-SPATIAL_CHANNELS = 18
-DEFAULT_SCALAR_DIM = 18
-FULL_SCALAR_DIM = 19
+# Spatial channel layout (ego frame). Channels 0..WORLD_CHANNELS-1 are player-independent and computed
+# once per tick; the remaining channels are filled per ego player.
+CH_EMPTY = 0
+CH_PILLAR = 1
+CH_BRICK = 2
+CH_BOMB = 3
+CH_BOMB_TIMER = 4
+CH_BOMB_RADIUS = 5
+CH_BOMB_VEL_R = 6
+CH_BOMB_VEL_C = 7
+CH_DANGER = 8
+CH_FLAME = 9
+# One-hot power-up block: channel = CH_POWERUP_BASE + int(PowerUpType) - 1, values in {0.0, 1.0}.
+CH_POWERUP_BASE = 10
+CH_SELF = 19
+CH_OPP = 20
+CH_REACH = 21
+CH_OWN_BOMB = 22
+WORLD_CHANNELS = 19
+SPATIAL_CHANNELS = 23
+SCALAR_DIM = 19
 
 
 def flip_action_to_world(
@@ -268,11 +284,9 @@ class ObservationBuilder:
     of Player 0 or Player 1 via 180-degree tensor rotation and velocity inversion.
     """
 
-    def __init__(self, scalar_dim: int = DEFAULT_SCALAR_DIM) -> None:
-        self.scalar_dim = scalar_dim
-
-        # Pre-allocated world-space buffer for common channels 0..14
-        self._world_spatial = np.zeros((15, GRID_SIZE, GRID_SIZE), dtype=np.float32)
+    def __init__(self) -> None:
+        # Pre-allocated world-space buffer for the player-independent channels
+        self._world_spatial = np.zeros((WORLD_CHANNELS, GRID_SIZE, GRID_SIZE), dtype=np.float32)
         self._world_danger = np.zeros((GRID_SIZE, GRID_SIZE), dtype=np.float32)
         self._world_bfs_p0 = np.zeros((GRID_SIZE, GRID_SIZE), dtype=np.float32)
         self._world_bfs_p1 = np.zeros((GRID_SIZE, GRID_SIZE), dtype=np.float32)
@@ -280,65 +294,45 @@ class ObservationBuilder:
         # Pre-allocated player ego observation buffers
         self._spatial_p0 = np.zeros((SPATIAL_CHANNELS, GRID_SIZE, GRID_SIZE), dtype=np.float32)
         self._spatial_p1 = np.zeros((SPATIAL_CHANNELS, GRID_SIZE, GRID_SIZE), dtype=np.float32)
-        self._scalars_p0 = np.zeros(self.scalar_dim, dtype=np.float32)
-        self._scalars_p1 = np.zeros(self.scalar_dim, dtype=np.float32)
+        self._scalars_p0 = np.zeros(SCALAR_DIM, dtype=np.float32)
+        self._scalars_p1 = np.zeros(SCALAR_DIM, dtype=np.float32)
 
     def _compute_world_channels(self, state: GameState, danger_map: np.ndarray | None = None) -> None:
-        """Compute the 15 world-space channels once per tick.
+        """Compute the player-independent world-space channels once per tick.
 
         ``danger_map`` is the state's chain-aware danger map; it is computed when ``None``."""
         self._world_spatial.fill(0.0)
 
-        # Ch 0: Passable Empty Tile
-        self._world_spatial[0] = (state.grid == TileType.EMPTY).astype(np.float32)
-        # Ch 1: Interior Unbreakable Pillar
-        self._world_spatial[1] = (state.grid == TileType.PILLAR).astype(np.float32)
-        # Ch 2: Breakable Brick Wall
-        self._world_spatial[2] = (state.grid == TileType.BRICK).astype(np.float32)
+        world = self._world_spatial
 
-        # Ch 3..7: Active Bombs
+        # Passable empty tile, interior unbreakable pillar, breakable brick wall
+        world[CH_EMPTY] = state.grid == TileType.EMPTY
+        world[CH_PILLAR] = state.grid == TileType.PILLAR
+        world[CH_BRICK] = state.grid == TileType.BRICK
+
+        # Active bombs: presence, fuse, blast radius and velocity
         for b in state.bombs:
             tr, tc = b.tile
             if 0 <= tr < GRID_SIZE and 0 <= tc < GRID_SIZE:
-                self._world_spatial[3, tr, tc] = 1.0
-                self._world_spatial[4, tr, tc] = float(b.timer) / float(BOMB_TIMER)
-                self._world_spatial[5, tr, tc] = float(b.blast_radius) / float(MAX_BLAST_RADIUS)
+                world[CH_BOMB, tr, tc] = 1.0
+                world[CH_BOMB_TIMER, tr, tc] = float(b.timer) / float(BOMB_TIMER)
+                world[CH_BOMB_RADIUS, tr, tc] = float(b.blast_radius) / float(MAX_BLAST_RADIUS)
                 # Bomb velocity: 0.25 tiles/tick = 5.0 tiles/sec -> normalized to [-1, 1]
-                vy_norm = min(max(b.velocity_r / 0.25, -1.0), 1.0)
-                vx_norm = min(max(b.velocity_c / 0.25, -1.0), 1.0)
-                self._world_spatial[6, tr, tc] = vy_norm
-                self._world_spatial[7, tr, tc] = vx_norm
+                world[CH_BOMB_VEL_R, tr, tc] = min(max(b.velocity_r / 0.25, -1.0), 1.0)
+                world[CH_BOMB_VEL_C, tr, tc] = min(max(b.velocity_c / 0.25, -1.0), 1.0)
 
-        # Ch 8: Chain-Aware Danger Map
+        # Chain-aware danger map
         if danger_map is None:
             danger_map = compute_danger_map(state, out=self._world_danger)
-        self._world_spatial[8] = danger_map
+        world[CH_DANGER] = danger_map
 
-        # Ch 9: Active Flame Remaining Duration
-        self._world_spatial[9] = state.flame_timer.astype(np.float32) / float(FLAME_DURATION)
+        # Active flame remaining duration
+        world[CH_FLAME] = state.flame_timer.astype(np.float32) / float(FLAME_DURATION)
 
-        # Ch 10..14: Power-Up Channels
-        powerup_coords = np.argwhere(state.powerups != PowerUpType.NONE)
-        for r, c in powerup_coords:
-            ptype = state.powerups[r, c]
-            if ptype == PowerUpType.BLAST_UP:
-                self._world_spatial[10, r, c] = 1.0 / 8.0
-            elif ptype == PowerUpType.BLAST_DOWN:
-                self._world_spatial[10, r, c] = -1.0 / 8.0
-            elif ptype == PowerUpType.MAX_BLAST:
-                self._world_spatial[10, r, c] = 1.0
-            elif ptype == PowerUpType.BOMB_UP:
-                self._world_spatial[11, r, c] = 1.0 / 6.0
-            elif ptype == PowerUpType.BOMB_DOWN:
-                self._world_spatial[11, r, c] = -1.0 / 6.0
-            elif ptype == PowerUpType.SPEED_UP:
-                self._world_spatial[12, r, c] = float(SPEED_UP_INCREMENT / (MAX_PLAYER_SPEED - BASE_PLAYER_SPEED))
-            elif ptype == PowerUpType.KICK:
-                self._world_spatial[13, r, c] = 1.0
-            elif ptype == PowerUpType.BOMB_PASS:
-                self._world_spatial[13, r, c] = -1.0
-            elif ptype == PowerUpType.SHIELD:
-                self._world_spatial[14, r, c] = 1.0
+        # One-hot power-up channels: one channel per power-up type
+        pu_r, pu_c = np.nonzero(state.powerups)
+        if pu_r.size:
+            world[CH_POWERUP_BASE + state.powerups[pu_r, pu_c].astype(np.intp) - 1, pu_r, pu_c] = 1.0
 
     def _build_scalars(
         self,
@@ -386,48 +380,26 @@ class ObservationBuilder:
         # Match time remaining
         match_time = float(max(0, MAX_TICKS - state.tick)) / float(MAX_TICKS)
 
-        if len(out) == 18:
-            # 18 floats: self offset (2), opp rel (2), self stats (7), opp upgrades (6), match time (1)
-            out[0] = self_off_r
-            out[1] = self_off_c
-            out[2] = rel_dy
-            out[3] = rel_dx
-            out[4] = self_active_bombs_ratio
-            out[5] = self_max_bombs_norm
-            out[6] = self_blast_radius_norm
-            out[7] = self_speed_norm
-            out[8] = self_kick
-            out[9] = self_pass
-            out[10] = self_shield
-            out[11] = opp_max_bombs_norm
-            out[12] = opp_blast_radius_norm
-            out[13] = opp_speed_norm
-            out[14] = opp_kick
-            out[15] = opp_pass
-            out[16] = opp_shield
-            out[17] = match_time
-        else:
-            # 19 floats (full): includes opp_active_bombs_ratio
-            out[0] = self_off_r
-            out[1] = self_off_c
-            out[2] = rel_dy
-            out[3] = rel_dx
-            out[4] = self_active_bombs_ratio
-            out[5] = self_max_bombs_norm
-            out[6] = self_blast_radius_norm
-            out[7] = self_speed_norm
-            out[8] = self_kick
-            out[9] = self_pass
-            out[10] = self_shield
-            out[11] = opp_active_bombs_ratio
-            out[12] = opp_max_bombs_norm
-            out[13] = opp_blast_radius_norm
-            out[14] = opp_speed_norm
-            out[15] = opp_kick
-            out[16] = opp_pass
-            out[17] = opp_shield
-            if len(out) > 18:
-                out[18] = match_time
+        # self offset (2), opp rel (2), self stats (7), opp stats (7), match time (1)
+        out[0] = self_off_r
+        out[1] = self_off_c
+        out[2] = rel_dy
+        out[3] = rel_dx
+        out[4] = self_active_bombs_ratio
+        out[5] = self_max_bombs_norm
+        out[6] = self_blast_radius_norm
+        out[7] = self_speed_norm
+        out[8] = self_kick
+        out[9] = self_pass
+        out[10] = self_shield
+        out[11] = opp_active_bombs_ratio
+        out[12] = opp_max_bombs_norm
+        out[13] = opp_blast_radius_norm
+        out[14] = opp_speed_norm
+        out[15] = opp_kick
+        out[16] = opp_pass
+        out[17] = opp_shield
+        out[18] = match_time
 
         return out
 
@@ -484,47 +456,57 @@ class ObservationBuilder:
         )
 
         # Assemble Player 0 Spatial Tensor
-        self._spatial_p0[:15] = self._world_spatial
-        self._spatial_p0[15].fill(0.0)
+        sp0 = self._spatial_p0
+        sp0[:WORLD_CHANNELS] = self._world_spatial
+        sp0[CH_SELF].fill(0.0)
         if p0.alive:
-            self._spatial_p0[15, tr0, tc0] = 1.0
+            sp0[CH_SELF, tr0, tc0] = 1.0
 
-        self._spatial_p0[16].fill(0.0)
+        sp0[CH_OPP].fill(0.0)
         if p1.alive:
-            self._spatial_p0[16, opp_tr0, opp_tc0] = 1.0
+            sp0[CH_OPP, opp_tr0, opp_tc0] = 1.0
 
-        self._spatial_p0[17] = self._world_bfs_p0
+        sp0[CH_REACH] = self._world_bfs_p0
+
+        sp0[CH_OWN_BOMB].fill(0.0)
+        for b in state.bombs:
+            if b.owner_id == p0.id:
+                b_tr, b_tc = b.tile
+                if 0 <= b_tr < GRID_SIZE and 0 <= b_tc < GRID_SIZE:
+                    sp0[CH_OWN_BOMB, b_tr, b_tc] = 1.0
         self._build_scalars(state, 0, self._scalars_p0)
 
         # Assemble Player 1 Spatial Tensor via 180-degree rotation of world channels
-        np.copyto(self._spatial_p1[:15], self._world_spatial[:, ::-1, ::-1])
+        sp1 = self._spatial_p1
+        np.copyto(sp1[:WORLD_CHANNELS], self._world_spatial[:, ::-1, ::-1])
 
-        # For bomb channels 3..7, populate directly in ego frame (inverting directional velocities)
+        # Bomb channels are populated directly in the ego frame (inverting directional velocities)
         # to ensure exact continuous symmetry
-        self._spatial_p1[3:8].fill(0.0)
+        sp1[CH_BOMB : CH_BOMB_VEL_C + 1].fill(0.0)
+        sp1[CH_OWN_BOMB].fill(0.0)
         for b in state.bombs:
             b_ego_r = 9.0 - b.r
             b_ego_c = 9.0 - b.c
             b_tr = min(max(math.floor(b_ego_r), 0), last)
             b_tc = min(max(math.floor(b_ego_c), 0), last)
-            self._spatial_p1[3, b_tr, b_tc] = 1.0
-            self._spatial_p1[4, b_tr, b_tc] = float(b.timer) / float(BOMB_TIMER)
-            self._spatial_p1[5, b_tr, b_tc] = float(b.blast_radius) / float(MAX_BLAST_RADIUS)
-            vy_norm = min(max(-b.velocity_r / 0.25, -1.0), 1.0)
-            vx_norm = min(max(-b.velocity_c / 0.25, -1.0), 1.0)
-            self._spatial_p1[6, b_tr, b_tc] = vy_norm
-            self._spatial_p1[7, b_tr, b_tc] = vx_norm
+            sp1[CH_BOMB, b_tr, b_tc] = 1.0
+            sp1[CH_BOMB_TIMER, b_tr, b_tc] = float(b.timer) / float(BOMB_TIMER)
+            sp1[CH_BOMB_RADIUS, b_tr, b_tc] = float(b.blast_radius) / float(MAX_BLAST_RADIUS)
+            sp1[CH_BOMB_VEL_R, b_tr, b_tc] = min(max(-b.velocity_r / 0.25, -1.0), 1.0)
+            sp1[CH_BOMB_VEL_C, b_tr, b_tc] = min(max(-b.velocity_c / 0.25, -1.0), 1.0)
+            if b.owner_id == p1.id:
+                sp1[CH_OWN_BOMB, b_tr, b_tc] = 1.0
 
         # P1 Self and Opponent maps in ego perspective
-        self._spatial_p1[15].fill(0.0)
+        sp1[CH_SELF].fill(0.0)
         if p1.alive:
-            self._spatial_p1[15, tr1, tc1] = 1.0
+            sp1[CH_SELF, tr1, tc1] = 1.0
 
-        self._spatial_p1[16].fill(0.0)
+        sp1[CH_OPP].fill(0.0)
         if p0.alive:
-            self._spatial_p1[16, opp_tr1, opp_tc1] = 1.0
+            sp1[CH_OPP, opp_tr1, opp_tc1] = 1.0
 
-        self._spatial_p1[17] = self._world_bfs_p1[::-1, ::-1]
+        sp1[CH_REACH] = self._world_bfs_p1[::-1, ::-1]
         self._build_scalars(state, 1, self._scalars_p1)
 
         if copy:

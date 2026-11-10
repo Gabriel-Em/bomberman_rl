@@ -11,6 +11,10 @@ Before every step it records, for the current state:
 * ``is_bomb_placement_safe(state, pid)`` for both players,
 * ``compute_danger_map(state)``.
 
+The stored fixture records observation layout v1 (18 spatial channels, 18 scalars); the current
+layout is v2 (23 spatial channels, 19 scalars), so the observation tests map channels explicitly
+instead of comparing it directly.
+
 Regenerate only when the observation or mask contract is deliberately changed; never to make a
 failing test pass.
 

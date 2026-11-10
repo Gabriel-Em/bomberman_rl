@@ -22,7 +22,7 @@ from bomberman_rl.engine.config import (
 )
 from bomberman_rl.engine.env import BombermanEnv
 from bomberman_rl.engine.state import GameState, PlayerState, BombState
-from bomberman_rl.rl.observation import ObservationBuilder, DEFAULT_SCALAR_DIM
+from bomberman_rl.rl.observation import ObservationBuilder, SPATIAL_CHANNELS, SCALAR_DIM
 from bomberman_rl.rl.action_filter import SafetyActionFilter, is_bomb_placement_safe
 from bomberman_rl.rl.rewards import RewardTracker, BRICK_REWARD
 from bomberman_rl.replays.recorder import ReplayEpisode
@@ -36,11 +36,13 @@ from bomberman_rl.training.archive import archive_training_data, clean_training_
 
 def test_network_shapes_and_receptive_field() -> None:
     """Verify ActorCriticNetwork input shapes, spatial trunk, fusion core, and heads."""
-    net = ActorCriticNetwork(spatial_channels=18, scalar_dim=18, hidden_dim=256)
+    net = ActorCriticNetwork(hidden_dim=256)
+    assert net.spatial_channels == SPATIAL_CHANNELS == 23 and net.scalar_dim == SCALAR_DIM == 19
+    assert net.conv_in.weight.shape[1] == 23 and net.scalar_mlp[0].in_features == 19
 
     # Batch of 4
-    spatial = torch.randn(4, 18, 9, 9)
-    scalars = torch.randn(4, 18)
+    spatial = torch.randn(4, SPATIAL_CHANNELS, 9, 9)
+    scalars = torch.randn(4, SCALAR_DIM)
 
     m_logits, b_logits, values = net.forward(spatial, scalars)
     assert m_logits.shape == (4, 5)
@@ -48,8 +50,8 @@ def test_network_shapes_and_receptive_field() -> None:
     assert values.shape == (4,)
 
     # Single unbatched input auto-unsqueezing
-    s_single = torch.randn(18, 9, 9)
-    sc_single = torch.randn(18)
+    s_single = torch.randn(SPATIAL_CHANNELS, 9, 9)
+    sc_single = torch.randn(SCALAR_DIM)
     actions, log_prob, val, probs = net.get_action(s_single, sc_single)
     assert actions.shape == (1, 2)
     assert log_prob.shape == (1,)
@@ -61,8 +63,8 @@ def test_network_shapes_and_receptive_field() -> None:
 def test_action_masking_zeroes_invalid_bomb_prob() -> None:
     """Verify action masking completely zeroes out invalid PLACE_BOMB probability."""
     net = ActorCriticNetwork()
-    spatial = torch.randn(2, 18, 9, 9)
-    scalars = torch.randn(2, 18)
+    spatial = torch.randn(2, SPATIAL_CHANNELS, 9, 9)
+    scalars = torch.randn(2, SCALAR_DIM)
 
     move_mask = torch.ones(2, 5, dtype=torch.bool)
     bomb_mask = torch.ones(2, 2, dtype=torch.bool)
@@ -233,8 +235,8 @@ def test_async_vector_env_multiprocess() -> None:
     venv = AsyncVectorEnv(num_envs=2, seed=999)
     try:
         obs_0, mask_0, obs_1, mask_1, infos = venv.reset()
-        assert obs_0["spatial"].shape == (2, 18, 9, 9)
-        assert obs_0["scalars"].shape == (2, 18)
+        assert obs_0["spatial"].shape == (2, SPATIAL_CHANNELS, 9, 9)
+        assert obs_0["scalars"].shape == (2, SCALAR_DIM)
         assert mask_0["move_mask"].shape == (2, 5)
         assert mask_0["bomb_mask"].shape == (2, 2)
 
@@ -742,8 +744,8 @@ def test_network_bomb_head_bias_initialization() -> None:
 
     with torch.no_grad():
         net.bomb_head.weight.zero_()
-    spatial = torch.zeros(10, 18, 9, 9)
-    scalars = torch.zeros(10, 18)
+    spatial = torch.zeros(10, SPATIAL_CHANNELS, 9, 9)
+    scalars = torch.zeros(10, SCALAR_DIM)
     with torch.no_grad():
         _, _, _, probs = net.get_action(spatial, scalars, torch.ones(10, 5, dtype=torch.bool),
                                         torch.ones(10, 2, dtype=torch.bool))
@@ -1012,8 +1014,8 @@ def test_two_generation_interest_replay_saving() -> None:
         )
 
         # 1. Verify initial probability of PLACE_BOMB is calibrated to ~12-27% (preventing extinction)
-        spatial = torch.zeros(16, 18, 9, 9)
-        scalars = torch.zeros(16, 18)
+        spatial = torch.zeros(16, SPATIAL_CHANNELS, 9, 9)
+        scalars = torch.zeros(16, SCALAR_DIM)
         with torch.no_grad():
             _, _, _, probs = trainer.policy.get_action(spatial, scalars)
         initial_bomb_prob = float(probs["bomb"][:, 1].mean().item())
@@ -1063,7 +1065,7 @@ def test_dual_player_rollout_buffer() -> None:
     )
     try:
         # Buffer dimensions must be expanded to 2 * num_envs
-        assert trainer.buf_spatial.shape == (16, 8, 18, 9, 9)
+        assert trainer.buf_spatial.shape == (16, 8, SPATIAL_CHANNELS, 9, 9)
         assert trainer.buf_rewards.shape == (16, 8)
         assert trainer.buf_actions.shape == (16, 8, 2)
         assert trainer.buf_is_learning.shape == (16, 8)

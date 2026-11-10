@@ -30,7 +30,7 @@ from bomberman_rl.engine.config import (
     PowerUpType,
 )
 from bomberman_rl.engine.env import BombermanEnv
-from bomberman_rl.rl.observation import ObservationBuilder, flip_action_to_world, DEFAULT_SCALAR_DIM
+from bomberman_rl.rl.observation import ObservationBuilder, flip_action_to_world, SPATIAL_CHANNELS, SCALAR_DIM
 from bomberman_rl.rl.rewards import DEFAULT_GAMMA, RewardTracker
 from bomberman_rl.rl.action_filter import SafetyActionFilter
 from bomberman_rl.replays.recorder import ReplayRecorder, ReplayEpisode, cleanup_replays
@@ -184,10 +184,10 @@ class PPOTrainer:
         # Pre-allocate rollout tensors for 2 * num_envs (Slot 0..N-1: Player 0, Slot N..2N-1: Player 1)
         buf_envs = 2 * self.num_envs
         self.buf_spatial = torch.zeros(
-            (self.rollout_steps, buf_envs, 18, 9, 9), dtype=torch.float32, device=self.device
+            (self.rollout_steps, buf_envs, SPATIAL_CHANNELS, 9, 9), dtype=torch.float32, device=self.device
         )
         self.buf_scalars = torch.zeros(
-            (self.rollout_steps, buf_envs, 18), dtype=torch.float32, device=self.device
+            (self.rollout_steps, buf_envs, SCALAR_DIM), dtype=torch.float32, device=self.device
         )
         self.buf_actions = torch.zeros(
             (self.rollout_steps, buf_envs, 2), dtype=torch.int64, device=self.device
@@ -328,7 +328,7 @@ class PPOTrainer:
         )
 
         env = BombermanEnv(seed=self.seed + generation * 1000 + 7)
-        obs_builder = ObservationBuilder(scalar_dim=DEFAULT_SCALAR_DIM)
+        obs_builder = ObservationBuilder()
         reward_tracker = RewardTracker(gamma=self.gamma)
         action_filter = SafetyActionFilter(
             enabled=True, escape_guidance_prob=0.0, rng=np.random.default_rng(self.seed + generation)
@@ -768,8 +768,8 @@ class PPOTrainer:
         # Flatten batch and select all learning transitions (P0 steps + P1 steps where is_p1_learning)
         valid_mask = self.buf_is_learning.reshape(-1)
 
-        b_spatial = self.buf_spatial.reshape(-1, 18, 9, 9)[valid_mask]
-        b_scalars = self.buf_scalars.reshape(-1, 18)[valid_mask]
+        b_spatial = self.buf_spatial.reshape(-1, SPATIAL_CHANNELS, 9, 9)[valid_mask]
+        b_scalars = self.buf_scalars.reshape(-1, SCALAR_DIM)[valid_mask]
         b_actions = self.buf_actions.reshape(-1, 2)[valid_mask]
         b_log_probs = self.buf_log_probs.reshape(-1)[valid_mask]
         b_advantages = self.buf_advantages.reshape(-1)[valid_mask]

@@ -12,6 +12,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.distributions import Categorical
 
+from bomberman_rl.rl.observation import SPATIAL_CHANNELS, SCALAR_DIM
+
 
 class ActionEntropy:
     """Encapsulates movement and bomb entropy with custom head weighting."""
@@ -70,15 +72,15 @@ class ResidualBlock(nn.Module):
 class ActorCriticNetwork(nn.Module):
     """Residual CNN + Scalar MLP Fusion Actor-Critic Network.
 
-    Processes 18-channel 9x9 spatial grid features through 3x3 residual blocks
-    and 18-dim normalized scalar stats, fused into movement and bomb action heads
+    Processes SPATIAL_CHANNELS-channel 9x9 spatial grid features through 3x3 residual blocks
+    and SCALAR_DIM-dim normalized scalar stats, fused into movement and bomb action heads
     and a state-value critic head.
     """
 
     def __init__(
         self,
-        spatial_channels: int = 18,
-        scalar_dim: int = 18,
+        spatial_channels: int = SPATIAL_CHANNELS,
+        scalar_dim: int = SCALAR_DIM,
         num_res_blocks: int = 2,
         hidden_dim: int = 256,
     ) -> None:

@@ -491,7 +491,7 @@ class Renderer:
                     surface.blit(lbl, (px + 3, py + 3))
 
     def _render_safe_space_overlay(self, surface: pygame.Surface, state: GameState) -> None:
-        """Render Reachable Safe Space (Ch 17) overlay for living players."""
+        """Render Reachable Safe Space overlay for living players."""
         for p in state.players:
             if not p.alive:
                 continue

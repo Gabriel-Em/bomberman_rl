@@ -29,8 +29,6 @@ from bomberman_rl.rl.observation import (
     ObservationBuilder,
     compute_danger_map,
     flip_action_to_world,
-    SPATIAL_CHANNELS,
-    DEFAULT_SCALAR_DIM,
 )
 from bomberman_rl.rl.rewards import DEFAULT_GAMMA, RewardTracker
 from bomberman_rl.rl.action_filter import SafetyActionFilter, is_bomb_placement_safe
@@ -189,7 +187,7 @@ class BombermanMatchEnv:
         self.opponent_mix = tuple(float(x) for x in opponent_mix)
         self.max_episode_ticks = max_episode_ticks
         self.env = BombermanEnv(seed=seed, max_ticks=max_episode_ticks)
-        self.obs_builder = ObservationBuilder(scalar_dim=DEFAULT_SCALAR_DIM)
+        self.obs_builder = ObservationBuilder()
         self._danger = np.zeros((GRID_SIZE, GRID_SIZE), dtype=np.float32)
         self.reward_tracker = RewardTracker(gamma=gamma)
         self.action_filter = SafetyActionFilter(
