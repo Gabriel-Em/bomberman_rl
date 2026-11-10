@@ -1,5 +1,8 @@
 """Comprehensive test suite for RL observations, PBRS rewards, and safety action filter."""
 
+import importlib.util
+from pathlib import Path
+
 import numpy as np
 import pytest
 
@@ -33,7 +36,7 @@ from bomberman_rl.rl.rewards import (
     TERMINAL_DRAW,
     DEFAULT_GAMMA,
 )
-from bomberman_rl.rl.action_filter import SafetyActionFilter
+from bomberman_rl.rl.action_filter import SafetyActionFilter, is_bomb_placement_safe
 
 
 def create_clean_game_state() -> GameState:
@@ -1045,3 +1048,124 @@ def test_brick_subsidy_budget_is_below_terminal_win() -> None:
 def test_reward_tracker_rejects_invalid_gamma(bad_gamma: float) -> None:
     with pytest.raises(ValueError):
         RewardTracker(gamma=bad_gamma)
+
+
+FIXTURE_DIR = Path(__file__).parent / "fixtures"
+GOLDEN = FIXTURE_DIR / "hot_path_golden.npz"
+
+
+def _load_golden_generator():
+    spec = importlib.util.spec_from_file_location(
+        "generate_hot_path_golden", FIXTURE_DIR / "generate_hot_path_golden.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_hot_path_matches_golden_master() -> None:
+    """Replays the fixture generator's seeded trajectory and requires bit-exact equality of
+    observations, masks, placement safety and danger maps with the stored fixture."""
+    golden = np.load(GOLDEN)
+    fresh = _load_golden_generator().record_trajectory()
+    assert set(fresh) == set(golden.files)
+    for name in golden.files:
+        assert fresh[name].shape == golden[name].shape, name
+        np.testing.assert_array_equal(fresh[name], golden[name], err_msg=name)
+
+
+def test_danger_is_positive_on_every_blast_tile_even_at_full_fuse() -> None:
+    s = _pillars_only_state()
+    s.bombs.append(BombState(id=0, owner_id=0, r=4.5, c=4.5, timer=60, blast_radius=1))
+    dm = compute_danger_map(s)
+    for r, c in ((4, 4), (3, 4), (5, 4), (4, 3), (4, 5)):
+        assert dm[r, c] > 0.0
+    assert dm[0, 0] == 0.0
+
+
+def test_precomputed_danger_map_gives_identical_masks() -> None:
+    rng = np.random.default_rng(5)
+    for seed in range(200):
+        s = GameState.create_initial(seed=seed)
+        for k in range(int(rng.integers(0, 4))):
+            r, c = int(rng.integers(0, 5)) * 2, int(rng.integers(0, 5)) * 2
+            if s.grid[r, c] == TileType.EMPTY:
+                s.bombs.append(BombState(id=k, owner_id=k % 2, r=r + 0.5, c=c + 0.5,
+                                         timer=int(rng.integers(1, 60)), blast_radius=int(rng.integers(1, 4))))
+        for pid in (0, 1):
+            a = SafetyActionFilter(escape_guidance_prob=1.0, rng=np.random.default_rng(seed)).get_action_mask(s, pid)
+            b = SafetyActionFilter(escape_guidance_prob=1.0, rng=np.random.default_rng(seed)).get_action_mask(
+                s, pid, danger_map=compute_danger_map(s))
+            assert np.array_equal(a["move_mask"], b["move_mask"]) and np.array_equal(a["bomb_mask"], b["bomb_mask"])
+
+
+def test_precomputed_danger_map_gives_identical_observations() -> None:
+    """build_both given the state's own danger map returns exactly the tensors it computes itself."""
+    rng = np.random.default_rng(11)
+    for seed in range(100):
+        s = GameState.create_initial(seed=seed)
+        for k in range(int(rng.integers(0, 4))):
+            r, c = int(rng.integers(0, 5)) * 2, int(rng.integers(0, 5)) * 2
+            if s.grid[r, c] == TileType.EMPTY:
+                s.bombs.append(BombState(id=k, owner_id=k % 2, r=r + 0.5, c=c + 0.5,
+                                         timer=int(rng.integers(1, 60)), blast_radius=int(rng.integers(1, 4))))
+        own = ObservationBuilder().build_both(s)
+        given = ObservationBuilder().build_both(s, danger_map=compute_danger_map(s))
+        for a, b in zip(own, given):
+            assert np.array_equal(a["spatial"], b["spatial"]) and np.array_equal(a["scalars"], b["scalars"])
+
+
+def test_entering_a_blast_lane_from_a_safe_tile_is_allowed_under_guidance() -> None:
+    """Player at (2.5, 0.9) on safe tile (2,0); bomb at (2,2) r=1 with 50 ticks covers (2,1).
+    One RIGHT step crosses into (2,1). Legacy guidance masks it; the simplified filter must allow it."""
+    s = _pillars_only_state()
+    s.players[0].r, s.players[0].c = 2.5, 0.9
+    s.bombs.append(BombState(id=0, owner_id=1, r=2.5, c=2.5, timer=50, blast_radius=1))
+    mask = SafetyActionFilter(escape_guidance_prob=1.0, rng=np.random.default_rng(0)).get_action_mask(s, 0)
+    assert mask["move_mask"][MoveAction.RIGHT]
+
+
+def test_spawn_corner_self_trap_and_safe_alternative() -> None:
+    """(guard) Bricks at (0,2),(2,0): a bomb at (0,0) is a self-trap (masked); a bomb at (0,1) can be
+    escaped via (0,0)->(1,0) (allowed). Hand-solved."""
+    s = _pillars_only_state()
+    s.grid[0, 2] = s.grid[2, 0] = TileType.BRICK
+    assert not is_bomb_placement_safe(s, 0)
+    s.players[0].c = 1.5
+    assert is_bomb_placement_safe(s, 0)
+
+
+def test_placement_is_unsafe_when_the_only_escape_route_is_burning() -> None:
+    """(guard) Brick at (0,2); a bomb at (0,1) blasts (0,0),(0,1) and the brick. The exit is (0,0)->(1,0),
+    outside the blast. With a flame on (1,0) the walk (0,0)->(1,0)->(2,0) is impassable and
+    (0,0) is inside the blast, so no safe tile is reachable. Hand-solved."""
+    s = _pillars_only_state()
+    s.grid[0, 2] = TileType.BRICK
+    s.players[0].c = 1.5
+    assert is_bomb_placement_safe(s, 0)
+    s.flame_timer[1, 0] = 5
+    assert not is_bomb_placement_safe(s, 0)
+
+
+def test_placement_is_unsafe_when_adjacent_bombs_seal_the_exits_unless_bomb_pass() -> None:
+    """(guard) Brickless map, P0 at (0,0) with radius 1. Opponent bombs on (0,1) and (1,0) block both
+    exits; without bomb_pass no tile outside the blast is reachable. With bomb_pass the walk
+    (0,0)->(0,1)->(0,2)->(0,3) ends on (0,3), outside every blast. Hand-solved."""
+    s = _pillars_only_state()
+    s.bombs.append(BombState(id=0, owner_id=1, r=0.5, c=1.5, timer=50, blast_radius=1))
+    s.bombs.append(BombState(id=1, owner_id=1, r=1.5, c=0.5, timer=50, blast_radius=1))
+    assert not is_bomb_placement_safe(s, 0)
+    s.players[0].bomb_pass = True
+    assert is_bomb_placement_safe(s, 0)
+
+
+def test_player_one_reachability_channel_routes_around_a_blocking_bomb() -> None:
+    """(guard) P1 at world (8,8) sees itself at ego (0,0). A bomb on world (8,7) is ego (0,1) and blocks
+    that tile; the route to ego (0,2) is (1,0),(2,0),(2,1),(2,2),(1,2),(0,2) = 6 steps. Hand-solved."""
+    s = _pillars_only_state()
+    s.bombs.append(BombState(id=0, owner_id=0, r=8.5, c=7.5, timer=50, blast_radius=1))
+    reach = ObservationBuilder().build_both(s)[1]["spatial"][17]
+    assert reach[0, 0] == pytest.approx(1.0)
+    assert reach[1, 0] == pytest.approx(1.0 - 1.0 / 8.0)
+    assert reach[0, 1] == 0.0
+    assert reach[0, 2] == pytest.approx(1.0 - 6.0 / 8.0)

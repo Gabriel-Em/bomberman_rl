@@ -5,6 +5,7 @@ with canonical 180-degree perspective invariance for self-play agents.
 """
 
 from __future__ import annotations
+import math
 from collections import deque
 from typing import Any
 import numpy as np
@@ -88,7 +89,9 @@ def compute_danger_map(state: GameState, out: np.ndarray | None = None) -> np.nd
     """Pre-compute the Chain-Aware Danger / Time-to-Impact Map in world coordinates.
 
     Accounts for immediate and recursive chain detonations across all active bombs.
-    For every tile in a future blast path, stores 1.0 - (effective_ticks_to_explosion / 60.0).
+    For every tile in a future blast path, stores
+    max(1.0 - effective_ticks_to_explosion / BOMB_TIMER, 1.0 / BOMB_TIMER), so a tile is in a
+    blast path if and only if its danger is strictly positive.
     If an active flame is already present on the tile, sets the value to 1.0.
     """
     if out is None:
@@ -188,8 +191,7 @@ def compute_danger_map(state: GameState, out: np.ndarray | None = None) -> np.nd
 
     # Populate danger map from tile_earliest_tick
     for (r, c), ticks in tile_earliest_tick.items():
-        danger = 1.0 - (float(ticks) / float(BOMB_TIMER))
-        danger = float(np.clip(danger, 0.0, 1.0))
+        danger = max(1.0 - (float(ticks) / float(BOMB_TIMER)), 1.0 / float(BOMB_TIMER))
         if danger > danger_map[r, c]:
             danger_map[r, c] = danger
 
@@ -281,8 +283,10 @@ class ObservationBuilder:
         self._scalars_p0 = np.zeros(self.scalar_dim, dtype=np.float32)
         self._scalars_p1 = np.zeros(self.scalar_dim, dtype=np.float32)
 
-    def _compute_world_channels(self, state: GameState) -> None:
-        """Compute the 15 world-space channels once per tick."""
+    def _compute_world_channels(self, state: GameState, danger_map: np.ndarray | None = None) -> None:
+        """Compute the 15 world-space channels once per tick.
+
+        ``danger_map`` is the state's chain-aware danger map; it is computed when ``None``."""
         self._world_spatial.fill(0.0)
 
         # Ch 0: Passable Empty Tile
@@ -300,14 +304,15 @@ class ObservationBuilder:
                 self._world_spatial[4, tr, tc] = float(b.timer) / float(BOMB_TIMER)
                 self._world_spatial[5, tr, tc] = float(b.blast_radius) / float(MAX_BLAST_RADIUS)
                 # Bomb velocity: 0.25 tiles/tick = 5.0 tiles/sec -> normalized to [-1, 1]
-                vy_norm = float(np.clip(b.velocity_r / 0.25, -1.0, 1.0))
-                vx_norm = float(np.clip(b.velocity_c / 0.25, -1.0, 1.0))
+                vy_norm = min(max(b.velocity_r / 0.25, -1.0), 1.0)
+                vx_norm = min(max(b.velocity_c / 0.25, -1.0), 1.0)
                 self._world_spatial[6, tr, tc] = vy_norm
                 self._world_spatial[7, tr, tc] = vx_norm
 
         # Ch 8: Chain-Aware Danger Map
-        compute_danger_map(state, out=self._world_danger)
-        self._world_spatial[8] = self._world_danger
+        if danger_map is None:
+            danger_map = compute_danger_map(state, out=self._world_danger)
+        self._world_spatial[8] = danger_map
 
         # Ch 9: Active Flame Remaining Duration
         self._world_spatial[9] = state.flame_timer.astype(np.float32) / float(FLAME_DURATION)
@@ -430,55 +435,52 @@ class ObservationBuilder:
         self,
         state: GameState,
         copy: bool = True,
+        danger_map: np.ndarray | None = None,
     ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
-        """Compute ego observations for both players in a single vectorized pass."""
-        self._compute_world_channels(state)
+        """Compute ego observations for both players in a single vectorized pass.
+
+        ``danger_map`` is the state's world-frame danger map (see ``compute_danger_map``);
+        it is computed when ``None``."""
+        self._compute_world_channels(state, danger_map)
 
         p0 = state.players[0]
         p1 = state.players[1]
 
+        last = GRID_SIZE - 1
+
         # Player 0 ego coordinates (identical to world)
-        tr0 = int(np.clip(np.floor(p0.r), 0, GRID_SIZE - 1))
-        tc0 = int(np.clip(np.floor(p0.c), 0, GRID_SIZE - 1))
-        opp_tr0 = int(np.clip(np.floor(p1.r), 0, GRID_SIZE - 1))
-        opp_tc0 = int(np.clip(np.floor(p1.c), 0, GRID_SIZE - 1))
+        tr0 = min(max(math.floor(p0.r), 0), last)
+        tc0 = min(max(math.floor(p0.c), 0), last)
+        opp_tr0 = min(max(math.floor(p1.r), 0), last)
+        opp_tc0 = min(max(math.floor(p1.c), 0), last)
 
         # Player 1 ego coordinates (180-degree reflection)
-        p1_ego_r = 9.0 - p1.r
-        p1_ego_c = 9.0 - p1.c
-        tr1 = int(np.clip(np.floor(p1_ego_r), 0, GRID_SIZE - 1))
-        tc1 = int(np.clip(np.floor(p1_ego_c), 0, GRID_SIZE - 1))
+        tr1 = min(max(math.floor(9.0 - p1.r), 0), last)
+        tc1 = min(max(math.floor(9.0 - p1.c), 0), last)
+        opp_tr1 = min(max(math.floor(9.0 - p0.r), 0), last)
+        opp_tc1 = min(max(math.floor(9.0 - p0.c), 0), last)
 
-        p0_ego_r = 9.0 - p0.r
-        p0_ego_c = 9.0 - p0.c
-        opp_tr1 = int(np.clip(np.floor(p0_ego_r), 0, GRID_SIZE - 1))
-        opp_tc1 = int(np.clip(np.floor(p0_ego_c), 0, GRID_SIZE - 1))
-
-        # Compute reachable safe tiles flood-fill for both
+        # Reachable safe tiles flood-fill for both players, computed in world coordinates.
         compute_reachable_safe_tiles(
             state,
             p0,
             out=self._world_bfs_p0,
             start_tile=(tr0, tc0),
         )
-
-        ego_grid_p1 = np.rot90(state.grid, 2)
-        ego_flames_p1 = np.rot90(state.flame_timer, 2)
-        ego_bomb_tiles_p1 = {
-            (
-                int(np.clip(np.floor(9.0 - b.r), 0, GRID_SIZE - 1)),
-                int(np.clip(np.floor(9.0 - b.c), 0, GRID_SIZE - 1)),
-            )
-            for b in state.bombs
-        }
+        # Player 1's ego tile (r, c) is world tile (8 - r, 8 - c); its bomb tiles follow the same
+        # reflected-and-clamped convention as the ego bomb channels.
         compute_reachable_safe_tiles(
             state,
             p1,
             out=self._world_bfs_p1,
-            start_tile=(tr1, tc1),
-            grid=ego_grid_p1,
-            flame_timer=ego_flames_p1,
-            bomb_tiles=ego_bomb_tiles_p1,
+            start_tile=(last - tr1, last - tc1),
+            bomb_tiles={
+                (
+                    last - min(max(math.floor(9.0 - b.r), 0), last),
+                    last - min(max(math.floor(9.0 - b.c), 0), last),
+                )
+                for b in state.bombs
+            },
         )
 
         # Assemble Player 0 Spatial Tensor
@@ -495,25 +497,21 @@ class ObservationBuilder:
         self._build_scalars(state, 0, self._scalars_p0)
 
         # Assemble Player 1 Spatial Tensor via 180-degree rotation of world channels
-        for k in range(15):
-            self._spatial_p1[k] = np.rot90(self._world_spatial[k], 2)
+        np.copyto(self._spatial_p1[:15], self._world_spatial[:, ::-1, ::-1])
 
-        # Invert directional velocities for Player 1 ego view
-        self._spatial_p1[6] = -self._spatial_p1[6]
-        self._spatial_p1[7] = -self._spatial_p1[7]
-
-        # For bomb channels 3..7, populate directly in ego frame to ensure exact continuous symmetry
+        # For bomb channels 3..7, populate directly in ego frame (inverting directional velocities)
+        # to ensure exact continuous symmetry
         self._spatial_p1[3:8].fill(0.0)
         for b in state.bombs:
             b_ego_r = 9.0 - b.r
             b_ego_c = 9.0 - b.c
-            b_tr = int(np.clip(np.floor(b_ego_r), 0, GRID_SIZE - 1))
-            b_tc = int(np.clip(np.floor(b_ego_c), 0, GRID_SIZE - 1))
+            b_tr = min(max(math.floor(b_ego_r), 0), last)
+            b_tc = min(max(math.floor(b_ego_c), 0), last)
             self._spatial_p1[3, b_tr, b_tc] = 1.0
             self._spatial_p1[4, b_tr, b_tc] = float(b.timer) / float(BOMB_TIMER)
             self._spatial_p1[5, b_tr, b_tc] = float(b.blast_radius) / float(MAX_BLAST_RADIUS)
-            vy_norm = float(np.clip(-b.velocity_r / 0.25, -1.0, 1.0))
-            vx_norm = float(np.clip(-b.velocity_c / 0.25, -1.0, 1.0))
+            vy_norm = min(max(-b.velocity_r / 0.25, -1.0), 1.0)
+            vx_norm = min(max(-b.velocity_c / 0.25, -1.0), 1.0)
             self._spatial_p1[6, b_tr, b_tc] = vy_norm
             self._spatial_p1[7, b_tr, b_tc] = vx_norm
 
@@ -526,7 +524,7 @@ class ObservationBuilder:
         if p0.alive:
             self._spatial_p1[16, opp_tr1, opp_tc1] = 1.0
 
-        self._spatial_p1[17] = self._world_bfs_p1
+        self._spatial_p1[17] = self._world_bfs_p1[::-1, ::-1]
         self._build_scalars(state, 1, self._scalars_p1)
 
         if copy:

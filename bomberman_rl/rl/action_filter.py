@@ -22,39 +22,6 @@ from bomberman_rl.engine.physics import BombermanPhysics
 from bomberman_rl.rl.observation import flip_action_to_world, flip_action_to_ego, compute_danger_map
 
 
-def is_tile_threatened(
-    state: GameState,
-    r: int,
-    c: int,
-    bombs: list[BombState] | None = None,
-) -> bool:
-    """Check if discrete tile (r, c) is covered by any active bomb's blast cross."""
-    target_bombs = state.bombs if bombs is None else bombs
-    for b in target_bombs:
-        br, bc = int(np.floor(b.r)), int(np.floor(b.c))
-        if (r, c) == (br, bc):
-            return True
-        if r == br and abs(c - bc) <= b.blast_radius:
-            step = 1 if c > bc else -1
-            blocked = False
-            for cc in range(bc + step, c, step):
-                if state.grid[r, cc] != TileType.EMPTY:
-                    blocked = True
-                    break
-            if not blocked:
-                return True
-        elif c == bc and abs(r - br) <= b.blast_radius:
-            step = 1 if r > br else -1
-            blocked = False
-            for rr in range(br + step, r, step):
-                if state.grid[rr, c] != TileType.EMPTY:
-                    blocked = True
-                    break
-            if not blocked:
-                return True
-    return False
-
-
 def find_escape_waypoint(
     state: GameState,
     player: PlayerState,
@@ -82,8 +49,6 @@ def find_escape_waypoint(
         if state.flame_timer[r, c] > 0:
             return False
         if (r, c) in bomb_tiles:
-            return False
-        if is_tile_threatened(state, r, c):
             return False
         return True
 
@@ -145,6 +110,9 @@ def find_escape_waypoint(
     return best_next_tile, min_d_path, best_rem_steps
 
 
+_CARDINAL_DIRS: tuple[tuple[int, int], ...] = ((-1, 0), (1, 0), (0, -1), (0, 1))
+
+
 def is_bomb_placement_safe(
     state: GameState,
     player_id: int,
@@ -153,7 +121,8 @@ def is_bomb_placement_safe(
 
     1. Simulates placing a bomb at the player's current tile (r_b, c_b) with player.blast_radius.
     2. Computes the union of all blast tiles resulting from existing bombs + this hypothetical new bomb
-       (using raycast logic identical to observation.py, stopped by pillars and breakable brick walls).
+       (using raycast logic identical to observation.py, stopped by pillars and breakable brick walls)
+       together with every tile that is currently burning.
     3. Runs an exact BFS starting from (r_b, c_b) up to max_tile_steps = int(player.speed * 2.5).
     4. Safe condition: Returns True ONLY IF the BFS reaches at least ONE passable tile strictly
        outside the hypothetical blast zone (danger == 0 and not on an active flame).
@@ -167,68 +136,65 @@ def is_bomb_placement_safe(
         return False
 
     # Hard syntax checks: cannot place if at max bombs or bomb already on tile
+    bomb_tiles = {b.tile for b in state.bombs}
     active_bombs = sum(1 for b in state.bombs if b.owner_id == player.id)
     if active_bombs >= player.max_bombs:
         return False
-    if any(b.tile == (pr, pc) for b in state.bombs):
+    if (pr, pc) in bomb_tiles:
         return False
     if state.flame_timer[pr, pc] > 0:
         return False
 
-    # Union of blast tiles from existing bombs + hypothetical bomb at (pr, pc)
-    blast_tiles: set[tuple[int, int]] = {(pr, pc)}
-    all_bombs: list[tuple[int, int, int]] = [
-        (b.tile[0], b.tile[1], b.blast_radius) for b in state.bombs
-    ]
-    all_bombs.append((pr, pc, player.blast_radius))
-
-    for br, bc, rad in all_bombs:
-        blast_tiles.add((br, bc))
-        for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+    # Blast tiles: burning tiles plus the rays of every existing bomb and the hypothetical new one
+    grid = state.grid
+    blast = state.flame_timer > 0
+    sources = [(b.tile[0], b.tile[1], b.blast_radius) for b in state.bombs]
+    sources.append((pr, pc, player.blast_radius))
+    for br, bc, rad in sources:
+        if 0 <= br < GRID_SIZE and 0 <= bc < GRID_SIZE:
+            blast[br, bc] = True
+        for dr, dc in _CARDINAL_DIRS:
             for step in range(1, rad + 1):
                 rr = br + dr * step
                 cc = bc + dc * step
                 if not (0 <= rr < GRID_SIZE and 0 <= cc < GRID_SIZE):
                     break
-                if state.grid[rr, cc] == TileType.PILLAR:
+                tile = grid[rr, cc]
+                if tile == TileType.PILLAR:
                     break
-                blast_tiles.add((rr, cc))
-                if state.grid[rr, cc] == TileType.BRICK:
+                blast[rr, cc] = True
+                if tile == TileType.BRICK:
                     break
 
-    # Active flame tiles are also lethal / dangerous
-    for r in range(GRID_SIZE):
-        for c in range(GRID_SIZE):
-            if state.flame_timer[r, c] > 0:
-                blast_tiles.add((r, c))
-
-    # All bombs that block movement
-    blocking_bomb_tiles = {b.tile for b in state.bombs} | {(pr, pc)}
+    # Walkable tiles (empty and not burning); the player's own tile blocks like a bomb once left
+    walkable = ((grid == TileType.EMPTY) & (state.flame_timer == 0)).tolist()
+    blast_rows = blast.tolist()
+    blocking_bomb_tiles = bomb_tiles | {(pr, pc)}
+    bomb_pass = player.bomb_pass
 
     # Max step distance in BFS (conservative 2.5s of travel: int(player.speed * 2.5))
     max_tile_steps = max(1, int(player.speed * 2.5))
 
     queue: deque[tuple[int, int, int]] = deque([(pr, pc, 0)])
-    visited: set[tuple[int, int]] = {(pr, pc)}
+    visited = np.zeros((GRID_SIZE, GRID_SIZE), dtype=bool)
+    visited[pr, pc] = True
 
     while queue:
         r, c, dist = queue.popleft()
 
-        # If this tile is strictly outside blast tiles and not an active bomb, safe escape found!
-        if (r, c) not in blast_tiles and (r, c) not in {b.tile for b in state.bombs}:
+        # A visited tile strictly outside the blast zone is a safe escape
+        if not blast_rows[r][c]:
             return True
 
         if dist >= max_tile_steps:
             continue
 
-        for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+        for dr, dc in _CARDINAL_DIRS:
             nr, nc = r + dr, c + dc
-            if 0 <= nr < GRID_SIZE and 0 <= nc < GRID_SIZE and (nr, nc) not in visited:
-                if state.grid[nr, nc] == TileType.EMPTY and state.flame_timer[nr, nc] == 0:
-                    # Once stepped off (pr, pc), cannot step back onto (pr, pc) nor other bombs
-                    if player.bomb_pass or (nr, nc) not in blocking_bomb_tiles:
-                        visited.add((nr, nc))
-                        queue.append((nr, nc, dist + 1))
+            if 0 <= nr < GRID_SIZE and 0 <= nc < GRID_SIZE and not visited[nr, nc]:
+                if walkable[nr][nc] and (bomb_pass or (nr, nc) not in blocking_bomb_tiles):
+                    visited[nr, nc] = True
+                    queue.append((nr, nc, dist + 1))
 
     return False
 
@@ -251,8 +217,12 @@ class SafetyActionFilter:
         state: GameState,
         player_id: int,
         ego_perspective: bool = True,
+        danger_map: np.ndarray | None = None,
     ) -> dict[str, np.ndarray]:
         """Compute boolean action masks for move and bomb sub-actions.
+
+        ``danger_map`` is the state's world-frame danger map (see ``compute_danger_map``); it is
+        computed when ``None``.
 
         Returns:
             dict with 'move_mask' (5, bool) and 'bomb_mask' (2, bool).
@@ -342,16 +312,16 @@ class SafetyActionFilter:
                 world_move_safe[m_act] = True
 
             # Threat Escape Action Masking
-            # When danger_map[pr, pc] > 0.0 or tile threatened by active bomb
-            # AND curriculum escape guidance triggers (escape_guidance_prob):
+            # When the player stands on a tile with danger_map > 0.0
+            # AND escape guidance triggers (escape_guidance_prob):
             if 0 <= cur_tr < GRID_SIZE and 0 <= cur_tc < GRID_SIZE and state.bombs:
-                danger_map = compute_danger_map(state)
-                in_threat = (danger_map[cur_tr, cur_tc] > 0.0 or is_tile_threatened(state, cur_tr, cur_tc))
-                trigger_curriculum = (
-                    self.escape_guidance_prob >= 1.0
-                    or (self.escape_guidance_prob > 0.0 and self.rng.random() < self.escape_guidance_prob)
-                )
-                if in_threat:
+                if danger_map is None:
+                    danger_map = compute_danger_map(state)
+                if danger_map[cur_tr, cur_tc] > 0.0:
+                    trigger_curriculum = (
+                        self.escape_guidance_prob >= 1.0
+                        or (self.escape_guidance_prob > 0.0 and self.rng.random() < self.escape_guidance_prob)
+                    )
                     if trigger_curriculum:
                         escape_res = find_escape_waypoint(state, player, danger_map)
                         if escape_res is not None:
@@ -391,22 +361,6 @@ class SafetyActionFilter:
                                     world_move_safe[prim] = True
                                 else:
                                     world_move_safe[MoveAction.NOOP] = True
-                else:
-                    # Player is on a safe tile: prevent walking into active bomb blast cross
-                    if trigger_curriculum:
-                        for m_act in (MoveAction.UP, MoveAction.DOWN, MoveAction.LEFT, MoveAction.RIGHT):
-                            if not world_move_safe.get(m_act, False):
-                                continue
-                            p_clone = player.clone()
-                            dummy_kicks: list[Any] = []
-                            BombermanPhysics.move_player(p_clone, m_act, state, kick_impulses=dummy_kicks)
-                            dest_tr, dest_tc = int(np.floor(p_clone.r)), int(np.floor(p_clone.c))
-                            if 0 <= dest_tr < GRID_SIZE and 0 <= dest_tc < GRID_SIZE:
-                                if is_tile_threatened(state, dest_tr, dest_tc) or danger_map[dest_tr, dest_tc] > 0.0:
-                                    world_move_safe[m_act] = False
-
-                        if not any(world_move_safe.values()):
-                            world_move_safe[MoveAction.NOOP] = True
 
             # Ensure at least one action remains unmasked (fallback to NOOP)
             if not any(world_move_safe.values()):

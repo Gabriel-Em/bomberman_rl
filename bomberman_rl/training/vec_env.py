@@ -54,6 +54,7 @@ DEBUFF_TYPES: set[PowerUpType] = {
     PowerUpType.BLAST_DOWN,
     PowerUpType.BOMB_DOWN,
 }
+_DEBUFF_ARRAY = np.array([int(PowerUpType.BLAST_DOWN), int(PowerUpType.BOMB_DOWN)], dtype=np.int8)
 
 
 class HeuristicOpponent:
@@ -189,6 +190,7 @@ class BombermanMatchEnv:
         self.max_episode_ticks = max_episode_ticks
         self.env = BombermanEnv(seed=seed, max_ticks=max_episode_ticks)
         self.obs_builder = ObservationBuilder(scalar_dim=DEFAULT_SCALAR_DIM)
+        self._danger = np.zeros((GRID_SIZE, GRID_SIZE), dtype=np.float32)
         self.reward_tracker = RewardTracker(gamma=gamma)
         self.action_filter = SafetyActionFilter(
             enabled=True, escape_guidance_prob=escape_guidance_prob, rng=np.random.default_rng(seed)
@@ -251,9 +253,10 @@ class BombermanMatchEnv:
         self.sample_opponent(self.past_checkpoint_paths)
         self._match_stats = MatchStats()
 
-        obs_0, obs_1 = self.obs_builder.build_both(self.env.state, copy=False)
-        mask_0 = self.action_filter.get_action_mask(self.env.state, 0, ego_perspective=True)
-        mask_1 = self.action_filter.get_action_mask(self.env.state, 1, ego_perspective=True)
+        danger = compute_danger_map(self.env.state, out=self._danger)
+        obs_0, obs_1 = self.obs_builder.build_both(self.env.state, copy=False, danger_map=danger)
+        mask_0 = self.action_filter.get_action_mask(self.env.state, 0, ego_perspective=True, danger_map=danger)
+        mask_1 = self.action_filter.get_action_mask(self.env.state, 1, ego_perspective=True, danger_map=danger)
 
         info = {
             "opponent_type": self.opponent_type,
@@ -312,10 +315,12 @@ class BombermanMatchEnv:
         if new_bricks > 0:
             self._match_stats.bricks_destroyed += new_bricks
             # Debuffs can only spawn when bricks are destroyed
-            for r in range(GRID_SIZE):
-                for c in range(GRID_SIZE):
-                    if state_before.powerups[r, c] == PowerUpType.NONE and self.env.state.powerups[r, c] in DEBUFF_TYPES:
-                        self._match_stats.debuffs_spawned += 1
+            self._match_stats.debuffs_spawned += int(
+                np.count_nonzero(
+                    (state_before.powerups == PowerUpType.NONE)
+                    & np.isin(self.env.state.powerups, _DEBUFF_ARRAY)
+                )
+            )
 
         # Track powerups collected
         for pid, player in enumerate(self.env.state.players):
@@ -397,9 +402,10 @@ class BombermanMatchEnv:
             self.sample_opponent(self.past_checkpoint_paths)
             self._match_stats = MatchStats()
 
-        obs_0, obs_1 = self.obs_builder.build_both(self.env.state, copy=False)
-        mask_0 = self.action_filter.get_action_mask(self.env.state, 0, ego_perspective=True)
-        mask_1 = self.action_filter.get_action_mask(self.env.state, 1, ego_perspective=True)
+        danger = compute_danger_map(self.env.state, out=self._danger)
+        obs_0, obs_1 = self.obs_builder.build_both(self.env.state, copy=False, danger_map=danger)
+        mask_0 = self.action_filter.get_action_mask(self.env.state, 0, ego_perspective=True, danger_map=danger)
+        mask_1 = self.action_filter.get_action_mask(self.env.state, 1, ego_perspective=True, danger_map=danger)
 
         info = {
             "opponent_type": self.opponent_type,
