@@ -31,7 +31,7 @@ from bomberman_rl.rl.observation import (
     SPATIAL_CHANNELS,
     DEFAULT_SCALAR_DIM,
 )
-from bomberman_rl.rl.rewards import RewardTracker
+from bomberman_rl.rl.rewards import DEFAULT_GAMMA, RewardTracker
 from bomberman_rl.rl.action_filter import SafetyActionFilter, is_bomb_placement_safe
 from bomberman_rl.training.diagnostics import MatchStats
 
@@ -176,12 +176,13 @@ class BombermanMatchEnv:
         safety_filter_prob: float = 1.0,
         checkpoint_dir: str = "./checkpoints",
         max_episode_ticks: int = MAX_TICKS,
+        gamma: float = DEFAULT_GAMMA,
     ) -> None:
         self.rng = np.random.RandomState(seed)
         self.max_episode_ticks = max_episode_ticks
         self.env = BombermanEnv(seed=seed, max_ticks=max_episode_ticks)
         self.obs_builder = ObservationBuilder(scalar_dim=DEFAULT_SCALAR_DIM)
-        self.reward_tracker = RewardTracker(self_damage_scale=self_damage_scale)
+        self.reward_tracker = RewardTracker(gamma=gamma)
         self.action_filter = SafetyActionFilter(enabled=True, safety_filter_prob=safety_filter_prob)
         self.heuristic = HeuristicOpponent(seed=seed)
         self.checkpoint_dir = checkpoint_dir
@@ -205,7 +206,6 @@ class BombermanMatchEnv:
     ) -> None:
         self.self_damage_scale = float(self_damage_scale)
         self.safety_filter_prob = float(safety_filter_prob)
-        self.reward_tracker.self_damage_scale = self.self_damage_scale
         self.action_filter.placement_filter_prob = self.safety_filter_prob
         if escape_guidance_prob is not None:
             self.action_filter.escape_guidance_prob = float(escape_guidance_prob)
@@ -298,8 +298,9 @@ class BombermanMatchEnv:
         raw_obs, env_rews, terminated, truncated, env_info = self.env.step([w_act_0, w_act_1])
 
         # Step modular rewards & telemetry
+        genuine_truncation = bool(truncated and not env_info.get("truncated", False))
         step_rews, step_tel = self.reward_tracker.step(
-            state_before, [w_act_0, w_act_1], self.env.state, terminated, truncated
+            state_before, [w_act_0, w_act_1], self.env.state, terminated, genuine_truncation
         )
 
         p0_reward = float(step_rews["player_0"])
@@ -426,6 +427,7 @@ class SyncVectorEnv:
         self_damage_scale: float = 0.25,
         safety_filter_prob: float = 1.0,
         max_episode_ticks: int = MAX_TICKS,
+        gamma: float = DEFAULT_GAMMA,
     ) -> None:
         self.num_envs = num_envs
         self.envs = [
@@ -434,6 +436,7 @@ class SyncVectorEnv:
                 self_damage_scale=self_damage_scale,
                 safety_filter_prob=safety_filter_prob,
                 max_episode_ticks=max_episode_ticks,
+                gamma=gamma,
             )
             for i in range(num_envs)
         ]
@@ -581,12 +584,14 @@ def _worker_fn(
     self_damage_scale: float,
     safety_filter_prob: float,
     max_episode_ticks: int = MAX_TICKS,
+    gamma: float = DEFAULT_GAMMA,
 ) -> None:
     env = BombermanMatchEnv(
         seed=seed,
         self_damage_scale=self_damage_scale,
         safety_filter_prob=safety_filter_prob,
         max_episode_ticks=max_episode_ticks,
+        gamma=gamma,
     )
     while True:
         try:
@@ -631,6 +636,7 @@ class AsyncVectorEnv:
         self_damage_scale: float = 0.25,
         safety_filter_prob: float = 1.0,
         max_episode_ticks: int = MAX_TICKS,
+        gamma: float = DEFAULT_GAMMA,
     ) -> None:
         self.num_envs = num_envs
         self.closed = False
@@ -644,7 +650,7 @@ class AsyncVectorEnv:
             w_seed = None if seed is None else seed + i
             proc = ctx.Process(
                 target=_worker_fn,
-                args=(child_pipe, w_seed, self_damage_scale, safety_filter_prob, max_episode_ticks),
+                args=(child_pipe, w_seed, self_damage_scale, safety_filter_prob, max_episode_ticks, gamma),
                 daemon=True,
             )
             proc.start()

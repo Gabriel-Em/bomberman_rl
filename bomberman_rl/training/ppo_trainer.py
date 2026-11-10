@@ -33,7 +33,7 @@ from bomberman_rl.engine.config import (
 )
 from bomberman_rl.engine.env import BombermanEnv
 from bomberman_rl.rl.observation import ObservationBuilder, flip_action_to_world, DEFAULT_SCALAR_DIM
-from bomberman_rl.rl.rewards import RewardTracker
+from bomberman_rl.rl.rewards import DEFAULT_GAMMA, RewardTracker
 from bomberman_rl.rl.action_filter import SafetyActionFilter
 from bomberman_rl.replays.recorder import ReplayRecorder, ReplayEpisode, cleanup_replays
 from bomberman_rl.training.network import ActorCriticNetwork
@@ -176,7 +176,7 @@ class PPOTrainer:
         rollout_steps: int = 512,
         total_generations: int = 500,
         learning_rate: float = 3e-4,
-        gamma: float = 0.99,
+        gamma: float = DEFAULT_GAMMA,
         gae_lambda: float = 0.95,
         clip_ratio: float = 0.2,
         value_loss_coef: float = 0.5,
@@ -309,6 +309,7 @@ class PPOTrainer:
             self_damage_scale=curriculum.self_damage_scale,
             safety_filter_prob=curriculum.placement_filter_prob,
             max_episode_ticks=curriculum.max_episode_ticks,
+            gamma=self.gamma,
         )
 
     @property
@@ -418,7 +419,7 @@ class PPOTrainer:
 
         env = BombermanEnv(seed=self.seed + generation * 1000 + 7)
         obs_builder = ObservationBuilder(scalar_dim=DEFAULT_SCALAR_DIM)
-        reward_tracker = RewardTracker(self_damage_scale=1.0)
+        reward_tracker = RewardTracker(gamma=self.gamma)
         action_filter = SafetyActionFilter(enabled=True, safety_filter_prob=0.0)
 
         obs_builder.build_both(env.state)

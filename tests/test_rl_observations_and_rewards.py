@@ -11,6 +11,7 @@ from bomberman_rl.engine.config import (
     MoveAction,
     BombAction,
     PowerUpType,
+    NUM_BRICK_WALLS,
 )
 from bomberman_rl.engine.state import GameState, PlayerState, BombState
 from bomberman_rl.engine.physics import BombermanPhysics
@@ -25,17 +26,12 @@ from bomberman_rl.rl.observation import (
     flip_action_to_ego,
 )
 from bomberman_rl.rl.rewards import (
-    CurriculumLethalityScheduler,
     RewardTracker,
     compute_pbrs_potential,
-    compute_danger_potential,
-    check_players_connected,
     BRICK_REWARD,
-    CONNECTIVITY_REWARD,
-    AUXILIARY_REWARD_CAP,
     TERMINAL_WIN,
-    SURVIVAL_BONUS,
     TERMINAL_DRAW,
+    DEFAULT_GAMMA,
 )
 from bomberman_rl.rl.action_filter import SafetyActionFilter
 
@@ -265,16 +261,20 @@ def test_chain_reaction_blocked_by_pillar() -> None:
 # ==============================================================================
 
 
+
 def test_zero_sum_loop_immunity_pbrs() -> None:
     """Force a player to pick up BLAST_UP then BLAST_DOWN 10 times in a row.
 
-    Verify the cumulative shaping reward is exactly 0.0.
+    Hand-solved for gamma=0.995, Phi(blast+1) = 0.03: each pickup pays gamma*0.03 = 0.02985 and
+    each drop pays -0.03, so the undiscounted cycle sum is -0.00015 while the gamma-discounted
+    sum, sum_t gamma^t F_t = gamma^T Phi_T - Phi_0 = 0, vanishes exactly.
     """
+    g = 0.995
     state_prev = create_clean_game_state()
-    tracker = RewardTracker()
+    tracker = RewardTracker(gamma=g)
     tracker.reset(state_prev)
 
-    cumulative_pbrs_reward = 0.0
+    shaping: list[float] = []
 
     for cycle in range(10):
         # 1. Pick up BLAST_UP
@@ -287,7 +287,8 @@ def test_zero_sum_loop_immunity_pbrs() -> None:
             terminated=False,
             truncated=False,
         )
-        cumulative_pbrs_reward += telemetry["player_0"]["pbrs_stats"]
+        assert telemetry["player_0"]["pbrs_stats"] == pytest.approx(0.02985, abs=1e-12)
+        shaping.append(telemetry["player_0"]["pbrs_stats"])
         state_prev = state_after_up
 
         # 2. Pick up BLAST_DOWN
@@ -300,16 +301,20 @@ def test_zero_sum_loop_immunity_pbrs() -> None:
             terminated=False,
             truncated=False,
         )
-        cumulative_pbrs_reward += telemetry["player_0"]["pbrs_stats"]
+        assert telemetry["player_0"]["pbrs_stats"] == pytest.approx(-0.03, abs=1e-12)
+        shaping.append(telemetry["player_0"]["pbrs_stats"])
         state_prev = state_after_down
 
-    assert np.isclose(cumulative_pbrs_reward, 0.0, atol=1e-7), (
-        f"PBRS loop immunity violated! Cumulative reward after 10 loops: {cumulative_pbrs_reward}"
+    assert sum(shaping) == pytest.approx(-0.0015, abs=1e-12)
+    discounted = sum(f * g ** t for t, f in enumerate(shaping))
+    assert discounted == pytest.approx(0.0, abs=1e-12), (
+        f"Discounted PBRS loop immunity violated! Cumulative reward after 10 loops: {discounted}"
     )
 
 
+
 def test_pbrs_all_stat_upgrades() -> None:
-    """Verify potential values and step shaping for all buff types."""
+    """Verify potential values and gamma-discounted step shaping for all buff types."""
     p = PlayerState(id=0, r=0.5, c=0.5)
     # Initial base stats
     assert compute_pbrs_potential(p) == 0.0
@@ -337,6 +342,39 @@ def test_pbrs_all_stat_upgrades() -> None:
     # Shield expires -> reverts 0.05
     p.shield_timer = 0
     assert np.isclose(compute_pbrs_potential(p), 0.03 + 0.04 + 0.06 + 0.06, atol=1e-6)
+
+    # Step shaping F = gamma * Phi(s') - Phi(s) over the same upgrade chain (gamma=0.99), with the
+    # terminal transition zeroing Phi. Hand-solved potentials: 0, 0.03, 0.07, 0.13, 0.19, 0.24.
+    g = 0.99
+    potentials = [0.0, 0.03, 0.07, 0.13, 0.19, 0.24]
+    state = create_clean_game_state()
+    tracker = RewardTracker(gamma=g)
+    tracker.reset(state)
+    upgrades = [
+        lambda pl: setattr(pl, "max_bombs", 2),
+        lambda pl: setattr(pl, "speed", 3.0),
+        lambda pl: setattr(pl, "can_kick", True),
+        lambda pl: setattr(pl, "bomb_pass", True),
+        lambda pl: setattr(pl, "shield_timer", 50),
+    ]
+    shaping = []
+    for apply_upgrade in upgrades:
+        after = state.clone()
+        apply_upgrade(after.players[0])
+        _, tel = tracker.step(state, [(0, 0), (0, 0)], after, False, False)
+        shaping.append(tel["player_0"]["pbrs_stats"])
+        state = after
+    expected = [g * potentials[i + 1] - potentials[i] for i in range(5)]
+    assert shaping == pytest.approx(expected, abs=1e-12)
+
+    # Terminal transition with the stats intact: Phi(s') = 0, so F = -Phi(s) = -0.24 and
+    # sum_t gamma^t F_t = gamma^T * 0 - Phi_0 = 0.
+    ended = state.clone()
+    ended.players[1].alive = False
+    _, tel = tracker.step(state, [(0, 0), (0, 0)], ended, True, False)
+    shaping.append(tel["player_0"]["pbrs_stats"])
+    assert shaping[-1] == pytest.approx(-0.24, abs=1e-12)
+    assert sum(f * g ** t for t, f in enumerate(shaping)) == pytest.approx(0.0, abs=1e-12)
 
 
 # ==============================================================================
@@ -374,55 +412,9 @@ def test_brick_destruction_reward_and_attribution() -> None:
     assert np.isclose(telemetry["player_1"]["brick_destruction"], BRICK_REWARD, atol=1e-5)
 
 
-def test_map_connectivity_opening_reward() -> None:
-    """Verify +0.05 bonus awarded once on the exact tick the separating wall is breached."""
-    state_before = create_clean_game_state()
-    # Create a vertical wall dividing the board at col 4
-    for r in range(GRID_SIZE):
-        state_before.grid[r, 4] = TileType.BRICK
 
-    assert not check_players_connected(state_before.grid, (0, 0), (8, 8))
-
-    # Breaching step: P0 bomb destroys brick at (2, 4)
-    state_after = state_before.clone()
-    state_after.grid[2, 4] = TileType.EMPTY
-    state_after.flame_owner_mask[2, 4] = 1 << 0
-
-    assert check_players_connected(state_after.grid, (0, 0), (8, 8))
-
-    tracker = RewardTracker()
-    tracker.reset(state_before)
-
-    rewards, telemetry = tracker.step(
-        state_before,
-        actions=[(0, 0), (0, 0)],
-        state_after=state_after,
-        terminated=False,
-        truncated=False,
-    )
-
-    # P0 opened the connection -> receives +0.05
-    assert np.isclose(telemetry["player_0"]["connectivity"], CONNECTIVITY_REWARD, atol=1e-5)
-    assert telemetry["player_1"]["connectivity"] == 0.0
-
-    # Subsequent step: bonus should NOT be awarded again
-    state_after2 = state_after.clone()
-    state_after2.grid[4, 4] = TileType.EMPTY
-    state_after2.flame_owner_mask[4, 4] = 1 << 0
-
-    rewards2, telemetry2 = tracker.step(
-        state_after,
-        actions=[(0, 0), (0, 0)],
-        state_after=state_after2,
-        terminated=False,
-        truncated=False,
-    )
-    assert telemetry2["player_0"]["connectivity"] == 0.0
-    assert telemetry2["player_1"]["connectivity"] == 0.0
-
-
-def test_terminal_win_loss_draw_and_self_damage_annealing() -> None:
-    """Verify terminal rewards: Win (+1.0), Draw (-0.2), and Loss scaling for own-bomb suicide."""
+def test_terminal_win_loss_draw_are_zero_sum() -> None:
+    """Verify terminal rewards: Win (+1.0) / Loss (-1.0) independent of whose flame killed, Draw (0.0)."""
     state_before = create_clean_game_state()
 
     # 1. Player 0 wins, Player 1 killed by P0 bomb
@@ -431,34 +423,28 @@ def test_terminal_win_loss_draw_and_self_damage_annealing() -> None:
     p1_tile = state_win.players[1].tile
     state_win.flame_owner_mask[p1_tile[0], p1_tile[1]] = 1 << 0  # Killed by P0
 
-    tracker = RewardTracker(self_damage_scale=0.25)
+    tracker = RewardTracker()
     tracker.reset(state_before)
     _, tel = tracker.step(state_before, [(0, 0), (0, 0)], state_win, terminated=True, truncated=False)
 
     assert tel["player_0"]["win"] == TERMINAL_WIN
     assert tel["player_1"]["loss"] == -1.0
 
-    # 2. Player 0 commits suicide with own bomb during early curriculum (scale=0.25)
+    # 2. Player 0 commits suicide with own bomb: full loss for P0, full win for P1
     state_suicide = state_before.clone()
     state_suicide.players[0].alive = False
     p0_tile = state_suicide.players[0].tile
     state_suicide.flame_owner_mask[p0_tile[0], p0_tile[1]] = 1 << 0  # Killed by self
 
-    tracker_early = RewardTracker(self_damage_scale=0.25)
-    tracker_early.reset(state_before)
-    _, tel_early = tracker_early.step(state_before, [(0, 0), (0, 0)], state_suicide, terminated=True, truncated=False)
+    tracker_suicide = RewardTracker()
+    tracker_suicide.reset(state_before)
+    rews, tel_suicide = tracker_suicide.step(state_before, [(0, 0), (0, 0)], state_suicide, terminated=True, truncated=False)
 
-    assert tel_early["player_0"]["loss"] == -0.25
-    assert tel_early["player_1"]["win"] == SURVIVAL_BONUS
+    assert tel_suicide["player_0"]["loss"] == -1.0
+    assert tel_suicide["player_1"]["win"] == 1.0
+    assert rews["player_0"] + rews["player_1"] == 0.0
 
-    # 3. Same suicide in late curriculum (scale=1.0)
-    tracker_late = RewardTracker(self_damage_scale=1.0)
-    tracker_late.reset(state_before)
-    _, tel_late = tracker_late.step(state_before, [(0, 0), (0, 0)], state_suicide, terminated=True, truncated=False)
-
-    assert tel_late["player_0"]["loss"] == -1.0
-
-    # 4. Mutual death -> Draw (-0.2)
+    # 3. Mutual death -> Draw (0.0)
     state_draw = state_before.clone()
     state_draw.players[0].alive = False
     state_draw.players[1].alive = False
@@ -469,35 +455,8 @@ def test_terminal_win_loss_draw_and_self_damage_annealing() -> None:
 
     assert tel_draw["player_0"]["draw"] == TERMINAL_DRAW
     assert tel_draw["player_1"]["draw"] == TERMINAL_DRAW
-
-
-def test_curriculum_scheduler() -> None:
-    """Verify linear and cosine annealing of CurriculumLethalityScheduler."""
-    sched = CurriculumLethalityScheduler(initial_scale=0.25, final_scale=1.0, total_steps=100)
-    assert sched.get_scale(0) == 0.25
-    assert sched.get_scale(50) == 0.625
-    assert sched.get_scale(100) == 1.0
-    assert sched.get_scale(200) == 1.0
-
-
-def test_auxiliary_reward_cap() -> None:
-    """Verify strictly monotonic shaping cap: cumulative auxiliary rewards never exceed 0.35."""
-    tracker = RewardTracker(auxiliary_reward_cap=0.35)
-    state = create_clean_game_state()
-    tracker.reset(state)
-
-    # Award large brick reward exceeding 0.35
-    state_after = state.clone()
-    # Simulate 30 bricks destroyed by P0: 30 * 0.015 = 0.45 > 0.35
-    for r in range(1, 6):
-        for c in range(1, 7):
-            state_after.flame_owner_mask[r, c] = 1 << 0
-            state.grid[r, c] = TileType.BRICK
-            state_after.grid[r, c] = TileType.EMPTY
-
-    rewards, tel = tracker.step(state, [(0, 0), (0, 0)], state_after, terminated=False, truncated=False)
-    assert rewards["player_0"] <= 0.35
-    assert np.isclose(tracker.cumulative_aux[0], 0.35, atol=1e-5)
+    assert tel_draw["player_0"]["total"] == 0.0
+    assert tel_draw["player_1"]["total"] == 0.0
 
 
 # ==============================================================================
@@ -623,20 +582,26 @@ def test_chain_reaction_blocked_by_brick_no_early_penetration() -> None:
     assert np.isclose(danger[2, 2], expected_b, atol=1e-5)
 
 
+
 def test_shield_pbrs_zero_sum_cycle() -> None:
-    """Verify shield pickup, active ticks, and expiration sum to exactly 0.0 PBRS reward."""
+    """Verify shield pickup, active ticks, and expiration have a gamma-discounted PBRS sum of exactly 0.0.
+
+    Hand-solved for gamma=0.995, Phi(shield) = 0.05: pickup = 0.04975, each active tick = -0.00025,
+    expiry = -0.05.
+    """
+    g = 0.995
     state_prev = create_clean_game_state()
-    tracker = RewardTracker()
+    tracker = RewardTracker(gamma=g)
     tracker.reset(state_prev)
 
-    cum_rew = 0.0
+    shaping: list[float] = []
 
     # 1. Acquire shield
     state_shield = state_prev.clone()
     state_shield.players[0].shield_timer = 100
     _, tel = tracker.step(state_prev, [(0, 0), (0, 0)], state_shield, False, False)
-    cum_rew += tel["player_0"]["pbrs_stats"]
-    assert np.isclose(tel["player_0"]["pbrs_stats"], 0.05, atol=1e-6)
+    shaping.append(tel["player_0"]["pbrs_stats"])
+    assert tel["player_0"]["pbrs_stats"] == pytest.approx(0.04975, abs=1e-12)
 
     # 2. 5 steps of shield countdown while active (timer > 0)
     curr_state = state_shield
@@ -644,55 +609,19 @@ def test_shield_pbrs_zero_sum_cycle() -> None:
         next_state = curr_state.clone()
         next_state.players[0].shield_timer = t
         _, tel = tracker.step(curr_state, [(0, 0), (0, 0)], next_state, False, False)
-        cum_rew += tel["player_0"]["pbrs_stats"]
-        assert np.isclose(tel["player_0"]["pbrs_stats"], 0.0, atol=1e-6)
+        shaping.append(tel["player_0"]["pbrs_stats"])
+        assert tel["player_0"]["pbrs_stats"] == pytest.approx(-0.00025, abs=1e-12)
         curr_state = next_state
 
     # 3. Shield expires (timer = 0)
     expired_state = curr_state.clone()
     expired_state.players[0].shield_timer = 0
     _, tel = tracker.step(curr_state, [(0, 0), (0, 0)], expired_state, False, False)
-    cum_rew += tel["player_0"]["pbrs_stats"]
-    assert np.isclose(tel["player_0"]["pbrs_stats"], -0.05, atol=1e-6)
+    shaping.append(tel["player_0"]["pbrs_stats"])
+    assert tel["player_0"]["pbrs_stats"] == pytest.approx(-0.05, abs=1e-12)
 
-    # Net cumulative reward must be exactly 0.0
-    assert np.isclose(cum_rew, 0.0, atol=1e-7)
-
-
-def test_connectivity_bonus_not_awarded_if_initially_connected() -> None:
-    """If map starts already connected, no connectivity opening bonus should be awarded."""
-    state = create_clean_game_state()  # Clean map without bricks -> players connected
-    tracker = RewardTracker()
-    tracker.reset(state)
-
-    assert tracker.connectivity_awarded == True
-
-    # Destroy a brick
-    state_after = state.clone()
-    state.grid[2, 2] = TileType.BRICK
-    state_after.grid[2, 2] = TileType.EMPTY
-    state_after.flame_owner_mask[2, 2] = 1 << 0
-
-    _, tel = tracker.step(state, [(0, 0), (0, 0)], state_after, False, False)
-    assert tel["player_0"]["connectivity"] == 0.0
-
-
-def test_p1_connectivity_opening_attribution() -> None:
-    """If Player 1's bomb breaches the separating wall, Player 1 receives the +0.05 bonus."""
-    state_before = create_clean_game_state()
-    for r in range(GRID_SIZE):
-        state_before.grid[r, 4] = TileType.BRICK
-
-    state_after = state_before.clone()
-    state_after.grid[6, 4] = TileType.EMPTY
-    state_after.flame_owner_mask[6, 4] = 1 << 1  # P1 bomb
-
-    tracker = RewardTracker()
-    tracker.reset(state_before)
-
-    _, tel = tracker.step(state_before, [(0, 0), (0, 0)], state_after, False, False)
-    assert tel["player_0"]["connectivity"] == 0.0
-    assert np.isclose(tel["player_1"]["connectivity"], CONNECTIVITY_REWARD, atol=1e-5)
+    # Gamma-discounted cumulative shaping must be exactly 0.0
+    assert sum(f * g ** t for t, f in enumerate(shaping)) == pytest.approx(0.0, abs=1e-12)
 
 
 def test_action_filter_all_directions_blocked_safe_fallback() -> None:
@@ -812,8 +741,9 @@ def test_danger_map_same_wave_brick_ray_blocking() -> None:
     assert np.isclose(danger[2, 1], expected_10, atol=1e-5)
 
 
-def test_dying_player_flame_extinction_suicide_scale() -> None:
-    """Verify that when a player dies on the last tick of a flame (flame_timer == 1), suicide scale is applied."""
+
+def test_dying_player_flame_extinction_is_full_loss() -> None:
+    """Verify that a player dying on the last tick of their own flame (flame_timer == 1) takes the full -1.0 loss."""
     from bomberman_rl.engine.physics import BombermanPhysics
     state = create_clean_game_state()
     # Flame at (0, 0) with timer = 1 owned by Player 0
@@ -829,16 +759,22 @@ def test_dying_player_flame_extinction_suicide_scale() -> None:
     assert state_after.flame_timer[0, 0] == 0
     assert state_after.flame_owner_mask[0, 0] == 0
 
-    tracker = RewardTracker(self_damage_scale=0.25)
+    tracker = RewardTracker()
     tracker.reset(state_before)
     _, telemetry = tracker.step(state_before, [(0, 0), (0, 0)], state_after, terminated=True, truncated=False)
 
-    # In early curriculum, suicide must be -0.25, NOT -1.0
-    assert np.isclose(telemetry["player_0"]["loss"], -0.25, atol=1e-5)
+    # Self-kill is a full loss for the dead player and a full win for the survivor.
+    assert telemetry["player_0"]["loss"] == -1.0
+    assert telemetry["player_1"]["win"] == 1.0
 
 
-def test_pbrs_potential_retains_value_on_death() -> None:
-    """Verify that player death does NOT wipe PBRS stats or penalize collected powerups."""
+
+def test_pbrs_potential_is_zeroed_on_terminal_transition() -> None:
+    """Verify that the terminal transition zeroes Phi(s'), so a dying player holding stats receives F = -Phi(s).
+
+    Hand-solved: blast 4 -> 0.09, bombs 3 -> 0.06, speed 3.5 (two increments) -> 0.08, kick -> 0.06,
+    so Phi(s) = 0.29 and the dying player's step shaping is -0.29 on top of the -1.0 loss.
+    """
     state_before = create_clean_game_state()
     # Player 0 has collected upgrades
     state_before.players[0].blast_radius = 4
@@ -847,9 +783,9 @@ def test_pbrs_potential_retains_value_on_death() -> None:
     state_before.players[0].can_kick = True
 
     initial_phi = compute_pbrs_potential(state_before.players[0])
-    assert initial_phi > 0.15
+    assert initial_phi == pytest.approx(0.29, abs=1e-12)
 
-    tracker = RewardTracker(self_damage_scale=0.25)
+    tracker = RewardTracker(gamma=0.995)
     tracker.reset(state_before)
 
     # Player 0 dies from opponent's flame
@@ -857,50 +793,14 @@ def test_pbrs_potential_retains_value_on_death() -> None:
     state_after.players[0].alive = False
     state_after.flame_owner_mask[0, 0] = 1 << 1
 
-    _, telemetry = tracker.step(state_before, [(0, 0), (0, 0)], state_after, terminated=True, truncated=False)
+    rews, telemetry = tracker.step(state_before, [(0, 0), (0, 0)], state_after, terminated=True, truncated=False)
 
-    # Step PBRS reward must be 0.0 (stats did not change on death tick)
-    assert np.isclose(telemetry["player_0"]["pbrs_stats"], 0.0, atol=1e-5)
-    assert np.isclose(telemetry["player_0"]["loss"], -1.0, atol=1e-5)
-
-
-def test_no_spurious_connectivity_bonus_on_default_reset() -> None:
-    """Verify default reset() on an already-connected map awards exactly 0.0 connectivity reward."""
-    state_before = create_clean_game_state()
-    state_after = state_before.clone()
-
-    tracker = RewardTracker()
-    tracker.reset()  # Called without initial_state
-
-    _, tel = tracker.step(state_before, [(0, 0), (0, 0)], state_after, terminated=False, truncated=False)
-    assert tel["player_0"]["connectivity"] == 0.0
-    assert tel["player_1"]["connectivity"] == 0.0
-
-
-def test_connectivity_bonus_attributed_to_actual_breach_brick() -> None:
-    """Verify that if P0 destroys an unrelated brick and P1 breaches the wall, only P1 receives +0.05."""
-    state_before = create_clean_game_state()
-    # Build a dividing wall at col 4
-    for r in range(GRID_SIZE):
-        state_before.grid[r, 4] = TileType.BRICK
-    # Add an unrelated brick near P0's corner
-    state_before.grid[1, 2] = TileType.BRICK
-
-    state_after = state_before.clone()
-    # P0 destroys (1, 2)
-    state_after.grid[1, 2] = TileType.EMPTY
-    state_after.flame_owner_mask[1, 2] = 1 << 0
-    # P1 destroys (4, 4), which breaches the dividing wall
-    state_after.grid[4, 4] = TileType.EMPTY
-    state_after.flame_owner_mask[4, 4] = 1 << 1
-
-    tracker = RewardTracker()
-    tracker.reset(state_before)
-    _, tel = tracker.step(state_before, [(0, 0), (0, 0)], state_after, terminated=False, truncated=False)
-
-    # Only Player 1 breached the wall
-    assert tel["player_0"]["connectivity"] == 0.0
-    assert np.isclose(tel["player_1"]["connectivity"], CONNECTIVITY_REWARD, atol=1e-5)
+    assert telemetry["player_0"]["pbrs_stats"] == pytest.approx(-0.29, abs=1e-12)
+    assert telemetry["player_0"]["loss"] == -1.0
+    assert rews["player_0"] == pytest.approx(-1.29, abs=1e-12)
+    # The survivor holds default stats, so its shaping and total are exactly the win payoff.
+    assert telemetry["player_1"]["pbrs_stats"] == 0.0
+    assert rews["player_1"] == 1.0
 
 
 def test_safety_action_filter_allows_escape_from_flame() -> None:
@@ -953,73 +853,11 @@ def test_safety_action_filter_active_prob_and_single_int() -> None:
     assert len(filtered) == 2
 
 
-def test_auxiliary_cap_exact_component_sum() -> None:
-    """Verify that when auxiliary rewards are capped, all breakdown components sum exactly to total."""
-    tracker = RewardTracker(auxiliary_reward_cap=0.35)
+
+def test_opponent_suicide_pays_survivor_full_win() -> None:
+    """Verify the survivor of an opponent self-kill receives +1.0 and the opponent -1.0 (zero-sum)."""
     state_before = create_clean_game_state()
-    tracker.reset(state_before)
-
-    state_after = state_before.clone()
-    # Player 0 destroys 20 bricks (0.30)
-    for r in range(1, 5):
-        for c in range(1, 6):
-            state_before.grid[r, c] = TileType.BRICK
-            state_after.grid[r, c] = TileType.EMPTY
-            state_after.flame_owner_mask[r, c] = 1 << 0
-
-    # Plus picks up debuff BLAST_DOWN (-0.03)
-    state_after.players[0].blast_radius = 1  # was 1, set to 1 (phi = 0)
-    state_before.players[0].blast_radius = 2  # phi = 0.03 -> delta = -0.03
-
-    rewards, tel = tracker.step(state_before, [(0, 0), (0, 0)], state_after, False, False)
-    log_0 = tracker.episode_logs[0]
-
-    # Verify breakdown sums exactly to total
-    component_sum = log_0.brick_destruction + log_0.pbrs_stats + log_0.connectivity
-    assert np.isclose(component_sum, log_0.total, atol=1e-6)
-    assert log_0.total <= 0.35
-
-
-def test_zero_time_decay_danger_pbrs_and_continuous_escape() -> None:
-    """Verify stationary agent in bomb danger experiences zero time-decay drain and positive escape steps."""
-    state = create_clean_game_state()
     tracker = RewardTracker()
-    tracker.reset(state)
-
-    # Tick 0: Bomb placed at (0, 1)
-    state_after = state.clone()
-    state_after.bombs.append(BombState(id=0, owner_id=0, r=0.5, c=1.5, timer=60, blast_radius=1))
-    _, tel0 = tracker.step(state, [(MoveAction.NOOP, BombAction.PLACE_BOMB), (MoveAction.NOOP, BombAction.NOOP)], state_after, False, False)
-    assert tel0["player_0"]["pbrs_danger"] >= 0.0
-
-    # 10 stationary ticks: countdown from 59 to 50
-    curr_state = state_after
-    for tick in range(10):
-        next_state = curr_state.clone()
-        next_state.bombs[0].timer = 59 - tick
-        _, tel = tracker.step(curr_state, [(MoveAction.NOOP, BombAction.NOOP), (MoveAction.NOOP, BombAction.NOOP)], next_state, False, False)
-        # Verify pbrs_danger is strictly 0.0000 on every stationary tick (zero negative time drain)
-        assert np.isclose(tel["player_0"]["pbrs_danger"], 0.0, atol=1e-6), (
-            f"Tick {tick}: expected strictly 0.0000 stationary pbrs_danger, got {tel['player_0']['pbrs_danger']}"
-        )
-        curr_state = next_state
-
-    # Now Player 0 takes 0.125 sub-tile steps DOWN toward safe tile (1, 0)
-    for step in range(4):
-        step_state = curr_state.clone()
-        step_state.players[0].r = curr_state.players[0].r + 0.125
-        step_state.bombs[0].timer = curr_state.bombs[0].timer - 1
-        _, tel_step = tracker.step(curr_state, [(MoveAction.DOWN, BombAction.NOOP), (MoveAction.NOOP, BombAction.NOOP)], step_state, False, False)
-        assert tel_step["player_0"]["pbrs_danger"] > 0.0, (
-            f"Sub-tile step {step}: expected strictly > 0.0 pbrs_danger, got {tel_step['player_0']['pbrs_danger']}"
-        )
-        curr_state = step_state
-
-
-def test_opponent_suicide_payoff_isolation() -> None:
-    """Verify opponent suicide awards surviving player at most +0.05, not +1.0."""
-    state_before = create_clean_game_state()
-    tracker = RewardTracker(self_damage_scale=0.25)
     tracker.reset(state_before)
 
     # Player 1 places bomb at (8, 7) and blows itself up; Player 0 stays at (0.5, 0.5)
@@ -1029,13 +867,13 @@ def test_opponent_suicide_payoff_isolation() -> None:
     # Fatal flame owned exclusively by Player 1 (suicide)
     state_dead.flame_owner_mask[p1_tile[0], p1_tile[1]] = 1 << 1
 
-    _, tel = tracker.step(state_before, [(MoveAction.NOOP, BombAction.NOOP), (MoveAction.NOOP, BombAction.NOOP)], state_dead, terminated=True, truncated=False)
+    rews, tel = tracker.step(state_before, [(MoveAction.NOOP, BombAction.NOOP), (MoveAction.NOOP, BombAction.NOOP)], state_dead, terminated=True, truncated=False)
 
-    # Player 0 must receive at most +0.05 (survival bonus), NOT +1.0
-    assert tel["player_0"]["win"] <= 0.05, f"Expected <= 0.05 survival bonus on opponent suicide, got {tel['player_0']['win']}"
-    assert tel["player_1"]["loss"] == -0.25  # scale 0.25 * -1.0
+    assert tel["player_0"]["win"] == 1.0
+    assert tel["player_1"]["loss"] == -1.0
+    assert rews["player_0"] + rews["player_1"] == 0.0
 
-    # Conversely, if Player 0's own bomb killed Player 1, Player 0 gets +1.0
+    # If Player 0's own bomb killed Player 1, the payoff is identical.
     state_true_kill = state_before.clone()
     state_true_kill.players[1].alive = False
     state_true_kill.flame_owner_mask[p1_tile[0], p1_tile[1]] = 1 << 0  # Killed by P0
@@ -1043,212 +881,6 @@ def test_opponent_suicide_payoff_isolation() -> None:
     _, tel_kill = tracker.step(state_before, [(MoveAction.NOOP, BombAction.NOOP), (MoveAction.NOOP, BombAction.NOOP)], state_true_kill, terminated=True, truncated=False)
     assert tel_kill["player_0"]["win"] == 1.0
     assert tel_kill["player_1"]["loss"] == -1.0
-
-
-def test_seeded_spawn_and_monotonic_frontier_progression() -> None:
-    """Verify spawn tiles are pre-seeded and continuous frontier reward only awards on new furthest distance."""
-    state_init = create_clean_game_state()
-    tracker = RewardTracker()
-    tracker.reset(state_init)
-
-    # Spawn tile (0, 0) must already be marked visited
-    assert tracker.visited_tiles[0, 0, 0] == True
-    assert tracker.visited_tiles[1, 8, 8] == True
-
-    # Move Player 0 from (0.5, 0.5) to (1.1, 0.5)
-    state_step1 = state_init.clone()
-    state_step1.players[0].r = 1.1
-    state_step1.players[0].c = 0.5
-    _, tel1 = tracker.step(state_init, [(MoveAction.DOWN, BombAction.NOOP), (MoveAction.NOOP, BombAction.NOOP)], state_step1, False, False)
-    frontier_rew1 = tel1["player_0"].get("frontier", 0.0)
-    assert frontier_rew1 > 0.0, f"Expected positive frontier reward moving away from spawn, got {frontier_rew1}"
-
-    # Move back from (1.1, 0.5) to (0.5, 0.5)
-    state_back = state_step1.clone()
-    state_back.players[0].r = 0.5
-    state_back.players[0].c = 0.5
-    _, tel_back = tracker.step(state_step1, [(MoveAction.UP, BombAction.NOOP), (MoveAction.NOOP, BombAction.NOOP)], state_back, False, False)
-    # Returning to (0, 0) must award 0.0 visitation reward and 0.0 frontier reward
-    assert tel_back["player_0"].get("visitation", 0.0) == 0.0, "Returning to spawn tile must award 0.0 visitation"
-    assert tel_back["player_0"].get("frontier", 0.0) == 0.0, "Retreating toward spawn must award 0.0 frontier reward"
-
-
-def test_danger_pbrs_boundary_reset_only_for_new_bomb_threat() -> None:
-    """Verify walking into an old blast zone is penalized even if opponent places a new bomb elsewhere."""
-    tracker = RewardTracker()
-    state_before = create_clean_game_state()
-    # Bomb 0 already exists at (0, 1), threatening (0, 0)
-    state_before.bombs.append(BombState(id=0, owner_id=0, r=0.5, c=1.5, timer=50, blast_radius=1))
-    # Player 0 is on safe tile (1, 0)
-    state_before.players[0].r = 1.5
-    state_before.players[0].c = 0.5
-    tracker.reset(state_before)
-
-    # Next tick: Player 0 moves UP into threatened tile (0, 0). Player 1 places Bomb 1 at (8, 8).
-    state_after = state_before.clone()
-    state_after.players[0].r = 0.5
-    state_after.players[0].c = 0.5
-    state_after.bombs.append(BombState(id=1, owner_id=1, r=8.5, c=8.5, timer=59, blast_radius=1))
-
-    _, tel = tracker.step(
-        state_before,
-        [(MoveAction.UP, BombAction.NOOP), (MoveAction.NOOP, BombAction.PLACE_BOMB)],
-        state_after,
-        False,
-        False,
-    )
-    assert tel["player_0"]["pbrs_danger"] < 0.0, (
-        f"Expected negative pbrs_danger walking into old bomb, got {tel['player_0']['pbrs_danger']}"
-    )
-
-
-def test_brick_reward_not_choked_by_tile_visitation() -> None:
-    """Verify auxiliary reward cap does not starve brick destruction rewards after extensive exploration."""
-    tracker = RewardTracker()
-    state = create_clean_game_state()
-    tracker.reset(state)
-
-    # Player 0 visits 50 novel tiles
-    for step in range(50):
-        st_next = state.clone()
-        st_next.players[0].r = (step % 9) + 0.5
-        st_next.players[0].c = (step // 9) + 0.5
-        tracker.step(
-            state,
-            [(MoveAction.RIGHT, BombAction.NOOP), (MoveAction.NOOP, BombAction.NOOP)],
-            st_next,
-            False,
-            False,
-        )
-        state = st_next
-
-    # Player 0 destroys a brick
-    st_brick = state.clone()
-    st_brick.grid[1, 2] = TileType.EMPTY
-    state.grid[1, 2] = TileType.BRICK
-    st_brick.flame_owner_mask[1, 2] = 1 << 0
-
-    _, tel = tracker.step(
-        state,
-        [(MoveAction.NOOP, BombAction.NOOP), (MoveAction.NOOP, BombAction.NOOP)],
-        st_brick,
-        False,
-        False,
-    )
-    assert np.isclose(tel["player_0"]["brick_destruction"], BRICK_REWARD), (
-        f"Expected brick destruction reward {BRICK_REWARD}, got {tel['player_0']['brick_destruction']}"
-    )
-
-
-def test_custom_spawn_coords_frontier_potential() -> None:
-    """Verify non-standard spawn locations do not award artificial frontier jump on first step."""
-    tracker = RewardTracker()
-    state = create_clean_game_state()
-    state.players[0].r = 2.5
-    state.players[0].c = 2.5
-    tracker.reset(state)
-
-    st_next = state.clone()
-    _, tel = tracker.step(
-        state,
-        [(MoveAction.NOOP, BombAction.NOOP), (MoveAction.NOOP, BombAction.NOOP)],
-        st_next,
-        False,
-        False,
-    )
-    assert tel["player_0"]["frontier"] == 0.0, (
-        f"Expected 0.0 frontier reward on stationary custom spawn, got {tel['player_0']['frontier']}"
-    )
-
-
-def test_corner_rounding_geodesic_waveguide() -> None:
-    """Verify corner-rounding geodesic waveguide rewards:
-    - Bomb at (1, 0)
-    - Player 0 at (1.65, 0.65)
-    - Moving RIGHT toward c=0.75 (into pillar corner) yields strictly negative pbrs_danger
-    - Moving LEFT toward c=0.50 (corridor center) yields strictly positive pbrs_danger
-    - Moving UP toward (0.5, 0.5) yields strictly positive pbrs_danger on every 0.125 sub-tile step
-    - Smoothly transitions to pulling RIGHT toward (0.5, 1.5) once player.r < 1.0.
-    """
-    state = GameState.create_initial(seed=42)
-    state.bombs = [BombState(id=0, owner_id=0, r=1.5, c=0.5, timer=50, blast_radius=2, overlapping_players={0})]
-    state.players[0].r = 1.65
-    state.players[0].c = 0.65
-
-    tracker = RewardTracker()
-    tracker.reset(state)
-
-    # 1. Moving RIGHT toward c=0.75 into pillar corner -> strictly negative pbrs_danger
-    st_right = state.clone()
-    st_right.players[0].c = 0.75
-    _, tel_right = tracker.step(
-        state,
-        [(MoveAction.RIGHT, BombAction.NOOP), (MoveAction.NOOP, BombAction.NOOP)],
-        st_right,
-        False,
-        False,
-    )
-    assert tel_right["player_0"]["pbrs_danger"] < 0.0, (
-        f"Moving RIGHT into pillar corner must yield strictly negative pbrs_danger, got {tel_right['player_0']['pbrs_danger']}"
-    )
-
-    # 2. Moving LEFT toward c=0.50 corridor center -> strictly positive pbrs_danger
-    tracker.reset(state)
-    st_left = state.clone()
-    st_left.players[0].c = 0.50
-    _, tel_left = tracker.step(
-        state,
-        [(MoveAction.LEFT, BombAction.NOOP), (MoveAction.NOOP, BombAction.NOOP)],
-        st_left,
-        False,
-        False,
-    )
-    assert tel_left["player_0"]["pbrs_danger"] > 0.0, (
-        f"Centering LEFT must yield strictly positive pbrs_danger, got {tel_left['player_0']['pbrs_danger']}"
-    )
-
-    # 3. Moving UP toward (0.5, 0.5) on every 0.125 sub-tile step -> strictly positive pbrs_danger
-    curr_state = st_left
-    steps = int(round((1.65 - 1.0) / 0.125))
-    for s in range(steps):
-        next_state = curr_state.clone()
-        next_state.players[0].r = curr_state.players[0].r - 0.125
-        _, tel_up = tracker.step(
-            curr_state,
-            [(MoveAction.UP, BombAction.NOOP), (MoveAction.NOOP, BombAction.NOOP)],
-            next_state,
-            False,
-            False,
-        )
-        assert tel_up["player_0"]["pbrs_danger"] > 0.0, (
-            f"Step {s}: moving UP must yield strictly positive pbrs_danger, got {tel_up['player_0']['pbrs_danger']}"
-        )
-        curr_state = next_state
-
-    # 4. Once player.r < 1.0, smoothly transitions to pulling RIGHT toward (0.5, 1.5)
-    st_round_corner = curr_state.clone()
-    st_round_corner.players[0].r = 0.95
-    st_round_corner.players[0].c = 0.50
-    _, _ = tracker.step(
-        curr_state,
-        [(MoveAction.UP, BombAction.NOOP), (MoveAction.NOOP, BombAction.NOOP)],
-        st_round_corner,
-        False,
-        False,
-    )
-
-    st_right_corridor = st_round_corner.clone()
-    st_right_corridor.players[0].c = 0.625
-    _, tel_round = tracker.step(
-        st_round_corner,
-        [(MoveAction.RIGHT, BombAction.NOOP), (MoveAction.NOOP, BombAction.NOOP)],
-        st_right_corridor,
-        False,
-        False,
-    )
-    assert tel_round["player_0"]["pbrs_danger"] > 0.0, (
-        f"Rounding corner RIGHT must yield strictly positive pbrs_danger, got {tel_round['player_0']['pbrs_danger']}"
-    )
 
 
 def test_threat_escape_action_mask() -> None:
@@ -1288,176 +920,133 @@ def test_action_filter_no_state_mutation_on_kickable_bomb() -> None:
     assert b.velocity_c == 0.0, f"Expected b.velocity_c == 0.0, got {b.velocity_c}"
 
 
-def test_danger_potential_fallback_ignores_unbreakable_pillars() -> None:
-    """Fallback BFS in compute_danger_potential must not treat interior unbreakable pillars as safe tiles."""
-    p = PlayerState(id=0, r=1.5, c=0.5)
-    dmap = np.ones((GRID_SIZE, GRID_SIZE), dtype=np.float32)
-    # Pillar at (1, 1) has danger == 0.0, but is a solid pillar and cannot be an escape tile
-    dmap[1, 1] = 0.0
-    phi = compute_danger_potential(p, dmap)
-    # With no legitimate safe tiles reachable within 6 steps, d_path must be penalized (e.g. >= 7.0)
-    # so phi must be <= -0.08 * (1.0 + 7.0) = -0.64, NEVER -0.16 (which accepted pillar as safe)
-    assert phi <= -0.08 * (1.0 + 7.0), f"Expected phi <= -0.64 (unreachable), got {phi}"
+def _pillars_only_state(seed: int = 0) -> GameState:
+    """Standard map with every brick removed; default player stats; no bombs or power-ups."""
+    state = GameState.create_initial(seed=seed)
+    state.grid[state.grid == TileType.BRICK] = TileType.EMPTY
+    return state
 
 
-def test_danger_potential_trapped_monotonicity() -> None:
-    """A trapped player with 0 reachable safe tiles must have strictly worse potential than a player 5 steps from safety."""
-    state_trapped = GameState.create_initial(seed=42)
-    # Completely box player in (0, 0) with a bomb at (0, 0)
-    state_trapped.players[0].r = 0.5
-    state_trapped.players[0].c = 0.5
-    state_trapped.grid[0, 1] = TileType.BRICK
-    state_trapped.grid[1, 0] = TileType.BRICK
-    b_trap = BombState(id=0, owner_id=0, r=0.5, c=0.5, timer=50, blast_radius=1)
-    state_trapped.bombs = [b_trap]
-    dmap_trapped = compute_danger_map(state_trapped)
-    phi_trapped = compute_danger_potential(state_trapped, state_trapped.players[0], dmap_trapped)
-
-    # State where safe tile is reachable 5 steps away along open top row
-    state_reach = GameState.create_initial(seed=42)
-    state_reach.players[0].r = 0.5
-    state_reach.players[0].c = 0.5
-    for c in range(1, 6):
-        state_reach.grid[0, c] = TileType.EMPTY
-    # Bomb at (0, 0) with blast radius 4 covers up to (0, 4); nearest safe tile is (0, 5) which is 5 steps away
-    b_reach = BombState(id=0, owner_id=0, r=0.5, c=0.5, timer=50, blast_radius=4)
-    state_reach.bombs = [b_reach]
-    dmap_reach = compute_danger_map(state_reach)
-    phi_reach = compute_danger_potential(state_reach, state_reach.players[0], dmap_reach)
-
-    assert phi_trapped < phi_reach, (
-        f"Trapped player potential ({phi_trapped}) must be strictly more negative than 5-step escape ({phi_reach})"
-    )
+def test_no_reward_without_progress_on_brickless_map() -> None:
+    """Property: with no bricks, no power-ups and no terminal event, every reward is exactly 0.
+    Fails on legacy code via visitation/frontier/danger/calm/thrash terms."""
+    rng = np.random.default_rng(1234)
+    for episode in range(20):
+        state = _pillars_only_state(seed=episode)
+        tracker = RewardTracker(gamma=DEFAULT_GAMMA)
+        tracker.reset(state)
+        for t in range(400):
+            actions = [(int(rng.integers(5)), int(rng.random() < 0.1)) for _ in range(2)]
+            before = state.clone()
+            BombermanPhysics.step(state, actions)
+            terminated = not (state.players[0].alive and state.players[1].alive)
+            rewards, telemetry = tracker.step(before, actions, state, terminated, False)
+            if terminated:
+                break
+            assert rewards == {"player_0": 0.0, "player_1": 0.0}, (episode, t, telemetry)
 
 
-def test_anti_thrash_and_calm_shelter_waiting() -> None:
-    """Verify anti-thrash penalty (-0.001 per reversal on same tile) and calm shelter bonus (+0.0005 on safe tile with ticking bomb)."""
-    state = GameState.create_initial(seed=42)
-    state.grid.fill(TileType.EMPTY)
-    state.grid[1, 1] = TileType.PILLAR
-    state.players[0].r = 0.5
-    state.players[0].c = 1.5
-    tracker = RewardTracker()
+def test_bomb_cycle_with_flame_blocked_escape_yields_zero_reward() -> None:
+    """Regression for the danger-PBRS pump observed in gen 384-430 replays: place a bomb at (2,0)
+    while lingering flames block (0,0)-(0,2), wait, escape upward, let the bomb resolve.
+    Nothing is destroyed or collected, so the cumulative reward must be exactly 0 (legacy: > 0)."""
+    state = _pillars_only_state()
+    state.players[0].r, state.players[0].c = 2.5, 0.5
+    for r, c in ((0, 0), (0, 1), (0, 2)):
+        state.flame_timer[r, c] = 9
+        state.flame_owner_mask[r, c] = 0b01
+    tracker = RewardTracker(gamma=DEFAULT_GAMMA)
     tracker.reset(state)
-
-    # 1. First move: LEFT within tile (0, 1)
-    s_before = state.clone()
-    BombermanPhysics.step(state, [(MoveAction.LEFT, BombAction.NOOP), (MoveAction.NOOP, BombAction.NOOP)])
-    rews1, tel1 = tracker.step(s_before, [(MoveAction.LEFT, BombAction.NOOP), (MoveAction.NOOP, BombAction.NOOP)], state, False, False)
-    assert tel1["player_0"].get("anti_thrash", 0.0) == 0.0
-
-    # 2. Reversal 1: RIGHT within same tile (0, 1) -> incurs -0.001
-    s_before = state.clone()
-    BombermanPhysics.step(state, [(MoveAction.RIGHT, BombAction.NOOP), (MoveAction.NOOP, BombAction.NOOP)])
-    rews2, tel2 = tracker.step(s_before, [(MoveAction.RIGHT, BombAction.NOOP), (MoveAction.NOOP, BombAction.NOOP)], state, False, False)
-    assert np.isclose(tel2["player_0"].get("anti_thrash", 0.0), -0.001)
-
-    # 3. Reversal 2: LEFT within same tile (0, 1) -> incurs -0.001
-    s_before = state.clone()
-    BombermanPhysics.step(state, [(MoveAction.LEFT, BombAction.NOOP), (MoveAction.NOOP, BombAction.NOOP)])
-    rews3, tel3 = tracker.step(s_before, [(MoveAction.LEFT, BombAction.NOOP), (MoveAction.NOOP, BombAction.NOOP)], state, False, False)
-    assert np.isclose(tel3["player_0"].get("anti_thrash", 0.0), -0.001)
-
-    # 4. Calm shelter waiting bonus: active ticking bomb on board, player on safe tile choosing NOOP
-    bomb = BombState(id=0, owner_id=1, r=4.5, c=4.5, timer=50, blast_radius=2)
-    state.bombs = [bomb]
-    state.players[0].r = 0.5
-    state.players[0].c = 1.5
-    # (0, 1) is safe from bomb at (4, 4)
-    s_before = state.clone()
-    BombermanPhysics.step(state, [(MoveAction.NOOP, BombAction.NOOP), (MoveAction.NOOP, BombAction.NOOP)])
-    rews_shelter, tel_shelter = tracker.step(s_before, [(MoveAction.NOOP, BombAction.NOOP), (MoveAction.NOOP, BombAction.NOOP)], state, False, False)
-    assert np.isclose(tel_shelter["player_0"].get("calm_shelter", 0.0), 0.0005)
+    script = [(MoveAction.NOOP, BombAction.PLACE_BOMB)] + [(MoveAction.NOOP, BombAction.NOOP)] * 8 \
+        + [(MoveAction.UP, BombAction.NOOP)] * 16 + [(MoveAction.NOOP, BombAction.NOOP)] * 60
+    total = 0.0
+    for act in script:
+        before = state.clone()
+        BombermanPhysics.step(state, [act, (0, 0)])
+        assert state.players[0].alive
+        rewards, _ = tracker.step(before, [act, (0, 0)], state, False, False)
+        total += rewards["player_0"]
+    assert state.bombs == []
+    assert total == 0.0
 
 
-def test_anti_thrash_exemptions_and_shelter_boundaries() -> None:
-    """Adversarial coverage for anti-thrash exemptions and calm shelter boundaries:
-    1. Cross-tile reversal does not incur thrash penalty.
-    2. Post-bomb placement tick is exempt from thrash penalty (escape reversal allowed).
-    3. NOOP on threatened tile (danger > 0) does not award shelter bonus.
-    4. NOOP when no bombs exist does not award shelter bonus.
-    5. Dead player receives 0.0 thrash penalty and 0.0 shelter bonus.
-    """
-    state = GameState.create_initial(seed=42)
-    state.grid.fill(TileType.EMPTY)
-    tracker = RewardTracker()
+@pytest.mark.parametrize("owner_bits", [0b01, 0b10, 0b11, 0b00])
+def test_terminal_reward_is_zero_sum_and_attribution_free(owner_bits: int) -> None:
+    state = _pillars_only_state()
+    tracker = RewardTracker(gamma=DEFAULT_GAMMA)
     tracker.reset(state)
+    after = state.clone()
+    after.players[1].alive = False
+    after.flame_timer[8, 8] = 5
+    after.flame_owner_mask[8, 8] = owner_bits
+    rewards, tel = tracker.step(state, [(0, 0), (0, 0)], after, True, False)
+    assert (tel["player_0"]["win"], tel["player_1"]["loss"]) == (1.0, -1.0)
+    assert rewards["player_0"] + rewards["player_1"] == 0.0
 
-    # 1. Cross-tile reversal: player moves from (0, 1) into (0, 2), then reverses to (0, 1)
-    state.players[0].r = 0.5
-    state.players[0].c = 1.95  # Tile (0, 1)
-    s_before = state.clone()
-    # Move RIGHT into tile (0, 2)
-    state.players[0].c = 2.075
-    rews, tel = tracker.step(s_before, [(MoveAction.RIGHT, BombAction.NOOP), (MoveAction.NOOP, BombAction.NOOP)], state, False, False)
 
-    # Next tick: Reverse LEFT from (0, 2) back toward (0, 1) (different tile transition!)
-    s_before = state.clone()
-    state.players[0].c = 1.95
-    rews, tel = tracker.step(s_before, [(MoveAction.LEFT, BombAction.NOOP), (MoveAction.NOOP, BombAction.NOOP)], state, False, False)
-    assert tel["player_0"].get("anti_thrash", 0.0) == 0.0, "Cross-tile reversal must be exempt from anti-thrash penalty"
-
-    # 2. Bomb placement exemption: place bomb on tick t, reverse direction on tick t+1
-    state.players[0].r = 0.5
-    state.players[0].c = 0.5
+@pytest.mark.parametrize("both_dead, truncated", [(True, False), (False, True)])
+def test_double_ko_and_time_limit_are_zero_reward_draws(both_dead: bool, truncated: bool) -> None:
+    state = _pillars_only_state()
+    tracker = RewardTracker(gamma=DEFAULT_GAMMA)
     tracker.reset(state)
-
-    # Tick t: move RIGHT and PLACE_BOMB
-    s_before = state.clone()
-    state.bombs.append(BombState(id=10, owner_id=0, r=0.5, c=0.5, timer=50, blast_radius=1))
-    rews, tel = tracker.step(s_before, [(MoveAction.RIGHT, BombAction.PLACE_BOMB), (MoveAction.NOOP, BombAction.NOOP)], state, False, False)
-
-    # Tick t+1: reverse LEFT on the same tile
-    s_before = state.clone()
-    rews, tel = tracker.step(s_before, [(MoveAction.LEFT, BombAction.NOOP), (MoveAction.NOOP, BombAction.NOOP)], state, False, False)
-    assert tel["player_0"].get("anti_thrash", 0.0) == 0.0, "Reversal immediately after placing a bomb must be exempt"
-
-    # 3. NOOP on threatened tile (danger > 0) awards NO shelter bonus
-    tracker.reset(state)
-    state.bombs = [BombState(id=20, owner_id=1, r=0.5, c=0.5, timer=50, blast_radius=2)]
-    state.players[0].r = 0.5
-    state.players[0].c = 0.5  # Player is directly on the bomb!
-    s_before = state.clone()
-    rews, tel = tracker.step(s_before, [(MoveAction.NOOP, BombAction.NOOP), (MoveAction.NOOP, BombAction.NOOP)], state, False, False)
-    assert tel["player_0"].get("calm_shelter", 0.0) == 0.0, "NOOP in blast danger must not receive shelter bonus"
-
-    # 4. NOOP when no bombs exist on board awards NO shelter bonus
-    tracker.reset(state)
-    state.bombs = []
-    state.players[0].r = 0.5
-    state.players[0].c = 0.5
-    s_before = state.clone()
-    rews, tel = tracker.step(s_before, [(MoveAction.NOOP, BombAction.NOOP), (MoveAction.NOOP, BombAction.NOOP)], state, False, False)
-    assert tel["player_0"].get("calm_shelter", 0.0) == 0.0, "NOOP with 0 bombs must not receive shelter bonus"
-
-    # 5. Dead player receives neither thrash penalty nor shelter bonus
-    tracker.reset(state)
-    state.players[0].alive = False
-    state.bombs = [BombState(id=30, owner_id=1, r=4.5, c=4.5, timer=50, blast_radius=1)]
-    s_before = state.clone()
-    rews, tel = tracker.step(s_before, [(MoveAction.NOOP, BombAction.NOOP), (MoveAction.NOOP, BombAction.NOOP)], state, False, False)
-    assert tel["player_0"].get("calm_shelter", 0.0) == 0.0
-    assert tel["player_0"].get("anti_thrash", 0.0) == 0.0
-
-    # 6. Action format versatility: dict with string keys and omitted players
-    state.players[0].alive = True
-    tracker.reset(state)
-    s_before = state.clone()
-    # String keys with NOOP
-    rews, tel_dict = tracker.step(s_before, {"player_0": (MoveAction.NOOP, BombAction.NOOP)}, state, False, False)
-    assert np.isclose(tel_dict["player_0"].get("calm_shelter", 0.0), 0.0005), "Dict with string keys must award shelter bonus"
-    assert np.isclose(tel_dict["player_1"].get("calm_shelter", 0.0), 0.0005), "Omitted player key must default to NOOP (0, 0)"
-
-    # Flat integer actions in dict format
-    tracker.reset(state)
-    s_before = state.clone()
-    rews, tel_flat = tracker.step(s_before, {"player_0": 0, "player_1": 0}, state, False, False)
-    assert np.isclose(tel_flat["player_0"].get("calm_shelter", 0.0), 0.0005)
+    after = state.clone()
+    if both_dead:
+        after.players[0].alive = after.players[1].alive = False
+    rewards, _ = tracker.step(state, [(0, 0), (0, 0)], after, both_dead, truncated)
+    assert rewards == {"player_0": 0.0, "player_1": 0.0}
 
 
+def test_stat_pbrs_telescopes_to_zero_with_terminal_potential_zeroed() -> None:
+    """Hand-solved for gamma=0.995, BLAST_UP picked at t=0, terminal at t=3:
+    F = [0.995*0.03, (0.995-1)*0.03, (0.995-1)*0.03, -0.03]; sum_t gamma^t F_t = 0."""
+    g = 0.995
+    s0 = _pillars_only_state()
+    tracker = RewardTracker(gamma=g)
+    tracker.reset(s0)
+    s1 = s0.clone(); s1.players[0].blast_radius = 2
+    s2 = s1.clone()
+    s3 = s2.clone()
+    s4 = s3.clone(); s4.players[1].alive = False
+    F = []
+    for before, after, term in ((s0, s1, False), (s1, s2, False), (s2, s3, False), (s3, s4, True)):
+        _, tel = tracker.step(before, [(0, 0), (0, 0)], after, term, False)
+        F.append(tel["player_0"]["pbrs_stats"])
+    assert F == pytest.approx([0.02985, -0.00015, -0.00015, -0.03], abs=1e-12)
+    assert sum(f * g ** t for t, f in enumerate(F)) == pytest.approx(0.0, abs=1e-12)
 
 
+def test_debuff_pickup_is_negative_shaping() -> None:
+    """(guard)"""
+    s0 = _pillars_only_state()
+    s0.players[0].blast_radius = 2
+    tracker = RewardTracker(gamma=0.995)
+    tracker.reset(s0)
+    s1 = s0.clone(); s1.players[0].blast_radius = 1
+    _, tel = tracker.step(s0, [(0, 0), (0, 0)], s1, False, False)
+    assert tel["player_0"]["pbrs_stats"] == pytest.approx(-0.03, abs=1e-12)
 
 
+def test_brick_reward_counts_owner_bits_and_ignores_unowned() -> None:
+    """(guard)"""
+    s0 = _pillars_only_state()
+    for r, c in ((0, 2), (2, 0), (4, 4)):
+        s0.grid[r, c] = TileType.BRICK
+    tracker = RewardTracker(gamma=DEFAULT_GAMMA)
+    tracker.reset(s0)
+    s1 = s0.clone()
+    for r, c in ((0, 2), (2, 0), (4, 4)):
+        s1.grid[r, c] = TileType.EMPTY
+    s1.flame_owner_mask[0, 2], s1.flame_owner_mask[2, 0], s1.flame_owner_mask[4, 4] = 0b01, 0b11, 0b00
+    _, tel = tracker.step(s0, [(0, 0), (0, 0)], s1, False, False)
+    assert tel["player_0"]["brick_destruction"] == pytest.approx(2 * BRICK_REWARD)
+    assert tel["player_1"]["brick_destruction"] == pytest.approx(1 * BRICK_REWARD)
 
 
+def test_brick_subsidy_budget_is_below_terminal_win() -> None:
+    assert NUM_BRICK_WALLS * BRICK_REWARD < TERMINAL_WIN
+
+
+@pytest.mark.parametrize("bad_gamma", [0.0, -0.5, 1.5, float("nan"), float("inf")])
+def test_reward_tracker_rejects_invalid_gamma(bad_gamma: float) -> None:
+    with pytest.raises(ValueError):
+        RewardTracker(gamma=bad_gamma)

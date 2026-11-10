@@ -24,7 +24,7 @@ from bomberman_rl.engine.env import BombermanEnv
 from bomberman_rl.engine.state import GameState, PlayerState, BombState
 from bomberman_rl.rl.observation import ObservationBuilder, DEFAULT_SCALAR_DIM
 from bomberman_rl.rl.action_filter import SafetyActionFilter, is_cul_de_sac, is_bomb_placement_safe
-from bomberman_rl.rl.rewards import RewardTracker, compute_danger_potential, BRICK_REWARD
+from bomberman_rl.rl.rewards import RewardTracker, BRICK_REWARD
 from bomberman_rl.replays.recorder import ReplayEpisode
 from bomberman_rl.visualizer.renderer import Renderer
 from bomberman_rl.training.network import ActorCriticNetwork, ResidualBlock
@@ -761,121 +761,6 @@ def test_spawn_corner_trap_verification() -> None:
     assert is_bomb_placement_safe(state, player_id=0) is True
 
 
-def test_danger_escape_pbrs_gradient() -> None:
-    """Place bomb at (0, 1) with Player at (0, 1). Verify no instant penalty and positive shaping when escaping."""
-    env = BombermanEnv(seed=42)
-    env.state.grid[0, 2] = TileType.BRICK
-    env.state.grid[2, 0] = TileType.BRICK
-    env.state.grid[0, 1] = TileType.EMPTY
-    env.state.grid[1, 0] = TileType.EMPTY
-
-    # Position player 0 at (0, 1)
-    env.state.players[0].r = 0.5
-    env.state.players[0].c = 1.5
-
-    tracker = RewardTracker(gamma=0.99)
-    tracker.reset(env.state)
-
-    # Step 1: Player 0 places bomb at (0, 1)
-    state_before = env.state.clone()
-    env.step([(MoveAction.NOOP, BombAction.PLACE_BOMB), (MoveAction.NOOP, BombAction.NOOP)])
-    rewards, tel = tracker.step(
-        state_before,
-        [(MoveAction.NOOP, BombAction.PLACE_BOMB), (MoveAction.NOOP, BombAction.NOOP)],
-        env.state,
-        terminated=False,
-        truncated=False,
-    )
-    # Must NOT trigger instant negative PBRS penalty
-    pbrs_danger_step1 = tel["player_0"].get("pbrs_danger", 0.0)
-    assert pbrs_danger_step1 >= 0.0, f"Expected non-negative danger shaping on bomb placement tick, got {pbrs_danger_step1}"
-
-    # Now walk Player 0 from (0, 1) to (0, 0) and then (0, 0) to (1, 0)
-    cumulative_danger_pbrs = pbrs_danger_step1
-    # Move LEFT until reaching (0, 0)
-    while env.state.players[0].tile != (0, 0):
-        sb = env.state.clone()
-        env.step([(MoveAction.LEFT, BombAction.NOOP), (MoveAction.NOOP, BombAction.NOOP)])
-        _, t_step = tracker.step(
-            sb,
-            [(MoveAction.LEFT, BombAction.NOOP), (MoveAction.NOOP, BombAction.NOOP)],
-            env.state,
-            terminated=False,
-            truncated=False,
-        )
-        cumulative_danger_pbrs += t_step["player_0"].get("pbrs_danger", 0.0)
-
-    # Move DOWN until reaching (1, 0) (outside the blast cross)
-    while env.state.players[0].tile != (1, 0):
-        sb = env.state.clone()
-        env.step([(MoveAction.DOWN, BombAction.NOOP), (MoveAction.NOOP, BombAction.NOOP)])
-        _, t_step = tracker.step(
-            sb,
-            [(MoveAction.DOWN, BombAction.NOOP), (MoveAction.NOOP, BombAction.NOOP)],
-            env.state,
-            terminated=False,
-            truncated=False,
-        )
-        cumulative_danger_pbrs += t_step["player_0"].get("pbrs_danger", 0.0)
-
-    # Stepping outside the blast cross must yield strictly positive cumulative danger PBRS reward
-    assert cumulative_danger_pbrs > 0.0, f"Expected positive cumulative danger shaping, got {cumulative_danger_pbrs}"
-
-
-def test_anti_jitter_visitation() -> None:
-    """Move Player 0 back and forth between (0,0) and (0,1) 20 times.
-
-    Verify the visitation bonus is awarded exactly once for (0,0) and once for (0,1),
-    and 0.0 for all 19 subsequent oscillations.
-    """
-    env = BombermanEnv(seed=42)
-    env.state.grid[0, 1] = TileType.EMPTY
-    env.state.players[0].r = 0.5
-    env.state.players[0].c = 0.5
-
-    tracker = RewardTracker()
-    tracker.reset(env.state)
-
-    visitation_bonuses_0_0: list[float] = []
-    visitation_bonuses_0_1: list[float] = []
-
-    for oscillation in range(20):
-        # Move to (0, 1)
-        while env.state.players[0].tile != (0, 1):
-            sb = env.state.clone()
-            env.step([(MoveAction.RIGHT, BombAction.NOOP), (MoveAction.NOOP, BombAction.NOOP)])
-            _, tel = tracker.step(
-                sb,
-                [(MoveAction.RIGHT, BombAction.NOOP), (MoveAction.NOOP, BombAction.NOOP)],
-                env.state,
-                terminated=False,
-                truncated=False,
-            )
-            v = tel["player_0"].get("visitation", 0.0)
-            if v > 0:
-                visitation_bonuses_0_1.append(v)
-
-        # Move back to (0, 0)
-        while env.state.players[0].tile != (0, 0):
-            sb = env.state.clone()
-            env.step([(MoveAction.LEFT, BombAction.NOOP), (MoveAction.NOOP, BombAction.NOOP)])
-            _, tel = tracker.step(
-                sb,
-                [(MoveAction.LEFT, BombAction.NOOP), (MoveAction.NOOP, BombAction.NOOP)],
-                env.state,
-                terminated=False,
-                truncated=False,
-            )
-            v = tel["player_0"].get("visitation", 0.0)
-            if v > 0:
-                visitation_bonuses_0_0.append(v)
-
-    # Awarded exactly once for (0, 1) and zero times for (0, 0) since spawn is pre-seeded
-    assert len(visitation_bonuses_0_1) == 1, f"Expected 1 bonus for (0, 1), got {len(visitation_bonuses_0_1)}"
-    assert np.isclose(visitation_bonuses_0_1[0], 0.010, atol=1e-5)
-    assert len(visitation_bonuses_0_0) == 0, f"Expected 0 bonus for (0, 0) upon return, got {len(visitation_bonuses_0_0)}"
-
-
 def test_network_bomb_head_bias_initialization() -> None:
     """Verify bomb_head.bias is initialized to [1.0, -1.0] (~73% NO_BOMB, ~27% PLACE_BOMB)."""
     net = ActorCriticNetwork()
@@ -977,55 +862,14 @@ def test_adversarial_safety_filter_boundaries() -> None:
     assert is_bomb_placement_safe(state, player_id=0) is True
 
 
-def test_adversarial_rewards_and_capping() -> None:
-    """Cover shielded immunity, brick adjacency cap (15 max), and novel visitation."""
-    tracker = RewardTracker()
-    state_before = GameState.create_initial(seed=42)
-    state_after = state_before.clone()
 
-    # 1. Shielded player (shield_timer > 20) -> Phi_danger == 0.0
-    from bomberman_rl.rl.observation import compute_danger_map
-    from bomberman_rl.engine.state import BombState
-    state_after.bombs.append(BombState(id=0, owner_id=1, r=0.5, c=0.5, timer=10, blast_radius=2))
-    dmap = compute_danger_map(state_after)
-    state_after.players[0].shield_timer = 25
-    assert compute_danger_potential(state_after.players[0], dmap) == 0.0
-
-    state_after.players[0].shield_timer = 15
-    assert compute_danger_potential(state_after.players[0], dmap) < 0.0
-
-    # 2. Bomb adjacency bonus caps at 15 times
-    tracker.reset(state_before)
-    total_adj_bonus = 0.0
-    for tick in range(20):
-        sb = state_before.clone()
-        sa = state_before.clone()
-        # Place bomb at (0, 1) adjacent to brick at (0, 2)
-        sb.grid[0, 2] = TileType.BRICK
-        sa.grid[0, 2] = TileType.BRICK
-        sa.bombs.append(BombState(id=tick, owner_id=0, r=0.5, c=1.5, timer=60, blast_radius=1))
-        _, tel = tracker.step(
-            sb,
-            [(MoveAction.NOOP, BombAction.PLACE_BOMB), (MoveAction.NOOP, BombAction.NOOP)],
-            sa,
-            False,
-            False,
-        )
-        total_adj_bonus += tel["player_0"]["bomb_placement"]
-
-    # Exactly 15 * 0.02 = 0.30 awarded under updated safe bomb economics
-    assert np.isclose(total_adj_bonus, 15 * 0.02, atol=1e-5)
-    assert tracker.bomb_near_brick_count[0] == 15
-
-
-def test_death_tick_pbrs_danger_is_zero_and_suicide_penalized() -> None:
-    """Verify that dying in a bomb blast awards 0.0 pbrs_danger and enforces strict negative loss."""
+def test_death_tick_suicide_is_full_loss_and_opponent_wins() -> None:
+    """Verify that dying in one's own bomb blast pays the dead player -1.0 and the survivor +1.0."""
     env = BombermanEnv(seed=42)
     env.state.players[0].r = 0.5
     env.state.players[0].c = 1.5
 
-    # Stage 1 curriculum self_damage_scale = 0.15
-    tracker = RewardTracker(self_damage_scale=0.15, gamma=0.99)
+    tracker = RewardTracker(gamma=0.99)
     tracker.reset(env.state)
 
     # Step 1: P0 drops bomb
@@ -1037,42 +881,37 @@ def test_death_tick_pbrs_danger_is_zero_and_suicide_penalized() -> None:
     for _ in range(58):
         sb = env.state.clone()
         env.step([(MoveAction.NOOP, BombAction.NOOP), (MoveAction.NOOP, BombAction.NOOP)])
-        tracker.step(sb, [(MoveAction.NOOP, BombAction.NOOP), (MoveAction.NOOP, BombAction.NOOP)], env.state, False, False)
+        step_rews, _ = tracker.step(sb, [(MoveAction.NOOP, BombAction.NOOP), (MoveAction.NOOP, BombAction.NOOP)], env.state, False, False)
+        assert step_rews == {"player_0": 0.0, "player_1": 0.0}
 
     # Detonation tick (Player 0 dies)
     sb = env.state.clone()
     _, _, term, trunc, _ = env.step([(MoveAction.NOOP, BombAction.NOOP), (MoveAction.NOOP, BombAction.NOOP)])
+    assert term and not env.state.players[0].alive
     step_rews, step_tel = tracker.step(sb, [(MoveAction.NOOP, BombAction.NOOP), (MoveAction.NOOP, BombAction.NOOP)], env.state, term, trunc)
 
-    # Invariant 1: pbrs_danger must be exactly 0.0 (death is NOT an escape from danger)
-    assert step_tel["player_0"]["pbrs_danger"] == 0.0, (
-        f"Expected 0.0 pbrs_danger on death tick, got {step_tel['player_0']['pbrs_danger']}"
-    )
+    assert step_tel["player_0"]["loss"] == -1.0
+    assert step_tel["player_1"]["win"] == 1.0
+    # Default stats and no bricks in the blast: the step reward is exactly the terminal payoff.
+    assert step_rews == {"player_0": -1.0, "player_1": 1.0}
 
-    # Invariant 2: Terminal loss must be penalized strictly negatively (-0.15)
-    assert np.isclose(step_tel["player_0"]["loss"], -0.15, atol=1e-5)
-
-    # Invariant 3: Total step reward must be strictly negative, NEVER positive
-    assert step_rews["player_0"] <= -0.15, (
-        f"Expected strictly negative reward on suicide, got {step_rews['player_0']}"
-    )
 
 
 def test_opponent_bomb_placement_does_not_penalize_player() -> None:
-    """Verify that when an opponent drops a bomb near Player 0, Player 0 is not penalized on placement tick."""
+    """Verify that when an opponent drops a bomb near Player 0, neither player is rewarded or penalized on the placement tick."""
     env = BombermanEnv(seed=42)
     env.state.players[0].r = 0.5
     env.state.players[0].c = 0.5
     env.state.players[1].r = 0.5
     env.state.players[1].c = 1.5
 
-    tracker = RewardTracker(self_damage_scale=0.15, gamma=0.99)
+    tracker = RewardTracker(gamma=0.99)
     tracker.reset(env.state)
 
     # Player 1 drops bomb at (0, 1) covering Player 0 at (0, 0)
     sb = env.state.clone()
     env.step([(MoveAction.NOOP, BombAction.NOOP), (MoveAction.NOOP, BombAction.PLACE_BOMB)])
-    _, step_tel = tracker.step(
+    step_rews, _ = tracker.step(
         sb,
         [(MoveAction.NOOP, BombAction.NOOP), (MoveAction.NOOP, BombAction.PLACE_BOMB)],
         env.state,
@@ -1080,9 +919,7 @@ def test_opponent_bomb_placement_does_not_penalize_player() -> None:
         False,
     )
 
-    assert step_tel["player_0"]["pbrs_danger"] >= 0.0, (
-        f"Expected non-negative pbrs_danger on opponent placement tick, got {step_tel['player_0']['pbrs_danger']}"
-    )
+    assert step_rews == {"player_0": 0.0, "player_1": 0.0}
 
 
 def test_shielded_cul_de_sac_remains_masked() -> None:
@@ -1466,3 +1303,41 @@ def test_gae_trace_does_not_leak_across_truncated_boundary():
     assert adv[1, 0].item() == pytest.approx(10.0)
     # Step 0 ended its episode: reward from the next episode (10) must not leak in.
     assert adv[0, 0].item() == pytest.approx(0.0)
+
+
+def test_gamma_is_plumbed_from_trainer_to_reward_tracker(tmp_path) -> None:
+    from bomberman_rl.training.ppo_trainer import PPOTrainer
+    trainer = PPOTrainer(num_envs=1, rollout_steps=4, gamma=0.97, use_async=False,
+                         checkpoint_dir=str(tmp_path / "ck"), replays_dir=str(tmp_path / "rp"))
+    assert trainer.vec_env.envs[0].reward_tracker.gamma == 0.97
+    trainer.close()
+
+
+@pytest.mark.parametrize(
+    "max_ticks, start_tick, expected_final_shaping",
+    [
+        # Shortened (curriculum) horizon: artificial truncation, Phi continues -> F = (0.995 - 1) * 0.03.
+        (5, 0, -0.00015),
+        # Full MAX_TICKS horizon: genuine draw, Phi is zeroed -> F = -0.03.
+        (MAX_TICKS, MAX_TICKS - 1, -0.03),
+    ],
+)
+def test_only_genuine_truncation_is_a_terminal_transition_for_rewards(
+    max_ticks: int, start_tick: int, expected_final_shaping: float
+) -> None:
+    env = BombermanMatchEnv(seed=3, max_episode_ticks=max_ticks, gamma=0.995)
+    env.reset(seed=3)
+    env.opponent_type = "latest"
+    env.env.state.players[0].blast_radius = 2  # Phi = 0.03 held for the whole episode
+    env.env.state.tick = start_tick
+    env.reward_tracker.reset(env.env.state)
+    noop = (MoveAction.NOOP, BombAction.NOOP)
+
+    truncated = False
+    for _ in range(max_ticks):
+        _, reward, terminated, truncated, _, _, _, _ = env.step(noop, noop)
+        assert not terminated
+        if truncated:
+            break
+    assert truncated
+    assert reward == pytest.approx(expected_final_shaping, abs=1e-12)
