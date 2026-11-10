@@ -18,6 +18,9 @@ class MatchStats:
     draw: bool = False
     p0_suicide: bool = False
     p1_suicide: bool = False
+    p0_killed_by_opponent: bool = False
+    p1_killed_by_opponent: bool = False
+    timeout: bool = False
     ticks: int = 0
     bricks_destroyed: int = 0
     p0_buffs_collected: int = 0
@@ -88,6 +91,10 @@ class BehaviorDiagnostics:
                 "loss_rate": 0.0,
                 "draw_rate": 0.0,
                 "suicide_rate": 0.0,
+                "kill_rate": 0.0,
+                "suicide_rate_any": 0.0,
+                "timeout_rate": 0.0,
+                "double_ko_rate": 0.0,
                 "avg_match_length": 0.0,
                 "avg_bricks_destroyed": 0.0,
                 "buffs_collected": 0,
@@ -102,6 +109,10 @@ class BehaviorDiagnostics:
         losses = sum(1 for m in self.matches if m.winner == 1)
         draws = sum(1 for m in self.matches if m.draw or m.winner is None)
         suicides = sum(1 for m in self.matches if m.p0_suicide)
+        kills = sum(1 for m in self.matches if m.p0_killed_by_opponent or m.p1_killed_by_opponent)
+        suicides_any = sum(1 for m in self.matches if m.p0_suicide or m.p1_suicide)
+        timeouts = sum(1 for m in self.matches if m.timeout)
+        double_kos = sum(1 for m in self.matches if m.draw and not m.timeout)
 
         total_ticks = sum(m.ticks for m in self.matches)
         total_bricks = sum(m.bricks_destroyed for m in self.matches)
@@ -124,6 +135,10 @@ class BehaviorDiagnostics:
             "loss_rate": losses / n,
             "draw_rate": draws / n,
             "suicide_rate": suicides / n,
+            "kill_rate": kills / n,
+            "suicide_rate_any": suicides_any / n,
+            "timeout_rate": timeouts / n,
+            "double_ko_rate": double_kos / n,
             "avg_match_length": total_ticks / n,
             "avg_bricks_destroyed": total_bricks / n,
             "buffs_collected": total_buffs,

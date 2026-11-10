@@ -783,7 +783,10 @@ class BombermanPhysics:
 
         # 2. Queue all bombs whose timer reached <= 0
         detonating_bombs = [b for b in state.bombs if b.timer <= 0]
+        queued_ids: set[int] = {b.id for b in detonating_bombs}
         detonated_ids: set[int] = set()
+        # Owner bits credited to a chained bomb: its triggering bombs' owners (transitively)
+        chain_bits: dict[int, int] = {}
         destroyed_bricks_this_tick: set[tuple[int, int]] = set()
 
         while detonating_bombs:
@@ -791,6 +794,7 @@ class BombermanPhysics:
             if b.id in detonated_ids:
                 continue
             detonated_ids.add(b.id)
+            bits = (1 << b.owner_id) | chain_bits.get(b.id, 0)
 
             br = int(np.floor(b.r))
             bc = int(np.floor(b.c))
@@ -798,7 +802,7 @@ class BombermanPhysics:
             # Flame on bomb center tile
             if 0 <= br < GRID_SIZE and 0 <= bc < GRID_SIZE:
                 state.flame_timer[br, bc] = FLAME_DURATION
-                state.flame_owner_mask[br, bc] |= (1 << b.owner_id)
+                state.flame_owner_mask[br, bc] |= bits
 
                 # Destroy existing exposed power-up on bomb tile if not newly spawned
                 if state.powerups[br, bc] != PowerUpType.NONE:
@@ -807,9 +811,11 @@ class BombermanPhysics:
 
                 # Check other bombs overlapping this center tile
                 for other_b in state.bombs:
-                    if other_b.id not in detonated_ids and other_b not in detonating_bombs:
+                    if other_b.id not in detonated_ids and other_b.id not in queued_ids:
                         if BombermanPhysics.bomb_overlaps_tile(other_b, br, bc):
                             other_b.timer = 0
+                            queued_ids.add(other_b.id)
+                            chain_bits[other_b.id] = chain_bits.get(other_b.id, 0) | bits
                             detonating_bombs.append(other_b)
 
             # Raycast along 4 cardinal directions
@@ -829,7 +835,7 @@ class BombermanPhysics:
                     # Brick destroyed earlier on this exact tick stops ray (no penetration)
                     if (rr, cc) in destroyed_bricks_this_tick:
                         state.flame_timer[rr, cc] = FLAME_DURATION
-                        state.flame_owner_mask[rr, cc] |= (1 << b.owner_id)
+                        state.flame_owner_mask[rr, cc] |= bits
                         break
 
                     # Brick wall stops ray, breaks, rolls powerup
@@ -837,7 +843,7 @@ class BombermanPhysics:
                         state.grid[rr, cc] = TileType.EMPTY
                         destroyed_bricks_this_tick.add((rr, cc))
                         state.flame_timer[rr, cc] = FLAME_DURATION
-                        state.flame_owner_mask[rr, cc] |= (1 << b.owner_id)
+                        state.flame_owner_mask[rr, cc] |= bits
 
                         # Roll for powerup spawn
                         if state.rng.random() < POWERUP_DROP_PROB:
@@ -852,7 +858,7 @@ class BombermanPhysics:
 
                     # Tile is EMPTY: flame spawns
                     state.flame_timer[rr, cc] = FLAME_DURATION
-                    state.flame_owner_mask[rr, cc] |= (1 << b.owner_id)
+                    state.flame_owner_mask[rr, cc] |= bits
 
                     # Existing exposed power-up hit by flame ray is destroyed
                     if state.powerups[rr, cc] != PowerUpType.NONE:
@@ -861,9 +867,11 @@ class BombermanPhysics:
 
                     # Chain detonation: hit active bomb detonates immediately in same tick
                     for other_b in state.bombs:
-                        if other_b.id not in detonated_ids and other_b not in detonating_bombs:
+                        if other_b.id not in detonated_ids and other_b.id not in queued_ids:
                             if BombermanPhysics.bomb_overlaps_tile(other_b, rr, cc):
                                 other_b.timer = 0
+                                queued_ids.add(other_b.id)
+                                chain_bits[other_b.id] = chain_bits.get(other_b.id, 0) | bits
                                 detonating_bombs.append(other_b)
 
         # Remove all detonated bombs

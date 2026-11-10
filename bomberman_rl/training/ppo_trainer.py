@@ -36,7 +36,12 @@ from bomberman_rl.rl.action_filter import SafetyActionFilter
 from bomberman_rl.replays.recorder import ReplayRecorder, ReplayEpisode, cleanup_replays
 from bomberman_rl.training.network import ActorCriticNetwork
 from bomberman_rl.training.diagnostics import BehaviorDiagnostics, compute_interest_score
-from bomberman_rl.training.vec_env import SyncVectorEnv, AsyncVectorEnv, HeuristicOpponent
+from bomberman_rl.training.vec_env import (
+    DEFAULT_OPPONENT_MIX,
+    SyncVectorEnv,
+    AsyncVectorEnv,
+    HeuristicOpponent,
+)
 from bomberman_rl.training.archive import clean_training_data
 
 
@@ -109,6 +114,7 @@ class PPOTrainer:
         seed: int = 42,
         show_telemetry: bool = False,
         max_episode_ticks: int = MAX_TICKS,
+        opponent_mix: tuple[float, float, float] = DEFAULT_OPPONENT_MIX,
     ) -> None:
         self.device = torch.device(device)
         self.num_envs = num_envs
@@ -132,6 +138,9 @@ class PPOTrainer:
         self.seed = seed
         self.show_telemetry = show_telemetry
         self.max_episode_ticks = max_episode_ticks
+        self.opponent_mix = tuple(float(x) for x in opponent_mix)
+        # Private generator for unbiased replay sampling; never touches global NumPy state
+        self._replay_rng = np.random.default_rng(seed)
 
         if clean_existing:
             clean_training_data(self.checkpoint_dir, self.replays_dir)
@@ -219,6 +228,7 @@ class PPOTrainer:
             escape_guidance_prob=escape_guidance_prob_for_generation(start_generation),
             max_episode_ticks=self.max_episode_ticks,
             gamma=self.gamma,
+            opponent_mix=self.opponent_mix,
         )
 
     def toggle_telemetry(self, show: bool | None = None) -> bool:
@@ -262,7 +272,7 @@ class PPOTrainer:
         )
         return path
 
-    def cleanup_replays(self, keep_count: int = 50) -> list[str]:
+    def cleanup_replays(self, keep_count: int = 100) -> list[str]:
         """Keep only the most recent keep_count .npz files in replays_dir, purging older ones."""
         return cleanup_replays(self.replays_dir, max_replays=keep_count)
 
@@ -435,6 +445,10 @@ class PPOTrainer:
         # Track best episode trajectory by interest score for this generation
         highest_interest_score = 0.0
         best_episode_trajectory: ReplayEpisode | None = None
+
+        # Uniform reservoir sample (size 1) over all episodes finished this generation
+        finished_episodes = 0
+        sample_episode: ReplayEpisode | None = None
 
         # Escape guidance is a pure function of the generation index
         escape_guidance_prob = escape_guidance_prob_for_generation(generation)
@@ -651,7 +665,8 @@ class PPOTrainer:
                     act_0 = (int(act_0_np[i, 0]), int(act_0_np[i, 1]))
                     act_1 = act_1_send[i]
                     if act_1 == (-1, -1):
-                        act_1 = (0, 0)
+                        env_act_1 = step_infos[i]["action_1"]
+                        act_1 = (int(env_act_1[0]), int(env_act_1[1]))
 
                     self._episode_trajectories[i].record_frame(
                         state=st_before,
@@ -699,6 +714,9 @@ class PPOTrainer:
                         if score > highest_interest_score:
                             highest_interest_score = score
                             best_episode_trajectory = self._episode_trajectories[i].to_episode()
+                        finished_episodes += 1
+                        if self._replay_rng.random() * finished_episodes < 1.0:
+                            sample_episode = self._episode_trajectories[i].to_episode()
 
                     self._episode_trajectories[i] = ReplayRecorder(
                         metadata={
@@ -817,7 +835,7 @@ class PPOTrainer:
             filename = f"gen_{generation:04d}_score_{highest_interest_score:.1f}.npz"
             replay_path = os.path.join(self.replays_dir, filename)
             best_episode_trajectory.save(replay_path)
-            self.cleanup_replays(keep_count=50)
+            self.cleanup_replays(keep_count=100)
         else:
             # Fallback showcase match if no episode finished during rollouts
             replay_path = self.run_showcase_match(generation)
@@ -825,7 +843,12 @@ class PPOTrainer:
                 match = re.search(r"score_(\d+\.\d+)\.npz", replay_path)
                 if match:
                     highest_interest_score = float(match.group(1))
-            self.cleanup_replays(keep_count=50)
+            self.cleanup_replays(keep_count=100)
+
+        if sample_episode is not None:
+            end_reason = sample_episode.metadata.get("end_reason", "unknown")
+            sample_episode.save(os.path.join(self.replays_dir, f"gen_{generation:04d}_sample_{end_reason}.npz"))
+            self.cleanup_replays(keep_count=100)
 
         diag_metrics = self.diagnostics.compute_metrics(generation)
         diag_metrics.update({
@@ -865,6 +888,11 @@ class PPOTrainer:
                 f"Actor Loss: {metrics['actor_loss']:.4f} | "
                 f"Critic Loss: {metrics['critic_loss']:.4f} | "
                 f"Escape Guidance: {metrics['escape_guidance_prob']:.2f}"
+            )
+            print(
+                f" Kills {metrics['kill_rate']:.0%} | Suicides {metrics['suicide_rate_any']:.0%} | "
+                f"Timeouts {metrics['timeout_rate']:.0%} | "
+                f"Bricks/match {metrics['avg_bricks_destroyed']:.1f} | Len {metrics['avg_match_length']:.0f}"
             )
             if metrics.get("replay_path"):
                 print(f" Interest Replay Saved: {metrics['replay_path']} (Score: {metrics.get('highest_interest_score', 0.0):.1f})")

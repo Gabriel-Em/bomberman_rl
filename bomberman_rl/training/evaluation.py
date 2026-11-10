@@ -1,0 +1,149 @@
+"""Unbiased policy evaluation: full matches under training-identical action masks.
+
+Matches are advanced in lockstep so that each tick costs one batched forward pass per seat,
+regardless of the number of matches. Actions are sampled from the policy distributions
+(no exploration bonus, escape guidance disabled) using a private torch generator state that is
+restored afterwards.
+"""
+
+from __future__ import annotations
+from typing import Any
+import numpy as np
+import torch
+
+from bomberman_rl.engine.config import MAX_TICKS
+from bomberman_rl.training.diagnostics import MatchStats
+from bomberman_rl.training.network import ActorCriticNetwork
+from bomberman_rl.training.vec_env import BombermanMatchEnv
+
+HEURISTIC_SENTINEL: tuple[int, int] = (-1, -1)
+
+
+def _stack_obs(obs_list: list[dict[str, np.ndarray]], key: str) -> np.ndarray:
+    return np.stack([o[key] for o in obs_list], axis=0)
+
+
+def _policy_actions(
+    policy: ActorCriticNetwork,
+    obs: list[dict[str, np.ndarray]],
+    masks: list[dict[str, np.ndarray]],
+    indices: list[int],
+) -> np.ndarray:
+    """One batched forward pass over the given match indices; returns int actions [len(indices), 2]."""
+    sel_obs = [obs[i] for i in indices]
+    sel_masks = [masks[i] for i in indices]
+    actions, _, _, _ = policy.get_action(
+        _stack_obs(sel_obs, "spatial"),
+        _stack_obs(sel_obs, "scalars"),
+        np.stack([m["move_mask"] for m in sel_masks], axis=0),
+        np.stack([m["bomb_mask"] for m in sel_masks], axis=0),
+    )
+    return actions.cpu().numpy()
+
+
+def evaluate_policy(
+    policy: ActorCriticNetwork,
+    opponent: str | ActorCriticNetwork,
+    num_matches: int,
+    seed: int,
+    max_episode_ticks: int = MAX_TICKS,
+    device: str = "cpu",
+) -> dict[str, float]:
+    """Play ``num_matches`` full matches with masks identical to training (escape guidance 0).
+
+    ``opponent`` is ``"self"``, ``"heuristic"`` or a policy network. Player 0 is always ``policy``.
+
+    Returns rates and means over the matches: ``p0_win``, ``p0_loss``, ``draw``, ``kill_rate``
+    (matches where a player died to the other's flames), ``suicide_rate_any``, ``timeout_rate``,
+    ``mean_ticks``, ``mean_bricks`` (bricks destroyed by either player),
+    ``mean_tiles_visited_p0`` (distinct tiles occupied by player 0) and ``mean_min_distance``
+    (closest approach between the players, Euclidean, in tiles).
+    """
+    if num_matches <= 0:
+        raise ValueError("num_matches must be positive")
+    if isinstance(opponent, str) and opponent not in ("self", "heuristic"):
+        raise ValueError(f"opponent must be 'self', 'heuristic' or a policy, got {opponent!r}")
+
+    heuristic_opponent = isinstance(opponent, str) and opponent == "heuristic"
+    opponent_policy: ActorCriticNetwork | None = (
+        None if heuristic_opponent else (policy if isinstance(opponent, str) else opponent)
+    )
+    opponent_mix = (0.0, 0.0, 1.0) if heuristic_opponent else (1.0, 0.0, 0.0)
+
+    policy_dev = torch.device(device)
+    was_training = (policy.training, opponent_policy.training if opponent_policy is not None else False)
+    policy.to(policy_dev).eval()
+    if opponent_policy is not None:
+        opponent_policy.to(policy_dev).eval()
+
+    envs = [
+        BombermanMatchEnv(
+            seed=seed + i,
+            escape_guidance_prob=0.0,
+            max_episode_ticks=max_episode_ticks,
+            opponent_mix=opponent_mix,
+        )
+        for i in range(num_matches)
+    ]
+    obs_0: list[Any] = [None] * num_matches
+    obs_1: list[Any] = [None] * num_matches
+    mask_0: list[Any] = [None] * num_matches
+    mask_1: list[Any] = [None] * num_matches
+    visited: list[set[tuple[int, int]]] = [set() for _ in range(num_matches)]
+    min_dist = np.full(num_matches, np.inf, dtype=np.float64)
+    results: list[MatchStats | None] = [None] * num_matches
+
+    def observe(i: int, state: Any) -> None:
+        p0, p1 = state.players
+        visited[i].add(p0.tile)
+        min_dist[i] = min(min_dist[i], float(np.hypot(p0.r - p1.r, p0.c - p1.c)))
+
+    for i, env in enumerate(envs):
+        obs_0[i], mask_0[i], obs_1[i], mask_1[i], _ = env.reset(seed=seed + i)
+        observe(i, env.env.state)
+
+    cuda_devices = [policy_dev] if policy_dev.type == "cuda" else []
+    try:
+        with torch.random.fork_rng(devices=cuda_devices), torch.no_grad():
+            torch.manual_seed(seed)
+            for _ in range(max_episode_ticks + 1):
+                active = [i for i in range(num_matches) if results[i] is None]
+                if not active:
+                    break
+
+                acts_0 = _policy_actions(policy, obs_0, mask_0, active)
+                if opponent_policy is not None:
+                    acts_1: np.ndarray | None = _policy_actions(opponent_policy, obs_1, mask_1, active)
+                else:
+                    acts_1 = None
+
+                for pos, i in enumerate(active):
+                    a0 = (int(acts_0[pos, 0]), int(acts_0[pos, 1]))
+                    a1 = HEURISTIC_SENTINEL if acts_1 is None else (int(acts_1[pos, 0]), int(acts_1[pos, 1]))
+                    env = envs[i]
+                    o0, _, terminated, truncated, info, m0, o1, m1 = env.step(a0, a1)
+                    if terminated or truncated:
+                        results[i] = info["match_stats"]
+                        observe(i, info["final_state"])
+                    else:
+                        obs_0[i], mask_0[i], obs_1[i], mask_1[i] = o0, m0, o1, m1
+                        observe(i, env.env.state)
+    finally:
+        policy.train(was_training[0])
+        if opponent_policy is not None and opponent_policy is not policy:
+            opponent_policy.train(was_training[1])
+
+    stats = [r for r in results if r is not None]
+    n = float(num_matches)
+    return {
+        "p0_win": sum(1 for m in stats if m.winner == 0) / n,
+        "p0_loss": sum(1 for m in stats if m.winner == 1) / n,
+        "draw": sum(1 for m in stats if m.winner is None) / n,
+        "kill_rate": sum(1 for m in stats if m.p0_killed_by_opponent or m.p1_killed_by_opponent) / n,
+        "suicide_rate_any": sum(1 for m in stats if m.p0_suicide or m.p1_suicide) / n,
+        "timeout_rate": sum(1 for m in stats if m.timeout) / n,
+        "mean_ticks": float(np.mean([m.ticks for m in stats])),
+        "mean_bricks": float(np.mean([m.bricks_destroyed for m in stats])),
+        "mean_tiles_visited_p0": float(np.mean([len(v) for v in visited])),
+        "mean_min_distance": float(np.mean(min_dist)),
+    }

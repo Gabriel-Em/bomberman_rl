@@ -21,18 +21,10 @@ from bomberman_rl.engine.config import (
     BombAction,
 )
 from bomberman_rl.engine.state import GameState, PlayerState, BombState
-from bomberman_rl.rl.rewards import PlayerRewardLog
+from bomberman_rl.rl.rewards import REWARD_COMPONENTS, PlayerRewardLog
 
 MAX_BOMBS_TRACKED: int = 32
-REWARD_COMPONENT_NAMES: list[str] = [
-    "win",
-    "loss",
-    "draw",
-    "brick_destruction",
-    "pbrs_stats",
-    "connectivity",
-    "total",
-]
+REWARD_COMPONENT_NAMES: list[str] = list(REWARD_COMPONENTS)
 
 
 @dataclass
@@ -310,6 +302,17 @@ class ReplayEpisode:
 
         total_ticks = int(data["total_ticks"])
 
+        def _reward_array(key: str) -> np.ndarray:
+            """Load a reward array, mapping older files with a different column count onto the
+            current layout by carrying their last column (total) into the new last column."""
+            arr = data[key]
+            width = len(REWARD_COMPONENT_NAMES)
+            if arr.ndim == 2 and arr.shape[1] != width:
+                remapped = np.zeros((arr.shape[0], width), dtype=arr.dtype)
+                remapped[:, -1] = arr[:, -1]
+                return remapped
+            return arr
+
         return cls(
             total_ticks=total_ticks,
             grid=data["grid"],
@@ -337,10 +340,10 @@ class ReplayEpisode:
             action_probs_p0=data["action_probs_p0"],
             action_probs_p1=data["action_probs_p1"],
             critic_values=data["critic_values"],
-            rewards_p0=data["rewards_p0"],
-            rewards_p1=data["rewards_p1"],
-            cumulative_rewards_p0=data["cumulative_rewards_p0"],
-            cumulative_rewards_p1=data["cumulative_rewards_p1"],
+            rewards_p0=_reward_array("rewards_p0"),
+            rewards_p1=_reward_array("rewards_p1"),
+            cumulative_rewards_p0=_reward_array("cumulative_rewards_p0"),
+            cumulative_rewards_p1=_reward_array("cumulative_rewards_p1"),
             ticks=data["ticks"],
             next_bomb_id=data["next_bomb_id"],
             events=events,
@@ -442,8 +445,6 @@ class ReplayRecorder:
                 arr[i] = float(d["bricks"])
             elif name == "pbrs_stats" and "pbrs" in d:
                 arr[i] = float(d["pbrs"])
-            elif name == "connectivity" and "conn" in d:
-                arr[i] = float(d["conn"])
             elif name == "win" and "terminal" in d and float(d["terminal"]) > 0:
                 arr[i] = float(d["terminal"])
             elif name == "loss" and "terminal" in d and float(d["terminal"]) < 0:

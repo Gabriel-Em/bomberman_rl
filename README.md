@@ -13,6 +13,9 @@ A high-performance, deterministic 1v1 Multi-Agent Reinforcement Learning (MARL) 
   - [Quickstart Training](#quickstart-training)
   - [Command-Line Arguments](#command-line-arguments)
   - [Self-Play & Checkpointing Workflow](#self-play--checkpointing-workflow)
+  - [Reward Function](#reward-function)
+  - [Action Masks & Escape Guidance](#action-masks--escape-guidance)
+  - [Evaluating a Policy](#evaluating-a-policy)
   - [Archiving Training Runs](#archiving-training-runs)
 - [Interactive Visualizer & Replay Player](#interactive-visualizer--replay-player)
   - [Viewing Replays](#viewing-replays)
@@ -26,7 +29,7 @@ A high-performance, deterministic 1v1 Multi-Agent Reinforcement Learning (MARL) 
 
 ## Features
 
-- **Headless Deterministic Engine:** Pure NumPy/Python 11x11 grid simulation with integer grid coordinates, sub-tick movement interpolation, blast raycasting, chain explosions, powerups (Extra Bomb, Blast Range, Speed Boost), and sudden death ring-of-fire.
+- **Headless Deterministic Engine:** Pure NumPy/Python 9x9 grid simulation with continuous sub-tile movement, blast raycasting, chain explosions with initiator credit, and power-ups (bomb count, blast range, speed, kick, bomb pass, shield).
 - **MARL Vectorized Training:** High-throughput `AsyncVectorEnv` and `SyncVectorEnv` supporting batched CPU multi-process game environments.
 - **Self-Play PPO:** Actor-Critic network with residual convolutional spatial encoders, ego-centric rotation invariants, and opponent snapshot pool sampling to mitigate non-stationarity and policy cycling.
 - **Real-Time Telemetry & Replay HUD:** 1280x760 60 FPS Pygame telemetry visualizer featuring arena rendering, value function $V(s)$ sparklines, policy distribution bar charts, danger heatmaps, reachable safe-space overlays, and interactive frame scrubbing.
@@ -41,15 +44,16 @@ bomberman_rl/
 ├── engine/               # Core deterministic game simulation
 │   ├── config.py         # Grid dimensions, tick rates, tile types, actions, constants
 │   ├── env.py            # Gymnasium-compatible 1v1 Bomberman environment
-│   ├── physics.py        # Raycasting, explosions, collision detection, sudden death
+│   ├── physics.py        # Raycasting, explosions, collision detection
 │   └── state.py          # Dataclasses: GameState, PlayerState, BombState
 ├── rl/                   # Reinforcement learning representations
 │   ├── action_filter.py  # In-place suicidal bomb filtering and invalid action masking
 │   ├── observation.py    # Spatial tensor feature builder and BFS danger maps
-│   └── rewards.py        # Reward shaping, dense survival incentives, combat telemetry
+│   └── rewards.py        # Zero-sum terminal outcome, brick subsidy, stat PBRS, per-component telemetry
 ├── training/             # PPO self-play pipeline & vectorization
 │   ├── archive.py        # Snapshot & replay archival and compression utilities
-│   ├── diagnostics.py    # Entropy, KL divergence, value loss tracking, Elo metrics
+│   ├── diagnostics.py    # Per-match outcome telemetry (kills, suicides, timeouts) and aggregation
+│   ├── evaluation.py     # Batched policy evaluation under training-identical masks
 │   ├── network.py        # Actor-Critic CNN architecture with dual action heads
 │   ├── ppo_trainer.py    # Multi-generation self-play PPO trainer
 │   └── vec_env.py        # Async multi-process and synchronous vector environments
@@ -61,6 +65,7 @@ bomberman_rl/
 train.py                  # CLI training entrypoint
 archive.py                # Standalone CLI training archival utility
 replay.py                 # Fast CLI replay runner (plays latest replay by default)
+evaluate.py               # CLI policy evaluation (win/loss/draw, kill, suicide, timeout rates)
 tests/                    # Test suite covering engine, physics, RL, and replays
 ```
 
@@ -151,8 +156,52 @@ python train.py --sync --num-envs 4
 ### Self-Play & Checkpointing Workflow
 
 1. **Snapshot Checkpointing:** At the end of each generation, agent weights are serialized to `--checkpoint-dir` (`checkpoint_gen_XXXX.pt`).
-2. **Opponent Sampling:** In each generation, parallel environments dynamically sample opponent models from the snapshot pool (or the current policy) to maintain diverse adversarial play.
-3. **Showcase Trajectories:** Every `--showcase-interval` generations, a full match is automatically played out and saved to `--replays-dir` (`gen_XXXX_<timestamp>.npz`) for visual telemetry inspection.
+2. **Opponent Sampling:** At every episode reset each environment draws its opponent from the league mix: 70% the current policy, 20% a past checkpoint (the latest policy when none exists), 10% the heuristic baseline. The mix is configurable through the `opponent_mix` argument of `PPOTrainer`, `SyncVectorEnv` and `AsyncVectorEnv` as `(latest, checkpoint, heuristic)` probabilities.
+3. **Replays:** Each generation saves the episode with the highest interest score as `gen_XXXX_score_<score>.npz`, and one finished episode drawn uniformly at random as `gen_XXXX_sample_<end_reason>.npz`. The uniform sample is an unbiased view of typical play. The newest 100 replays are retained. Replays record the actions both seats actually played, including the heuristic opponent's.
+4. **Generation Summary:** Every generation prints `Kills | Suicides | Timeouts | Bricks/match | Len` computed over all episodes that finished during the rollout. A kill is a death on a flame tile carrying the opponent's owner bit (chain reactions credit their initiator); a suicide is a death caused only by the player's own flames.
+
+### Reward Function
+
+For player `i` on each transition `(s, a, s')`:
+
+```
+r_i = R_term_i + R_brick_i + F_i
+```
+
+- **`R_term` (zero-sum outcome):** paid only on the terminal transition. `+1` to the survivor, `-1` to the eliminated player regardless of whose flame caused the elimination, `0` for a double KO or the `MAX_TICKS` draw.
+- **`R_brick`:** `0.02` per brick destroyed by a flame carrying player `i`'s owner bit. The total subsidy over a full map is below the win reward.
+- **`F` (stat shaping):** potential-based, `F = gamma * Phi(s') - Phi(s)` with `Phi = 0` on terminal transitions, where `Phi` rewards blast radius, bomb count, speed, kick, bomb pass and shield. Discounted shaping telescopes, so it does not change the optimal policy.
+
+Episodes shortened by `max_episode_ticks` are bootstrapped with `gamma * V(final state)`; the genuine `MAX_TICKS` limit is a zero-reward draw.
+
+### Action Masks & Escape Guidance
+
+Masks are applied to the policy logits during both rollout and update:
+
+- **Permanent masks:** moves that step into a flame tile or are blocked are masked (skipped while shielded). Bomb placement is masked when the bomb capacity is reached, a bomb or flame already occupies the tile, or the placement would leave the placing player without an escape.
+- **Escape guidance (annealed):** when the player stands in a bomb's blast zone, then with probability `p` standing still and moves that do not lead toward the nearest escape tile are also masked. `p` is a pure function of the generation index: `0.5` at generation 0, decreasing linearly to `0.0` at generation 100 and staying at `0.0` afterwards. Evaluation runs with `p = 0`.
+
+### Evaluating a Policy
+
+`evaluate.py` plays full matches with the same masks as training (escape guidance `0`) and reports unbiased outcome statistics:
+
+```bash
+python evaluate.py --checkpoint latest --opponent heuristic --matches 32 --seed 0
+python evaluate.py --checkpoint checkpoints/checkpoint_gen_0100.pt --opponent self
+python evaluate.py --checkpoint latest --opponent checkpoints/checkpoint_gen_0050.pt
+```
+
+| Argument | Default | Description |
+| :--- | :--- | :--- |
+| `--checkpoint` | `latest` | Checkpoint file, or `latest` for the newest in `--checkpoint-dir`. |
+| `--opponent` | `heuristic` | `self`, `heuristic`, or a checkpoint file path. |
+| `--matches` | `32` | Number of matches (advanced in lockstep with one batched forward pass per seat per tick). |
+| `--seed` | `0` | Evaluation seed; the same seed reproduces the same results. |
+| `--checkpoint-dir` | `./checkpoints` | Directory searched for `latest`. |
+| `--max-ticks` | engine `MAX_TICKS` | Episode tick limit. |
+| `--device` | `cpu` | Compute device. |
+
+Reported keys: `p0_win`, `p0_loss`, `draw`, `kill_rate`, `suicide_rate_any`, `timeout_rate`, `mean_ticks`, `mean_bricks`, `mean_tiles_visited_p0`, `mean_min_distance`. The same function is available as `bomberman_rl.training.evaluation.evaluate_policy`.
 
 ### Archiving Training Runs
 
@@ -282,7 +331,7 @@ python -m bomberman_rl.visualizer.play_interactive --mode human_vs_agent
 
 ## Testing & Verification
 
-The test suite covers physics edge cases, sudden death mechanics, observation tensor correctness, reward shaping invariants, replay bit-exact roundtrips, and multi-process training rollouts.
+The test suite covers physics edge cases, observation tensor correctness, reward shaping invariants, replay bit-exact roundtrips, and multi-process training rollouts.
 
 Run the full test suite:
 

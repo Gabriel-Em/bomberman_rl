@@ -29,6 +29,13 @@ from bomberman_rl.engine.physics import BombermanPhysics
 from bomberman_rl.engine.env import BombermanEnv
 
 
+def _pillars_only_state(seed: int = 0) -> GameState:
+    """Standard map with every brick removed; default player stats; no bombs or power-ups."""
+    state = GameState.create_initial(seed=seed)
+    state.grid[state.grid == TileType.BRICK] = TileType.EMPTY
+    return state
+
+
 # ---------------------------------------------------------------------------
 # Test 1: Spawn Safety & Map Invariants
 # ---------------------------------------------------------------------------
@@ -1027,3 +1034,77 @@ def test_info_truncated_false_mid_episode_and_on_reset():
     _, _, _, truncated, info = _noop_step(env)
     assert not truncated
     assert info["truncated"] is False
+
+
+# ---------------------------------------------------------------------------
+# Chain-credit propagation and frame-exact bomb/flame lifetimes
+# ---------------------------------------------------------------------------
+def test_chain_detonation_flames_carry_initiator_bit() -> None:
+    """P0's bomb (timer 1) at (4,2) r=2 reaches P1's bomb at (4,4); (4,6) is reached only by the
+    chained P1 bomb and must carry both bits; (4,0) only by P0's bomb."""
+    s = _pillars_only_state()
+    s.bombs = [BombState(id=0, owner_id=0, r=4.5, c=2.5, timer=1, blast_radius=2),
+               BombState(id=1, owner_id=1, r=4.5, c=4.5, timer=50, blast_radius=2)]
+    s.next_bomb_id = 2
+    BombermanPhysics.step(s, [(0, 0), (0, 0)])
+    assert s.bombs == []
+    assert int(s.flame_owner_mask[4, 6]) == 0b11
+    assert int(s.flame_owner_mask[4, 0]) == 0b01
+
+
+def test_chain_credit_is_transitive_through_a_second_link() -> None:
+    """P0's bomb triggers P1's bomb A, which triggers P1's bomb B. B's flames at (4,5) are reached
+    by no other bomb and must still carry P0's bit (initiator) plus P1's bit (owner)."""
+    s = _pillars_only_state()
+    s.bombs = [BombState(id=0, owner_id=0, r=4.5, c=0.5, timer=1, blast_radius=2),
+               BombState(id=1, owner_id=1, r=4.5, c=2.5, timer=50, blast_radius=2),
+               BombState(id=2, owner_id=1, r=4.5, c=4.5, timer=50, blast_radius=1)]
+    s.next_bomb_id = 3
+    BombermanPhysics.step(s, [(0, 0), (0, 0)])
+    assert s.bombs == []
+    assert int(s.flame_owner_mask[4, 5]) == 0b11
+    assert int(s.flame_owner_mask[4, 3]) == 0b11
+
+
+def test_unchained_bombs_keep_only_their_own_owner_bit() -> None:
+    """Bombs that do not reach one another never exchange owner bits."""
+    s = _pillars_only_state()
+    s.bombs = [BombState(id=0, owner_id=0, r=0.5, c=0.5, timer=1, blast_radius=1),
+               BombState(id=1, owner_id=1, r=8.5, c=8.5, timer=1, blast_radius=1)]
+    s.next_bomb_id = 2
+    BombermanPhysics.step(s, [(0, 0), (0, 0)])
+    assert int(s.flame_owner_mask[0, 1]) == 0b01
+    assert int(s.flame_owner_mask[8, 7]) == 0b10
+
+
+def test_chain_credit_covers_center_overlap_trigger() -> None:
+    """A bomb sitting on the exploding bomb's own tile is chained via the center-overlap branch
+    and its flames carry the initiator's bit."""
+    s = _pillars_only_state()
+    s.bombs = [BombState(id=0, owner_id=0, r=4.5, c=4.5, timer=1, blast_radius=1),
+               BombState(id=1, owner_id=1, r=4.5, c=4.5, timer=50, blast_radius=2)]
+    s.next_bomb_id = 2
+    BombermanPhysics.step(s, [(0, 0), (0, 0)])
+    assert s.bombs == []
+    # (4,6) is only in the r=2 blast of the P1 bomb; it must also credit P0
+    assert int(s.flame_owner_mask[4, 6]) == 0b11
+    assert int(s.flame_owner_mask[4, 5]) == 0b11
+
+
+def test_bomb_fuse_and_flame_lifetime_are_frame_exact() -> None:
+    """(guard) Hand-counted with BOMB_TIMER=60, FLAME_DURATION=10: the placement step counts as fuse tick 1;
+    the bomb is present after 59 steps, gone after 60; its center flame reads 9 after step 60,
+    1 after step 68, and 0 (owner mask cleared) after step 69."""
+    s = _pillars_only_state()
+    BombermanPhysics.step(s, [(MoveAction.NOOP, BombAction.PLACE_BOMB), (0, 0)])
+    for k in range(2, 70):
+        move = MoveAction.DOWN if k <= 17 else MoveAction.NOOP      # 16 ticks DOWN: (0,0) -> (2,0), out of the r=1 cross
+        BombermanPhysics.step(s, [(move, BombAction.NOOP), (0, 0)])
+        if k == 59:
+            assert len(s.bombs) == 1
+        if k == 60:
+            assert s.bombs == [] and int(s.flame_timer[0, 0]) == 9
+        if k == 68:
+            assert int(s.flame_timer[0, 0]) == 1
+    assert int(s.flame_timer[0, 0]) == 0 and int(s.flame_owner_mask[0, 0]) == 0
+    assert s.players[0].alive

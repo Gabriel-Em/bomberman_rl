@@ -1024,7 +1024,7 @@ def test_two_generation_interest_replay_saving() -> None:
         assert len(history) == 2
 
         # 3. Check replays saved
-        replay_files = sorted(glob.glob(os.path.join(replays_dir, "*.npz")))
+        replay_files = sorted(glob.glob(os.path.join(replays_dir, "*_score_*.npz")))
         assert len(replay_files) == 2, f"Expected exactly 2 replays, found {len(replay_files)}: {replay_files}"
 
         # 4. Verify filename convention: gen_{gen:04d}_score_{score:.1f}.npz
@@ -1135,7 +1135,7 @@ def test_interest_replay_metadata_records_end_reason_and_tick_cap() -> None:
             max_episode_ticks=40,
         )
         trainer.train(generations=1)
-        files = glob.glob(os.path.join(temp_dir, "replays", "*.npz"))
+        files = glob.glob(os.path.join(temp_dir, "replays", "*_score_*.npz"))
         assert len(files) == 1
         episode = ReplayEpisode.load(files[0])
         assert episode.metadata["max_episode_ticks"] >= 1
@@ -1321,3 +1321,216 @@ def test_resume_restores_schedule_and_optimizer_without_hidden_state(tmp_path) -
     assert t2.vec_env.envs[0].action_filter.escape_guidance_prob == pytest.approx(0.495)
     assert all(e.env.max_ticks == MAX_TICKS for e in t2.vec_env.envs)
     t2.close()
+
+
+# ---------------------------------------------------------------------------
+# Truthful telemetry, unbiased replay sampling, opponent mix, evaluation harness
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("bits, kill, suicide", [(0b01, True, False), (0b10, False, True), (0b11, True, False)])
+def test_match_stats_distinguish_kill_from_suicide(bits: int, kill: bool, suicide: bool) -> None:
+    env = BombermanMatchEnv(seed=0, opponent_mix=(1.0, 0.0, 0.0))
+    env.reset(seed=0)
+    env.env.state.flame_timer[8, 8] = 5
+    env.env.state.flame_owner_mask[8, 8] = bits
+    _, _, terminated, _, info, _, _, _ = env.step((0, 0), (0, 0))
+    ms = info["match_stats"]
+    assert terminated and ms.winner == 0
+    assert ms.p1_killed_by_opponent is kill and ms.p1_suicide is suicide
+    assert ms.p0_killed_by_opponent is False and ms.p0_suicide is False
+    assert ms.timeout is False
+
+
+def test_match_stats_p0_death_symmetry() -> None:
+    """A P0 death on a tile painted only with P1's bit is a kill by the opponent, not a suicide."""
+    env = BombermanMatchEnv(seed=0, opponent_mix=(1.0, 0.0, 0.0))
+    env.reset(seed=0)
+    env.env.state.flame_timer[0, 0] = 5
+    env.env.state.flame_owner_mask[0, 0] = 0b10
+    _, _, terminated, _, info, _, _, _ = env.step((0, 0), (0, 0))
+    ms = info["match_stats"]
+    assert terminated and ms.winner == 1
+    assert ms.p0_killed_by_opponent is True and ms.p0_suicide is False
+    assert ms.p1_killed_by_opponent is False and ms.p1_suicide is False
+
+
+def test_match_stats_timeout_flag_only_on_artificial_truncation() -> None:
+    env = BombermanMatchEnv(seed=0, max_episode_ticks=3, opponent_mix=(1.0, 0.0, 0.0))
+    env.reset(seed=0)
+    info = {}
+    for _ in range(3):
+        _, _, terminated, truncated, info, _, _, _ = env.step((0, 0), (0, 0))
+    ms = info["match_stats"]
+    assert truncated and not terminated
+    assert ms.timeout is True and ms.winner is None
+    assert not (ms.p0_killed_by_opponent or ms.p1_killed_by_opponent or ms.p0_suicide or ms.p1_suicide)
+
+
+def test_match_stats_timeout_false_on_double_ko() -> None:
+    env = BombermanMatchEnv(seed=0, opponent_mix=(1.0, 0.0, 0.0))
+    env.reset(seed=0)
+    for pos in ((0, 0), (8, 8)):
+        env.env.state.flame_timer[pos] = 5
+    env.env.state.flame_owner_mask[0, 0] = 0b01
+    env.env.state.flame_owner_mask[8, 8] = 0b10
+    _, _, terminated, _, info, _, _, _ = env.step((0, 0), (0, 0))
+    ms = info["match_stats"]
+    assert terminated and ms.timeout is False
+    assert ms.p0_suicide and ms.p1_suicide
+    assert not ms.p0_killed_by_opponent and not ms.p1_killed_by_opponent
+
+
+def test_behavior_diagnostics_new_rates() -> None:
+    diag = BehaviorDiagnostics()
+    diag.record_match(MatchStats(winner=0, p1_killed_by_opponent=True, ticks=100))
+    diag.record_match(MatchStats(winner=1, p0_suicide=True, ticks=200))
+    diag.record_match(MatchStats(draw=True, timeout=True, ticks=300))
+    diag.record_match(MatchStats(draw=True, p0_suicide=True, p1_suicide=True, ticks=400))
+    m = diag.compute_metrics(0)
+    assert m["kill_rate"] == pytest.approx(0.25)
+    assert m["suicide_rate_any"] == pytest.approx(0.5)
+    assert m["timeout_rate"] == pytest.approx(0.25)
+    assert m["double_ko_rate"] == pytest.approx(0.25)
+    for key in ("win_rate", "loss_rate", "draw_rate", "suicide_rate", "avg_match_length"):
+        assert key in m
+
+
+def test_behavior_diagnostics_empty_has_new_keys() -> None:
+    m = BehaviorDiagnostics().compute_metrics(0)
+    for key in ("kill_rate", "suicide_rate_any", "timeout_rate", "double_ko_rate"):
+        assert m[key] == 0.0
+
+
+@pytest.mark.parametrize(
+    "mix, with_pool, expected",
+    [
+        ((1.0, 0.0, 0.0), True, "latest"),
+        ((0.0, 1.0, 0.0), True, "checkpoint"),
+        ((0.0, 1.0, 0.0), False, "latest"),
+        ((0.0, 0.0, 1.0), True, "heuristic"),
+    ],
+)
+def test_opponent_mix_controls_opponent_sampling(mix, with_pool: bool, expected: str) -> None:
+    env = BombermanMatchEnv(seed=1, opponent_mix=mix)
+    pool = ["a.pt", "b.pt"] if with_pool else []
+    for _ in range(20):
+        assert env.sample_opponent(pool) == expected
+
+
+def test_default_opponent_mix_is_seventy_twenty_ten() -> None:
+    env = BombermanMatchEnv(seed=2)
+    counts = {"latest": 0, "checkpoint": 0, "heuristic": 0}
+    for _ in range(4000):
+        counts[env.sample_opponent(["x.pt"])] += 1
+    assert counts["latest"] / 4000 == pytest.approx(0.7, abs=0.03)
+    assert counts["checkpoint"] / 4000 == pytest.approx(0.2, abs=0.03)
+    assert counts["heuristic"] / 4000 == pytest.approx(0.1, abs=0.03)
+
+
+def test_sync_vec_env_plumbs_opponent_mix() -> None:
+    venv = SyncVectorEnv(num_envs=3, seed=0, opponent_mix=(0.0, 0.0, 1.0))
+    _, _, _, _, infos = venv.reset(seed=0)
+    assert all(i["opponent_type"] == "heuristic" for i in infos)
+
+
+def test_async_vec_env_plumbs_opponent_mix() -> None:
+    venv = AsyncVectorEnv(num_envs=2, seed=0, opponent_mix=(0.0, 0.0, 1.0))
+    try:
+        _, _, _, _, infos = venv.reset(seed=0)
+        assert all(i["opponent_type"] == "heuristic" for i in infos)
+    finally:
+        venv.close()
+
+
+def test_heuristic_opponent_actions_are_recorded_in_replays(tmp_path) -> None:
+    trainer = PPOTrainer(num_envs=2, rollout_steps=64, max_episode_ticks=40, use_async=False, seed=0,
+                         opponent_mix=(0.0, 0.0, 1.0),
+                         checkpoint_dir=str(tmp_path / "ck"), replays_dir=str(tmp_path / "rp"))
+    trainer.train_generation(0)
+    samples = sorted((tmp_path / "rp").glob("gen_0000_sample_*.npz"))
+    assert samples, "an unbiased sample replay must be saved when any episode finishes"
+    ep = ReplayEpisode.load(str(samples[0]))
+    assert (ep.actions[:-1, 1, 0] != 0).any()      # heuristic moves are real, not (0,0) placeholders
+    trainer.close()
+
+
+def test_unbiased_sample_replay_is_independent_of_global_rng(tmp_path) -> None:
+    """The sampled replay is chosen from a private seeded generator: the same seed picks the same
+    episode regardless of the global NumPy RNG state."""
+    picks = []
+    for run, global_seed in enumerate((11, 12345)):
+        torch.manual_seed(0)
+        np.random.seed(global_seed)
+        trainer = PPOTrainer(num_envs=3, rollout_steps=160, max_episode_ticks=20, use_async=False, seed=7,
+                             opponent_mix=(0.0, 0.0, 1.0),
+                             checkpoint_dir=str(tmp_path / f"ck{run}"), replays_dir=str(tmp_path / f"rp{run}"))
+        trainer.train_generation(0)
+        files = sorted((tmp_path / f"rp{run}").glob("gen_0000_sample_*.npz"))
+        assert len(files) == 1
+        ep = ReplayEpisode.load(str(files[0]))
+        picks.append((files[0].name, int(ep.metadata.get("env_idx", -1)), len(ep)))
+        trainer.close()
+    assert picks[0] == picks[1]
+
+
+def test_trainer_replay_retention_keeps_one_hundred(tmp_path) -> None:
+    trainer = PPOTrainer(num_envs=1, rollout_steps=8, use_async=False, seed=0,
+                         checkpoint_dir=str(tmp_path / "ck"), replays_dir=str(tmp_path / "rp"))
+    for k in range(120):
+        (tmp_path / "rp" / f"gen_{k:04d}_score_1.0.npz").write_bytes(b"")
+        os.utime(tmp_path / "rp" / f"gen_{k:04d}_score_1.0.npz", (1000 + k, 1000 + k))
+    trainer.cleanup_replays()
+    assert len(list((tmp_path / "rp").glob("*.npz"))) == 100
+    trainer.close()
+
+
+def test_evaluate_policy_counts_are_consistent() -> None:
+    from bomberman_rl.training.evaluation import evaluate_policy
+    torch.manual_seed(0)
+    res = evaluate_policy(ActorCriticNetwork(), "heuristic", num_matches=4, seed=0, max_episode_ticks=60)
+    assert res["p0_win"] + res["p0_loss"] + res["draw"] == pytest.approx(1.0)
+    assert 0.0 <= res["kill_rate"] <= 1.0 and 0.0 <= res["timeout_rate"] <= 1.0
+
+
+def test_evaluate_policy_is_seed_deterministic_and_reports_all_keys() -> None:
+    from bomberman_rl.training.evaluation import evaluate_policy
+    torch.manual_seed(0)
+    net = ActorCriticNetwork()
+    a = evaluate_policy(net, "self", num_matches=3, seed=5, max_episode_ticks=50)
+    b = evaluate_policy(net, "self", num_matches=3, seed=5, max_episode_ticks=50)
+    assert a == b
+    for key in ("p0_win", "p0_loss", "draw", "kill_rate", "suicide_rate_any", "timeout_rate",
+                "mean_ticks", "mean_bricks", "mean_tiles_visited_p0", "mean_min_distance"):
+        assert key in a
+    assert 1.0 <= a["mean_ticks"] <= 50.0
+
+
+def test_evaluate_policy_timeout_when_ticks_capped() -> None:
+    """With a 1-tick cap no match can end by a kill, so every match is a timeout draw."""
+    from bomberman_rl.training.evaluation import evaluate_policy
+    torch.manual_seed(0)
+    res = evaluate_policy(ActorCriticNetwork(), "heuristic", num_matches=2, seed=1, max_episode_ticks=1)
+    assert res["timeout_rate"] == pytest.approx(1.0)
+    assert res["draw"] == pytest.approx(1.0)
+    assert res["mean_ticks"] == pytest.approx(1.0)
+
+
+def test_evaluate_cli_prints_table_and_reports_missing_checkpoint(tmp_path, capsys) -> None:
+    import evaluate
+
+    torch.manual_seed(0)
+    ckpt = tmp_path / "checkpoint_gen_0003.pt"
+    torch.save(ActorCriticNetwork().state_dict(), ckpt)
+
+    rc = evaluate.main(["--checkpoint", "latest", "--checkpoint-dir", str(tmp_path),
+                        "--opponent", "heuristic", "--matches", "2", "--max-ticks", "20", "--seed", "1"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert str(ckpt) in out
+    for key in ("p0_win", "p0_loss", "draw", "kill_rate", "timeout_rate", "mean_min_distance"):
+        assert key in out
+
+    rc = evaluate.main(["--checkpoint", str(tmp_path / "missing.pt")])
+    assert rc == 1
+    assert "does not exist" in capsys.readouterr().err

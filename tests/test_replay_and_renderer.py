@@ -2,7 +2,7 @@
 
 Mandatory tests:
 1. Headless Surface Rendering Test: SDL_VIDEODRIVER="dummy", 100 ticks with synthetic telemetry.
-2. Replay Bit-Exact Roundtrip & Scrubber Sync: 200-tick episode at ./replays/test_match.npz,
+2. Replay Bit-Exact Roundtrip & Scrubber Sync: 200-tick episode saved to a temporary .npz,
    seeking to tick 0, 105, 199 with exact state, bomb timer, and progress ratio checks.
 """
 
@@ -137,10 +137,9 @@ class TestHeadlessSurfaceRendering:
 class TestReplayBitExactRoundtripAndScrubberSync:
     """Test 2: Replay Bit-Exact Roundtrip and Scrubber Synchronization."""
 
-    def test_replay_200_ticks_roundtrip_and_sync(self) -> None:
-        """Record 200 ticks to ./replays/test_match.npz, reload, seek 0, 105, 199."""
-        os.makedirs("./replays", exist_ok=True)
-        replay_filepath = "./replays/test_match.npz"
+    def test_replay_200_ticks_roundtrip_and_sync(self, tmp_path) -> None:
+        """Record 200 ticks to a temporary .npz, reload, seek 0, 105, 199."""
+        replay_filepath = str(tmp_path / "test_match.npz")
 
         # 1. Simulate 200 ticks and record
         state = GameState.create_initial(seed=42)
@@ -846,3 +845,80 @@ class TestHumanPlayInputAndTiming:
         assert renderer.playback_speed == 0.25
         renderer.set_playback_speed(100.0)
         assert renderer.playback_speed == 4.0
+
+
+def test_recorder_component_names_match_reward_pipeline() -> None:
+    """The recorder's reward columns are exactly the reward pipeline's components, in order."""
+    from bomberman_rl.rl.rewards import REWARD_COMPONENTS
+    assert REWARD_COMPONENT_NAMES == list(REWARD_COMPONENTS)
+    assert REWARD_COMPONENT_NAMES[-1] == "total"
+
+
+def test_loader_accepts_legacy_reward_width(tmp_path) -> None:
+    """A replay saved with 7 reward columns loads into the current width with 'total' preserved."""
+    recorder = ReplayRecorder(metadata={"seed": 3})
+    state = GameState.create_initial(seed=3)
+    T = 10
+    for _ in range(T):
+        recorder.record_frame(
+            state=state,
+            actions=[(0, 0), (0, 0)],
+            action_probs_p0=None,
+            action_probs_p1=None,
+            value_p0=0.0,
+            value_p1=0.0,
+            rewards_p0=None,
+            rewards_p1=None,
+        )
+    path = str(tmp_path / "ep.npz")
+    recorder.save(path)
+
+    with np.load(path, allow_pickle=False) as data:
+        arrays = {k: data[k] for k in data.files}
+    legacy = np.zeros((T, 7), dtype=np.float32)
+    legacy[:, -1] = np.arange(T, dtype=np.float32)
+    for key in ("rewards_p0", "rewards_p1", "cumulative_rewards_p0", "cumulative_rewards_p1"):
+        arrays[key] = legacy.copy()
+    legacy_path = str(tmp_path / "legacy.npz")
+    np.savez_compressed(legacy_path, **arrays)
+
+    ep = ReplayEpisode.load(legacy_path)
+    width = len(REWARD_COMPONENT_NAMES)
+    for arr in (ep.rewards_p0, ep.rewards_p1, ep.cumulative_rewards_p0, ep.cumulative_rewards_p1):
+        assert arr.shape == (T, width)
+        np.testing.assert_array_equal(arr[:, -1], np.arange(T, dtype=np.float32))
+        assert not arr[:, :-1].any()
+
+
+def test_current_width_replays_load_unchanged(tmp_path) -> None:
+    """A replay already at the current reward width round-trips without column remapping."""
+    recorder = ReplayRecorder(metadata={"seed": 4})
+    state = GameState.create_initial(seed=4)
+    for k in range(5):
+        recorder.record_frame(
+            state=state,
+            actions=[(0, 0), (0, 0)],
+            action_probs_p0=None,
+            action_probs_p1=None,
+            value_p0=0.0,
+            value_p1=0.0,
+            rewards_p0={"brick_destruction": 0.02 * k, "total": 0.02 * k},
+            rewards_p1=None,
+        )
+    path = str(tmp_path / "ep.npz")
+    recorder.save(path)
+    ep = ReplayEpisode.load(path)
+    assert ep.rewards_p0.shape[1] == len(REWARD_COMPONENT_NAMES)
+    idx = REWARD_COMPONENT_NAMES.index("brick_destruction")
+    np.testing.assert_allclose(ep.rewards_p0[:, idx], [0.0, 0.02, 0.04, 0.06, 0.08], atol=1e-6)
+
+
+def test_tracked_legacy_fixture_loads() -> None:
+    """The checked-in old-format fixture replay loads at the current reward width."""
+    path = os.path.join(os.path.dirname(__file__), "..", "replays", "test_match.npz")
+    if not os.path.isfile(path):
+        pytest.skip("fixture not present")
+    ep = ReplayEpisode.load(path)
+    assert len(ep) == 200
+    assert ep.rewards_p0.shape[1] == len(REWARD_COMPONENT_NAMES)
+    assert ep.cumulative_rewards_p1.shape[1] == len(REWARD_COMPONENT_NAMES)

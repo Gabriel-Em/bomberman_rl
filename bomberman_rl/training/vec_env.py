@@ -1,9 +1,10 @@
 """Fast Vectorized Multi-Process and Synchronous Environments for 1v1 Bomberman.
 
-Supports League Self-Play opponent distribution:
-- 70% Latest Policy vs. Latest Policy
-- 20% Latest Policy vs. Past Checkpoint
-- 10% Latest Policy vs. Heuristic Baseline
+Supports League Self-Play opponent distribution (configurable via ``opponent_mix``,
+default 70% / 20% / 10%):
+- Latest Policy vs. Latest Policy
+- Latest Policy vs. Past Checkpoint
+- Latest Policy vs. Heuristic Baseline
 """
 
 from __future__ import annotations
@@ -35,6 +36,9 @@ from bomberman_rl.rl.rewards import DEFAULT_GAMMA, RewardTracker
 from bomberman_rl.rl.action_filter import SafetyActionFilter, is_bomb_placement_safe
 from bomberman_rl.training.diagnostics import MatchStats
 
+
+# Opponent distribution as (latest policy, past checkpoint, heuristic) probabilities.
+DEFAULT_OPPONENT_MIX: tuple[float, float, float] = (0.7, 0.2, 0.1)
 
 BUFF_TYPES: set[PowerUpType] = {
     PowerUpType.BLAST_UP,
@@ -178,8 +182,10 @@ class BombermanMatchEnv:
         checkpoint_dir: str = "./checkpoints",
         max_episode_ticks: int = MAX_TICKS,
         gamma: float = DEFAULT_GAMMA,
+        opponent_mix: tuple[float, float, float] = DEFAULT_OPPONENT_MIX,
     ) -> None:
         self.rng = np.random.RandomState(seed)
+        self.opponent_mix = tuple(float(x) for x in opponent_mix)
         self.max_episode_ticks = max_episode_ticks
         self.env = BombermanEnv(seed=seed, max_ticks=max_episode_ticks)
         self.obs_builder = ObservationBuilder(scalar_dim=DEFAULT_SCALAR_DIM)
@@ -207,15 +213,18 @@ class BombermanMatchEnv:
         self.past_checkpoint_paths = list(past_checkpoint_paths) if past_checkpoint_paths else []
 
     def sample_opponent(self, past_checkpoint_paths: list[str] | None = None) -> str:
-        """Sample opponent according to 70% latest, 20% past checkpoint, 10% baseline."""
+        """Sample an opponent type from ``opponent_mix`` (latest, past checkpoint, heuristic).
+
+        A checkpoint draw falls back to the latest policy when no checkpoint exists."""
         if past_checkpoint_paths is not None:
             self.past_checkpoint_paths = list(past_checkpoint_paths)
 
         u = self.rng.random()
-        if u < 0.70:
+        latest_p, checkpoint_p, _ = self.opponent_mix
+        if u < latest_p:
             self.opponent_type = "latest"
             self.opponent_checkpoint_path = None
-        elif u < 0.90:
+        elif u < latest_p + checkpoint_p:
             if self.past_checkpoint_paths:
                 self.opponent_type = "checkpoint"
                 self.opponent_checkpoint_path = str(self.rng.choice(self.past_checkpoint_paths))
@@ -358,21 +367,23 @@ class BombermanMatchEnv:
             p0 = self.env.state.players[0]
             p1 = self.env.state.players[1]
 
-            if not p0.alive:
-                tr, tc = p0.tile
-                mask = int(self.env.state.flame_owner_mask[tr, tc]) if (0 <= tr < GRID_SIZE and 0 <= tc < GRID_SIZE) else 0
-                if mask == 0 and 0 <= tr < GRID_SIZE and 0 <= tc < GRID_SIZE:
+            for pid, player in enumerate((p0, p1)):
+                if player.alive:
+                    continue
+                tr, tc = player.tile
+                in_bounds = 0 <= tr < GRID_SIZE and 0 <= tc < GRID_SIZE
+                mask = int(self.env.state.flame_owner_mask[tr, tc]) if in_bounds else 0
+                if mask == 0 and in_bounds:
                     mask = int(state_before.flame_owner_mask[tr, tc])
-                if bool(mask & 1) and not bool(mask & 2):
-                    self._match_stats.p0_suicide = True
-
-            if not p1.alive:
-                tr, tc = p1.tile
-                mask = int(self.env.state.flame_owner_mask[tr, tc]) if (0 <= tr < GRID_SIZE and 0 <= tc < GRID_SIZE) else 0
-                if mask == 0 and 0 <= tr < GRID_SIZE and 0 <= tc < GRID_SIZE:
-                    mask = int(state_before.flame_owner_mask[tr, tc])
-                if bool(mask & 2) and not bool(mask & 1):
-                    self._match_stats.p1_suicide = True
+                killed_by_opponent = bool(mask & (1 << (1 - pid)))
+                suicide = bool(mask & (1 << pid)) and not killed_by_opponent
+                if pid == 0:
+                    self._match_stats.p0_killed_by_opponent = killed_by_opponent
+                    self._match_stats.p0_suicide = suicide
+                else:
+                    self._match_stats.p1_killed_by_opponent = killed_by_opponent
+                    self._match_stats.p1_suicide = suicide
+            self._match_stats.timeout = bool(truncated and p0.alive and p1.alive)
 
             match_stats_record = MatchStats(**self._match_stats.__dict__)
             final_state = self.env.state.clone()
@@ -422,6 +433,7 @@ class SyncVectorEnv:
         escape_guidance_prob: float = 0.0,
         max_episode_ticks: int = MAX_TICKS,
         gamma: float = DEFAULT_GAMMA,
+        opponent_mix: tuple[float, float, float] = DEFAULT_OPPONENT_MIX,
     ) -> None:
         self.num_envs = num_envs
         self.envs = [
@@ -430,6 +442,7 @@ class SyncVectorEnv:
                 escape_guidance_prob=escape_guidance_prob,
                 max_episode_ticks=max_episode_ticks,
                 gamma=gamma,
+                opponent_mix=opponent_mix,
             )
             for i in range(num_envs)
         ]
@@ -571,12 +584,14 @@ def _worker_fn(
     escape_guidance_prob: float,
     max_episode_ticks: int = MAX_TICKS,
     gamma: float = DEFAULT_GAMMA,
+    opponent_mix: tuple[float, float, float] = DEFAULT_OPPONENT_MIX,
 ) -> None:
     env = BombermanMatchEnv(
         seed=seed,
         escape_guidance_prob=escape_guidance_prob,
         max_episode_ticks=max_episode_ticks,
         gamma=gamma,
+        opponent_mix=opponent_mix,
     )
     while True:
         try:
@@ -613,6 +628,7 @@ class AsyncVectorEnv:
         escape_guidance_prob: float = 0.0,
         max_episode_ticks: int = MAX_TICKS,
         gamma: float = DEFAULT_GAMMA,
+        opponent_mix: tuple[float, float, float] = DEFAULT_OPPONENT_MIX,
     ) -> None:
         self.num_envs = num_envs
         self.closed = False
@@ -626,7 +642,7 @@ class AsyncVectorEnv:
             w_seed = None if seed is None else seed + i
             proc = ctx.Process(
                 target=_worker_fn,
-                args=(child_pipe, w_seed, escape_guidance_prob, max_episode_ticks, gamma),
+                args=(child_pipe, w_seed, escape_guidance_prob, max_episode_ticks, gamma, opponent_mix),
                 daemon=True,
             )
             proc.start()
