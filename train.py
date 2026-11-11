@@ -116,9 +116,13 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def main() -> int:
-    args = parse_args()
+def prepare_training_dirs(args: argparse.Namespace) -> None:
+    """Archive, clean, or reset checkpoint/replay directories according to CLI flags.
 
+    Fresh runs move (``--archive-first``) or delete previous artifacts. Resumed runs with
+    ``--archive-first`` copy a snapshot so the active checkpoint pool stays loadable.
+    ``--reset-checkpoints`` clears ``args.resume`` and removes previous artifacts.
+    """
     if args.resume is None:
         if args.archive_first:
             res = archive_training_data(
@@ -151,11 +155,17 @@ def main() -> int:
             res = archive_training_data(
                 checkpoint_dir=args.checkpoint_dir,
                 replays_dir=args.replays_dir,
+                move=False,
             )
             if res["archived"]:
-                print(f"Archived previous training data ({res['files_count']} files) to {res['archive_dir']}")
+                print(f"Archived snapshot of training data ({res['files_count']} files) to {res['archive_dir']}")
                 if res["archive_tar"]:
                     print(f"Compressed bundle: {res['archive_tar']}")
+
+
+def main() -> int:
+    args = parse_args()
+    prepare_training_dirs(args)
 
     trainer = PPOTrainer(
         num_envs=args.num_envs,

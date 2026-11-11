@@ -15,11 +15,14 @@ def archive_training_data(
     timestamp: str | None = None,
     keep_samples: tuple[str, ...] = (".gitkeep",),
     create_compressed: bool = True,
+    move: bool = True,
 ) -> dict[str, Any]:
     """Archive training snapshots and recorded showcase replays.
 
-    Moves training artifacts out of active working directories into an archive folder,
-    creates a timestamped compressed tar.gz bundle, and preserves essential sample fixtures.
+    Moves (or, with ``move=False``, copies) training artifacts out of active working
+    directories into an archive folder, creates a timestamped compressed tar.gz bundle,
+    and preserves essential sample fixtures. Copy mode snapshots a run that is about to
+    be resumed, leaving its checkpoints and replays in place.
 
     Args:
         checkpoint_dir: Path to model checkpoints directory.
@@ -28,6 +31,7 @@ def archive_training_data(
         timestamp: Optional explicit timestamp string (format: YYYYMMDD_HHMMSS).
         keep_samples: Filenames to preserve in source directories (e.g., fixtures, .gitkeep).
         create_compressed: Whether to generate a .tar.gz bundle alongside the directory.
+        move: If True, move files into the archive; if False, copy them and leave sources intact.
 
     Returns:
         Dict detailing archive status, file count, and paths.
@@ -70,18 +74,26 @@ def archive_training_data(
 
     moved_files: list[str] = []
 
+    def transfer(src: str, dst: str) -> None:
+        if move:
+            shutil.move(src, dst)
+        elif os.path.isdir(src):
+            shutil.copytree(src, dst)
+        else:
+            shutil.copy2(src, dst)
+
     # Move checkpoints
     for fname in ckpt_files:
         src = os.path.join(checkpoint_dir, fname)
         dst = os.path.join(target_ckpt_dir, fname)
-        shutil.move(src, dst)
+        transfer(src, dst)
         moved_files.append(dst)
 
     # Move replays
     for fname in replay_files:
         src = os.path.join(replays_dir, fname)
         dst = os.path.join(target_replays_dir, fname)
-        shutil.move(src, dst)
+        transfer(src, dst)
         moved_files.append(dst)
 
     # Create compressed tar.gz bundle

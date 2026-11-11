@@ -33,10 +33,12 @@ from bomberman_rl.rl.observation import (
 from bomberman_rl.rl.rewards import DEFAULT_GAMMA, RewardTracker
 from bomberman_rl.rl.action_filter import (
     SafetyActionFilter,
+    commitment_rows,
     is_bomb_placement_safe,
     move_enters_flame,
     prune_committed_fatal_actions,
 )
+from bomberman_rl.rl.lookahead import inert_opponent_survives
 from bomberman_rl.training.diagnostics import MatchStats
 
 
@@ -208,7 +210,12 @@ class BombermanMatchEnv:
         gamma: float = DEFAULT_GAMMA,
         opponent_mix: tuple[float, float, float] = DEFAULT_OPPONENT_MIX,
         decision_interval: int = DECISION_INTERVAL_TICKS,
+        audit_deaths: bool = False,
     ) -> None:
+        """``audit_deaths`` keeps, per policy seat, a clone of the state and the executed action of its latest
+        non-doomed decision, and classifies each policy-seat death as unforced when that action was already
+        fatal against an inert opponent (``MatchStats.p{i}_unforced_death``). Evaluation-only: it costs one
+        state clone per policy-seat decision and one engine search per death."""
         if isinstance(decision_interval, bool) or not isinstance(decision_interval, int) or decision_interval < 1:
             raise ValueError(f"decision_interval must be an int >= 1, got {decision_interval!r}")
         self.decision_interval = decision_interval
@@ -234,6 +241,11 @@ class BombermanMatchEnv:
         # Telemetry tracking for current match
         self._match_stats = MatchStats()
         self._prev_move = [int(MoveAction.NOOP), int(MoveAction.NOOP)]
+
+        # Death audit: per seat, (state, world move, place) of the latest non-doomed decision
+        self.audit_deaths = bool(audit_deaths)
+        self._audit_decision: list[tuple[GameState, int, bool] | None] = [None, None]
+        self._doomed = [False, False]
 
     def set_escape_guidance(self, prob: float) -> None:
         """Set the probability that threat-escape movement masking is applied on a given tick."""
@@ -282,6 +294,7 @@ class BombermanMatchEnv:
         self.sample_opponent(self.past_checkpoint_paths)
         self._match_stats = MatchStats()
         self._prev_move = [int(MoveAction.NOOP), int(MoveAction.NOOP)]
+        self._audit_decision = [None, None]
 
         danger = compute_danger_map(self.env.state, out=self._danger)
         obs_0, obs_1 = self.obs_builder.build_both(self.env.state, copy=False, danger_map=danger)
@@ -310,13 +323,14 @@ class BombermanMatchEnv:
             base = self.action_filter.get_action_mask(state, seat, ego_perspective=True, danger_map=danger)
             if seat == 1 and self.opponent_type == "heuristic":
                 masks.append(base)
+                self._doomed[1] = False
                 continue
             if rows is None and (state.bombs or (state.flame_timer > 0).any()):
-                from bomberman_rl.rl.action_filter import explosion_ticks_from_danger
-                rows = explosion_ticks_from_danger(danger).tolist()
+                rows = commitment_rows(state, danger)
             pruned_masks, pruned, doomed = prune_committed_fatal_actions(
                 state, seat, base, danger, self.decision_interval, ego_perspective=True, rows=rows
             )
+            self._doomed[seat] = doomed
             if seat == 0:
                 stats.p0_decisions += 1
                 stats.p0_pruned_decisions += int(pruned)
@@ -327,6 +341,28 @@ class BombermanMatchEnv:
                 stats.p1_doomed_decisions += int(doomed)
             masks.append(pruned_masks)
         return masks[0], masks[1]
+
+    def _save_audit_decision(self, seat: int, world_move: int, place: bool) -> None:
+        """Keep a clone of the current state and the seat's executed action unless the decision was doomed."""
+        if not self._doomed[seat]:
+            self._audit_decision[seat] = (self.env.state.clone(), int(world_move), bool(place))
+
+    def _audit_policy_deaths(self) -> None:
+        """Flag each dead policy seat's death as unforced when its latest non-doomed decision was fatal against an
+        inert opponent (a death with no such decision counts as unforced)."""
+        stats = self._match_stats
+        seats = (0,) if self.opponent_type == "heuristic" else (0, 1)
+        for seat in seats:
+            if self.env.state.players[seat].alive:
+                continue
+            saved = self._audit_decision[seat]
+            unforced = saved is None or not inert_opponent_survives(
+                saved[0], seat, saved[1], saved[2], self.decision_interval
+            )
+            if seat == 0:
+                stats.p0_unforced_death = unforced
+            else:
+                stats.p1_unforced_death = unforced
 
     def _heuristic_ego_action(self) -> tuple[int, int]:
         move, bomb = self.heuristic.act(self.env.state, 1)
@@ -425,9 +461,11 @@ class BombermanMatchEnv:
                 killed_by_opponent = bool(mask & (1 << (1 - pid)))
                 suicide = bool(mask & (1 << pid)) and not killed_by_opponent
                 if pid == 0:
+                    stats.p0_died = True
                     stats.p0_killed_by_opponent = killed_by_opponent
                     stats.p0_suicide = suicide
                 else:
+                    stats.p1_died = True
                     stats.p1_killed_by_opponent = killed_by_opponent
                     stats.p1_suicide = suicide
             stats.timeout = bool(truncated and state_after.players[0].alive and state_after.players[1].alive)
@@ -491,6 +529,10 @@ class BombermanMatchEnv:
             ego1_move = noop
         self._record_chosen_move(0, ego0_move)
         self._record_chosen_move(1, ego1_move)
+        if self.audit_deaths:
+            self._save_audit_decision(0, ego0_move, ego0_bomb == place)
+            if self.opponent_type != "heuristic":
+                self._save_audit_decision(1, flip_action_to_world((ego1_move, 0), 1)[0], ego1_bomb == place)
 
         gamma = self.gamma
         discount = 1.0
@@ -548,6 +590,8 @@ class BombermanMatchEnv:
         final_0 = final_1 = None
 
         if done:
+            if self.audit_deaths:
+                self._audit_policy_deaths()
             match_stats_record = MatchStats(**self._match_stats.__dict__)
             final_state = self.env.state.clone()
 
@@ -560,6 +604,7 @@ class BombermanMatchEnv:
             self.sample_opponent(self.past_checkpoint_paths)
             self._match_stats = MatchStats()
             self._prev_move = [noop, noop]
+            self._audit_decision = [None, None]
 
         danger = compute_danger_map(self.env.state, out=self._danger)
         obs_0, obs_1 = self.obs_builder.build_both(self.env.state, copy=False, danger_map=danger)

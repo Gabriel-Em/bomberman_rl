@@ -406,6 +406,7 @@ def test_trainer_resume_checkpoint() -> None:
             rollout_steps=5,
             total_generations=1,
             checkpoint_dir=empty_dir,
+            replays_dir=os.path.join(temp_dir, "empty_replays"),
             device="cpu",
             use_async=False,
         )
@@ -484,6 +485,81 @@ def test_archive_training_data() -> None:
         assert empty_res["files_count"] == 0
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+def test_archive_training_data_copy_mode_preserves_sources() -> None:
+    """Verify archive_training_data(move=False) snapshots files into the archive and leaves sources intact."""
+    temp_dir = tempfile.mkdtemp()
+    ckpt_dir = os.path.join(temp_dir, "checkpoints")
+    replays_dir = os.path.join(temp_dir, "replays")
+    archives_dir = os.path.join(temp_dir, "archives")
+    os.makedirs(ckpt_dir, exist_ok=True)
+    os.makedirs(replays_dir, exist_ok=True)
+
+    try:
+        open(os.path.join(ckpt_dir, ".gitkeep"), "w").close()
+        with open(os.path.join(ckpt_dir, "checkpoint_gen_0007.pt"), "w") as f:
+            f.write("mock weights 7")
+        with open(os.path.join(replays_dir, "gen_0007_showcase.npz"), "w") as f:
+            f.write("mock replay 7")
+
+        res = archive_training_data(
+            checkpoint_dir=ckpt_dir,
+            replays_dir=replays_dir,
+            archive_dir=archives_dir,
+            timestamp="20261109_130000",
+            move=False,
+        )
+
+        assert res["archived"] is True
+        assert res["files_count"] == 2
+
+        # Sources untouched (byte-identical)
+        assert sorted(os.listdir(ckpt_dir)) == [".gitkeep", "checkpoint_gen_0007.pt"]
+        assert sorted(os.listdir(replays_dir)) == ["gen_0007_showcase.npz"]
+        with open(os.path.join(ckpt_dir, "checkpoint_gen_0007.pt")) as f:
+            assert f.read() == "mock weights 7"
+
+        # Archive holds identical copies, gitkeep excluded
+        with open(os.path.join(res["archive_dir"], "checkpoints", "checkpoint_gen_0007.pt")) as f:
+            assert f.read() == "mock weights 7"
+        with open(os.path.join(res["archive_dir"], "replays", "gen_0007_showcase.npz")) as f:
+            assert f.read() == "mock replay 7"
+        assert ".gitkeep" not in os.listdir(os.path.join(res["archive_dir"], "checkpoints"))
+        with tarfile.open(res["archive_tar"], "r:gz") as tar:
+            names = tar.getnames()
+            assert any(n.endswith("checkpoints/checkpoint_gen_0007.pt") for n in names)
+            assert any(n.endswith("replays/gen_0007_showcase.npz") for n in names)
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+def test_cli_resume_with_archive_first_keeps_checkpoints_loadable(tmp_path, monkeypatch) -> None:
+    """Resuming with --archive-first must snapshot past data without emptying the active checkpoint dir."""
+    import train
+
+    monkeypatch.chdir(tmp_path)
+    ckpt_dir = tmp_path / "checkpoints"
+    replays_dir = tmp_path / "replays"
+    ckpt_dir.mkdir()
+    replays_dir.mkdir()
+    (ckpt_dir / "checkpoint_gen_0003.pt").write_text("w3")
+    (ckpt_dir / "optimizer_latest.pt").write_text("opt")
+    (replays_dir / "gen_0003_showcase.npz").write_text("r3")
+
+    monkeypatch.setattr(
+        sys, "argv",
+        ["train.py", "--resume", "latest", "--archive-first",
+         "--checkpoint-dir", str(ckpt_dir), "--replays-dir", str(replays_dir)],
+    )
+    args = train.parse_args()
+    train.prepare_training_dirs(args)
+
+    assert args.resume == "latest"
+    assert sorted(os.listdir(ckpt_dir)) == ["checkpoint_gen_0003.pt", "optimizer_latest.pt"]
+    assert os.listdir(replays_dir) == ["gen_0003_showcase.npz"]
+    archived = glob.glob(str(tmp_path / "archives" / "archive_*" / "checkpoints" / "checkpoint_gen_0003.pt"))
+    assert len(archived) == 1
 
 
 def test_clean_training_data() -> None:
@@ -1049,9 +1125,11 @@ def test_two_generation_interest_replay_saving() -> None:
         shutil.rmtree(temp_dir, ignore_errors=True)
 
 
-def test_dual_player_rollout_buffer() -> None:
+def test_dual_player_rollout_buffer(tmp_path) -> None:
     """Verify rollout collection populates transitions for both Player 0 and learning Player 1 instances."""
     trainer = PPOTrainer(
+        checkpoint_dir=str(tmp_path / "checkpoints"),
+        replays_dir=str(tmp_path / "replays"),
         num_envs=4,
         rollout_steps=16,
         total_generations=1,
@@ -1082,9 +1160,11 @@ def test_dual_player_rollout_buffer() -> None:
         trainer.close()
 
 
-def test_trainer_telemetry_toggle() -> None:
+def test_trainer_telemetry_toggle(tmp_path) -> None:
     """Verify telemetry display is off by default and toggles explicitly and implicitly."""
     trainer = PPOTrainer(
+        checkpoint_dir=str(tmp_path / "checkpoints"),
+        replays_dir=str(tmp_path / "replays"),
         num_envs=2,
         rollout_steps=4,
         total_generations=1,
@@ -2109,11 +2189,13 @@ def test_placement_hold_never_strands_the_placer(sampler_respects_coupling: bool
             _, _, term, trunc, info, k0, _, k1 = env.step(acts[0], acts[1])
             done = term or trunc
             st = info["final_state"] if done else env.env.state
+            history = [frame[0] for frame in info["frames"]] + [st]
             for bomb in st.bombs:
                 if bomb.id not in before:
+                    placement_tile = next(b.tile for state in history for b in state.bombs if b.id == bomb.id)
                     pl = st.players[bomb.owner_id]
-                    # The placer held position on its placement tile; the bomb may have been kicked away by the opponent.
-                    assert pl.alive and (pl.tile == bomb.tile or bomb.velocity_r != 0 or bomb.velocity_c != 0)
+                    # The placer held position on the tile where its bomb first appeared, whatever happened to the bomb.
+                    assert pl.alive and pl.tile == placement_tile
                     checked += 1
     assert checked >= 50
 
@@ -2133,11 +2215,12 @@ def test_suicide_mode_tracker_hand_cases() -> None:
 
 
 def test_evaluation_suicide_modes_are_conserved() -> None:
-    """Random-init policy: modes partition the suicides, so the two per-bomb rates sum to 1 - escape rate."""
+    """Random-init policy against the heuristic (6 matches, which contain suicides): modes partition the suicides,
+    so the two per-bomb rates sum to 1 - escape rate. The strict clause keeps the check off the 0 = 0 case."""
     from bomberman_rl.training.evaluation import evaluate_policy
     torch.manual_seed(0)
-    r = evaluate_policy(ActorCriticNetwork(), "self", num_matches=6, seed=0, max_episode_ticks=800)
-    assert r["mean_bombs_placed"] > 0 and r["own_bomb_escape_rate"] <= 1.0
+    r = evaluate_policy(ActorCriticNetwork(), "heuristic", num_matches=6, seed=0, max_episode_ticks=800)
+    assert r["mean_bombs_placed"] > 0 and r["own_bomb_escape_rate"] < 1.0
     assert r["suicide_never_safe_per_bomb"] + r["suicide_reentry_per_bomb"] == pytest.approx(
         1.0 - r["own_bomb_escape_rate"], abs=1e-12)
 
@@ -2281,3 +2364,146 @@ def test_pruning_counters_conserve() -> None:
     assert s.p0_pruned_decisions + (steps - differing[0]) == s.p0_decisions
     assert s.p0_doomed_decisions <= s.p0_decisions - s.p0_pruned_decisions
     assert s.p1_doomed_decisions <= s.p1_decisions - s.p1_pruned_decisions
+
+
+# ---------------------------------------------------------------------------
+# Filter fidelity: powered-up play and the evaluation-time death audit
+# ---------------------------------------------------------------------------
+
+_POWERED_SPEEDS = (2.5, 3.0, 3.5, 4.0, 4.5)
+
+
+def _randomise_player_stats(state: GameState, rng: np.random.Generator) -> None:
+    """Draw every player's speed, bomb capacity, blast radius, kick, bomb-pass and a partial shield."""
+    for p in state.players:
+        p.speed = float(rng.choice(_POWERED_SPEEDS))
+        p.max_bombs = int(rng.choice((1, 2, 3)))
+        p.blast_radius = int(rng.choice((1, 2, 3, 4, 8)))
+        p.can_kick = bool(rng.random() < 0.3)
+        p.bomb_pass = bool(rng.random() < 0.3)
+        p.shield_timer = 0 if rng.random() < 0.8 else int(rng.integers(1, 41))
+
+
+def test_pruned_play_has_no_deaths_against_an_inert_opponent_powered_up() -> None:
+    """Property, seeded: P0's stats are drawn after each reset (speed, bomb capacity, blast radius, kick, bomb-pass,
+    partial shield) and P0 plays uniform-random legal actions under the returned masks (PLACE only where NOOP is
+    legal, move NOOP when placing) against an opponent that never acts. P0 never dies: 60 matches, at least 300
+    placements."""
+    from bomberman_rl.rl.observation import compute_danger_map
+    rng = np.random.default_rng(0)
+    stat_rng = np.random.default_rng(3)
+    noop = (int(MoveAction.NOOP), int(BombAction.NOOP))
+    placements = matches = 0
+    seed = 0
+    while matches < 60 or placements < 300:
+        assert matches < 400, "300 placements not reached"
+        env = BombermanMatchEnv(seed=seed, opponent_mix=(1.0, 0.0, 0.0), max_episode_ticks=800)
+        env.reset(seed=seed)
+        _randomise_player_stats(env.env.state, stat_rng)
+        k0, _ = env._decision_masks(compute_danger_map(env.env.state))
+        seed += 1
+        done = False
+        while not done:
+            bm = k0["bomb_mask"].copy(); bm[1] &= k0["move_mask"][0]
+            bomb = int(rng.random() < 0.5 and bm[1])
+            mm = np.array([True, False, False, False, False]) if bomb else k0["move_mask"]
+            _, _, term, trunc, info, k0, _, _ = env.step((int(rng.choice(np.flatnonzero(mm))), bomb), noop)
+            done = term or trunc
+        assert info["final_state"].players[0].alive, f"seed {seed - 1}"
+        placements += info["match_stats"].p0_bombs_placed
+        matches += 1
+    assert placements >= 300
+
+
+def test_evaluation_reports_unforced_and_forced_deaths() -> None:
+    """Contract: evaluate_policy reports unforced_death_rate and forced_death_rate (policy-seat deaths per match, split
+    by whether the last non-doomed decision was survivable against an inert opponent). Conservation in self-play:
+    their sum times the matches equals the number of deaths, which is p0_win + p0_loss + 2 * double KOs per match."""
+    from bomberman_rl.training.evaluation import evaluate_policy
+    torch.manual_seed(0)
+    n = 6
+    r = evaluate_policy(ActorCriticNetwork(), "self", num_matches=n, seed=0, max_episode_ticks=800)
+    assert r["unforced_death_rate"] >= 0.0 and r["forced_death_rate"] >= 0.0
+    deaths = n * (r["p0_win"] + r["p0_loss"] + 2.0 * (r["draw"] - r["timeout_rate"]))
+    assert (r["unforced_death_rate"] + r["forced_death_rate"]) * n == pytest.approx(deaths, abs=1e-9)
+
+
+def test_policy_seat_death_counts_pool_only_policy_seats() -> None:
+    """Contract: unforced and forced deaths are counted over both seats against a policy and over player 0 alone
+    against the heuristic. A death is unforced when its flag is set; an alive seat contributes nothing."""
+    from bomberman_rl.training.diagnostics import policy_seat_death_counts
+    matches = [
+        MatchStats(p0_died=True, p0_unforced_death=True),
+        MatchStats(p0_died=True, p1_died=True, p1_unforced_death=True),
+        MatchStats(p1_died=True),
+        MatchStats(),
+    ]
+    assert policy_seat_death_counts(matches, heuristic_opponent=False) == (2, 2)
+    assert policy_seat_death_counts(matches, heuristic_opponent=True) == (1, 1)
+    assert policy_seat_death_counts([], heuristic_opponent=False) == (0, 0)
+
+
+def test_audit_is_off_in_training() -> None:
+    """Contract: a default BombermanMatchEnv stores no audit clones and never sets an unforced-death flag; with
+    audit_deaths=True the latest non-doomed decision of each policy seat is stored."""
+    noop = (int(MoveAction.NOOP), int(BombAction.NOOP))
+    env = BombermanMatchEnv(seed=3, opponent_mix=(1.0, 0.0, 0.0), max_episode_ticks=400)
+    assert env.audit_deaths is False
+    env.reset(seed=3)
+    done = False
+    while not done:
+        # Both seats place on their spawn tile and hold: the match ends in deaths, which an audit would classify.
+        _, _, term, trunc, info, _, _, _ = env.step((0, 1), (0, 1))
+        done = term or trunc
+        assert env._audit_decision == [None, None]
+    stats = info["match_stats"]
+    assert stats.p0_died or stats.p1_died
+    assert [stats.p0_unforced_death, stats.p1_unforced_death] == [False, False]
+
+    audited = BombermanMatchEnv(seed=3, opponent_mix=(1.0, 0.0, 0.0), max_episode_ticks=400, audit_deaths=True)
+    audited.reset(seed=3)
+    audited.step(noop, noop)
+    assert all(saved is not None for saved in audited._audit_decision)
+
+
+def test_audit_separates_filter_defects_from_forced_deaths() -> None:
+    """Contract: a policy-seat death is unforced when its last non-doomed decision was fatal against an inert
+    opponent, and forced when it was survivable.
+    (a) P0 holds at (0,1) beside an opponent bomb (timer 4): NOOP is fatal although RIGHT survives, so the death is
+        unforced.
+    (b) P0 stands in the pocket {(0,0), (0,1)} (a brick at (1,0), pillar at (1,1)) and the opponent places a bomb on
+        the pocket's only exit (0,2): NOOP is survivable at the placing decision and every later decision is doomed,
+        so P0's death is forced."""
+    from bomberman_rl.rl.observation import compute_danger_map
+    noop = (int(MoveAction.NOOP), int(BombAction.NOOP))
+
+    s = _pillars_only_state()
+    s.players[0].r, s.players[0].c = 0.5, 1.5
+    s.bombs.append(BombState(id=0, owner_id=1, r=0.5, c=0.5, timer=4, blast_radius=1))
+    s.next_bomb_id = 1
+    env = _env_with(s, audit_deaths=True, max_episode_ticks=800)
+    env._decision_masks(compute_danger_map(s))
+    _, _, term, trunc, info, _, _, _ = env.step(noop, noop)
+    stats = info["match_stats"]
+    assert term and stats.p0_died and not stats.p1_died
+    assert stats.p0_unforced_death is True and stats.p1_unforced_death is False
+
+    s = _pillars_only_state()
+    s.grid[1, 0] = TileType.BRICK
+    s.players[1].r, s.players[1].c = 0.5, 2.5
+    s.players[1].blast_radius = 2
+    env = _env_with(s, audit_deaths=True, max_episode_ticks=800)
+    env._decision_masks(compute_danger_map(s))
+    world_down_as_ego = (int(MoveAction.UP), int(BombAction.NOOP))       # player 1's ego frame is flipped
+    script = [(noop, (int(MoveAction.NOOP), int(BombAction.PLACE_BOMB)))] + [(noop, world_down_as_ego)] * 3
+    done = False
+    steps = 0
+    while not done:
+        p0_action, p1_action = script[steps] if steps < len(script) else (noop, noop)
+        _, _, term, trunc, info, _, _, _ = env.step(p0_action, p1_action)
+        done = term or trunc
+        steps += 1
+        assert steps < 20
+    stats = info["match_stats"]
+    assert stats.p0_died and not stats.p1_died
+    assert stats.p0_unforced_death is False

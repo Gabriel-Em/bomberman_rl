@@ -1,5 +1,6 @@
 """Comprehensive test suite for RL observations, PBRS rewards, and safety action filter."""
 
+import functools
 import importlib.util
 from pathlib import Path
 
@@ -1464,9 +1465,10 @@ def _oracle_tick(state: GameState, pid: int, move: int, bomb: int) -> None:
     BombermanPhysics.step(state, acts)
 
 
-def _oracle_survives(state: GameState, pid: int, memo: dict) -> bool:
-    """True if, from this decision boundary, some sequence of world-frame moves ends with the player alive on a
-    blast-free tile (no pending blast, no flame). The opponent never acts; the player never places."""
+def _oracle_survives(state: GameState, pid: int, memo: dict, follow: int = K_TICKS) -> bool:
+    """True if, from this decision boundary, some sequence of world-frame moves, each held for ``follow`` ticks,
+    ends with the player alive on a blast-free tile (no pending blast, no flame). The opponent never acts; the
+    player never places."""
     p = state.players[pid]
     if not p.alive:
         return False
@@ -1479,41 +1481,63 @@ def _oracle_survives(state: GameState, pid: int, memo: dict) -> bool:
     result = False
     for move in range(5):
         nxt = state.clone()
-        for _ in range(K_TICKS):
+        for _ in range(follow):
             _oracle_tick(nxt, pid, move, 0)
-        if _oracle_survives(nxt, pid, memo):
+        if _oracle_survives(nxt, pid, memo, follow):
             result = True
             break
     memo[key] = result
     return result
 
 
-def _oracle_action_survives(state: GameState, pid: int, world_move: int, place: bool) -> bool:
+def _oracle_action_survives(state: GameState, pid: int, world_move: int, place: bool, follow: int = K_TICKS) -> bool:
     nxt = state.clone()
     for j in range(K_TICKS):
         _oracle_tick(nxt, pid, int(MoveAction.NOOP) if place else world_move, int(place and j == 0))
-    return _oracle_survives(nxt, pid, {})
+    return _oracle_survives(nxt, pid, {}, follow)
 
 
-def _decision_corpus(minimum: int) -> list[tuple[GameState, int]]:
+_POWERED_SPEEDS = (2.5, 3.0, 3.5, 4.0, 4.5)
+
+
+def _randomise_player_stats(state: GameState, rng: np.random.Generator) -> None:
+    """Draw every player's stats: speed, bomb capacity, blast radius, kick, bomb-pass and a partial shield."""
+    for p in state.players:
+        p.speed = float(rng.choice(_POWERED_SPEEDS))
+        p.max_bombs = int(rng.choice((1, 2, 3)))
+        p.blast_radius = int(rng.choice((1, 2, 3, 4, 8)))
+        p.can_kick = bool(rng.random() < 0.3)
+        p.bomb_pass = bool(rng.random() < 0.3)
+        p.shield_timer = 0 if rng.random() < 0.8 else int(rng.integers(1, 41))
+
+
+def _has_moving_bomb(state: GameState) -> bool:
+    return any(b.velocity_r != 0.0 or b.velocity_c != 0.0 for b in state.bombs)
+
+
+def _decision_corpus(minimum: int, powered_up: bool = False, ready=None) -> list[tuple[GameState, int]]:
     """Decision states from seeded uniform-random play under the existing masks only, both seats, in which a tile
-    within reach of the seat has danger > 0."""
+    within reach of the seat has danger > 0. With ``powered_up`` every player's stats are drawn at reset
+    (``_randomise_player_stats``) and the corpus keeps growing until ``ready(corpus)`` holds."""
     from bomberman_rl.training.vec_env import BombermanMatchEnv
-    reach = int(np.ceil(K_TICKS * 2.5 * 0.05)) + 1
     rng = np.random.default_rng(1)
+    stat_rng = np.random.default_rng(2)
     corpus: list[tuple[GameState, int]] = []
     seed = 0
-    while len(corpus) < minimum:
+    while len(corpus) < minimum or (ready is not None and not ready(corpus)):
         env = BombermanMatchEnv(seed=seed, opponent_mix=(1.0, 0.0, 0.0), max_episode_ticks=1600)
         env.reset(seed=seed)
+        if powered_up:
+            _randomise_player_stats(env.env.state, stat_rng)
         seed += 1
         done = False
-        while not done and len(corpus) < minimum + 100:
+        while not done and (len(corpus) < minimum + 100 or ready is not None):
             st = env.env.state
             danger = compute_danger_map(st)
             acts = []
             for pid in (0, 1):
                 p = st.players[pid]
+                reach = int(np.ceil(K_TICKS * p.speed * 0.05)) + 1
                 base = env.action_filter.get_action_mask(st, pid, ego_perspective=True, danger_map=danger)
                 if p.alive and rng.random() < 0.5:
                     pr, pc = p.tile
@@ -1556,3 +1580,263 @@ def test_pruning_agrees_with_the_engine_oracle() -> None:
     assert oracle_fatal >= 30
     assert over_prune <= 0.01 * legal_total, (over_prune, legal_total)
     assert leak <= 0.01 * legal_total, (leak, legal_total)
+
+
+# ==============================================================================
+# Filter fidelity under commitment: decision-consistent escapes, rolling bombs, kicks and shields
+# (move order [NOOP, UP, DOWN, LEFT, RIGHT]; the oracle verdicts below are frozen literals checked against it)
+# ==============================================================================
+
+def _ego_masks(state: GameState, pid: int = 0):
+    base, masks, pruned, doomed = _base_and_pruned(state, pid)
+    return base["move_mask"].tolist(), masks["move_mask"].tolist(), masks["bomb_mask"].tolist(), pruned, doomed
+
+
+def test_follow_up_decisions_are_whole_commitments() -> None:
+    """Contract: every follow-up decision of an escape is itself a whole k-tick commitment. P0 moves 0.2 tiles per
+    tick (speed 4.0), so a decision covers 1.6 tiles and it can overshoot the single column (0,2) that leads out of
+    the row blast. LEFT and RIGHT are survivable only with 1-tick follow-ups: they must be pruned."""
+    s = _pillars_only_state()
+    s.grid[0, 4] = TileType.BRICK              # ends the row blast at column 4
+    _bomb(s, 0, (0, 0), 24, radius=8)           # blast: row 0 columns 0-4 and column 0
+    _place(s, 0, (0, 2))
+    s.players[0].speed = 4.0
+    s.players[0].blast_radius = 8
+    legal = [0, 2, 3, 4]
+    verdict_k = {m: _oracle_action_survives(s, 0, m, False) for m in legal}
+    verdict_1 = {m: _oracle_action_survives(s, 0, m, False, 1) for m in legal}
+    assert verdict_k == {0: True, 2: True, 3: False, 4: False}
+    assert verdict_1 == {0: True, 2: True, 3: True, 4: True}
+    base, pruned_masks, _, pruned, doomed = _ego_masks(s)
+    assert base == [1, 0, 1, 1, 1]
+    assert pruned_masks == [1, 0, 1, 0, 0] and pruned is True and doomed is False
+
+
+def test_shared_memo_matches_independent_search() -> None:
+    """Contract: sharing one escape memo across the actions of a decision changes no mask: the pruning with a shared
+    memo equals the pruning with a fresh memo per action, on powered-up decision states."""
+    from bomberman_rl.rl.action_filter import prune_committed_fatal_actions
+    corpus = _powered_up_corpus()[:100]
+    pruned_states = 0
+    for state, pid in corpus:
+        danger = compute_danger_map(state)
+        base = SafetyActionFilter().get_action_mask(state, pid, ego_perspective=True, danger_map=danger)
+        shared = prune_committed_fatal_actions(state, pid, base, danger, K_TICKS, share_memo=True)
+        fresh = prune_committed_fatal_actions(state, pid, base, danger, K_TICKS, share_memo=False)
+        assert shared[1:] == fresh[1:]
+        np.testing.assert_array_equal(shared[0]["move_mask"], fresh[0]["move_mask"])
+        np.testing.assert_array_equal(shared[0]["bomb_mask"], fresh[0]["bomb_mask"])
+        pruned_states += int(shared[1])
+    assert pruned_states >= 10
+
+
+def _rolling_bomb_state() -> GameState:
+    """Opponent bomb at (4,1) rolling right, timer 6, r=2. In 6 ticks it travels 1.5 tiles and explodes on tile 3,
+    so row 4 burns from column 1 to column 5 (and (4,0)), while P0 at (4,4) stands outside the static blast."""
+    s = _pillars_only_state()
+    s.bombs.append(BombState(id=0, owner_id=1, r=4.5, c=1.5, timer=6, blast_radius=2, velocity_c=0.25))
+    s.next_bomb_id = 1
+    _place(s, 0, (4, 4))
+    return s
+
+
+def test_rolling_bomb_blast_is_modelled() -> None:
+    """Contract: a rolling bomb explodes at an unknown tile of its path, and every tile of that path is treated as a
+    possible centre. The static model keeps NOOP and RIGHT at (4,4) although the bomb detonates on (4,3)."""
+    s = _rolling_bomb_state()
+    assert [_oracle_action_survives(s, 0, m, False) for m in range(5)] == [False, True, True, False, False]
+    base, pruned_masks, _, pruned, doomed = _ego_masks(s)
+    assert base == [1, 1, 1, 1, 1]
+    assert pruned_masks == [0, 1, 1, 0, 0] and pruned is True and doomed is False
+
+
+def test_first_decision_kick_is_modelled() -> None:
+    """Contract: a kick-capable player that walks into a stationary bomb sets it rolling. P0 sits on its own bomb at
+    (0,0) with a second own bomb at (1,0); DOWN kicks that bomb down column 0, which seals the column behind it.
+    The bomb is a wall in the static model, which keeps DOWN."""
+    s = _pillars_only_state()
+    s.grid[5, 0] = TileType.BRICK
+    s.bombs.append(BombState(id=2, owner_id=0, r=1.5, c=0.5, timer=36, blast_radius=4))
+    s.bombs.append(BombState(id=3, owner_id=0, r=0.5, c=0.5, timer=52, blast_radius=4, overlapping_players={0}))
+    s.next_bomb_id = 4
+    p = s.players[0]
+    p.speed, p.max_bombs, p.blast_radius, p.can_kick = 4.0, 3, 4, True
+    _place(s, 0, (0, 0))
+    assert [_oracle_action_survives(s, 0, m, False) for m in range(5)] == [True, True, False, True, True]
+    base, pruned_masks, _, pruned, doomed = _ego_masks(s)
+    assert base == [1, 0, 1, 0, 1]
+    assert pruned_masks == [1, 0, 0, 0, 1] and pruned is True and doomed is False
+
+
+def _shield_state(shield: int) -> GameState:
+    """P0 at (0,1) beside an opponent bomb at (0,0): r=1, timer 4. The flame burns (0,1) from tick 4 to tick 13."""
+    s = _pillars_only_state()
+    _bomb(s, 1, (0, 0), 4, radius=1)
+    _place(s, 0, (0, 1))
+    s.players[0].shield_timer = shield
+    return s
+
+
+def test_shield_decrement_convention_matches_engine() -> None:
+    """Engine fact the shield model relies on: a shield of S ticks protects the player on steps 1..S, so a player
+    standing in a flame is alive after S steps and dead after S + 1 (the flame burns from step 4 to step 13)."""
+    for shield in (5, 8, 10):
+        s = _shield_state(shield)
+        for step in range(1, shield + 2):
+            BombermanPhysics.step(s, [(0, 0), (0, 0)])
+            assert s.players[0].alive == (step <= shield), (shield, step)
+
+
+def test_shield_expiry_is_modelled() -> None:
+    """Contract: a shielded player is pruned like any other player and the death rule is suppressed only for the
+    shield's ticks. Shield 10 ends while (0,1) still burns, so only RIGHT survives. A shield that outlasts every
+    known threat (here 30 >= 4 + 10) exempts the player."""
+    s = _shield_state(10)
+    assert [_oracle_action_survives(s, 0, m, False) for m in range(5)] == [False, False, False, False, True]
+    assert _oracle_action_survives(s, 0, 0, True) is False
+    base, pruned_masks, pruned_bomb, pruned, doomed = _ego_masks(s)
+    assert base == [1, 1, 1, 1, 1]
+    assert pruned_masks == [0, 0, 0, 0, 1] and pruned_bomb == [1, 0] and pruned is True and doomed is False
+
+    s = _shield_state(30)
+    base, kept, kept_bomb, pruned, doomed = _ego_masks(s)
+    assert kept == base == [1, 1, 1, 1, 1] and pruned is False and doomed is False
+
+
+def test_commitment_rows_without_motion_is_identity() -> None:
+    """Property: with no moving bomb, commitment_rows equals the decoded danger map exactly (200 seeded states with
+    random bombs and flames)."""
+    from bomberman_rl.rl.action_filter import commitment_rows, explosion_ticks_from_danger
+    rng = np.random.default_rng(0)
+    with_bombs = 0
+    for seed in range(200):
+        s = GameState.create_initial(seed=seed)
+        for _ in range(int(rng.integers(0, 5))):
+            empties = [(r, c) for r in range(GRID_SIZE) for c in range(GRID_SIZE)
+                       if s.grid[r, c] == TileType.EMPTY and not any(b.tile == (r, c) for b in s.bombs)]
+            _bomb(s, int(rng.integers(0, 2)), empties[int(rng.integers(0, len(empties)))],
+                  int(rng.integers(1, 61)), int(rng.integers(1, 9)))
+        if rng.random() < 0.3:
+            s.flame_timer[int(rng.integers(0, GRID_SIZE)), int(rng.integers(0, GRID_SIZE))] = int(rng.integers(1, 11))
+        with_bombs += int(bool(s.bombs))
+        danger = compute_danger_map(s)
+        assert commitment_rows(s, danger) == explosion_ticks_from_danger(danger).tolist()
+    assert with_bombs > 150
+
+
+def test_commitment_rows_rolling_bomb_is_the_union_of_its_path() -> None:
+    """Contract: a rolling bomb is modelled as detonating on every tile it can reach before its fuse ends, each tile
+    taking the earliest tick. Hand-solved for the bomb at (4,1), v = +0.25 tiles/tick, timer 6, r = 2: it travels
+    1.5 tiles, so its path is tiles 1, 2 and 3 of row 4, and every blast tile burns at tick 6."""
+    from bomberman_rl.rl.action_filter import NO_EXPLOSION_TICK, commitment_rows, explosion_ticks_from_danger
+    s = _rolling_bomb_state()
+    rows = commitment_rows(s, compute_danger_map(s))
+    burning = {(4, 0), (4, 1), (4, 2), (4, 3), (4, 4), (4, 5), (3, 2), (2, 2), (5, 2), (6, 2)}
+    for r in range(GRID_SIZE):
+        for c in range(GRID_SIZE):
+            assert rows[r][c] == (6 if (r, c) in burning else NO_EXPLOSION_TICK), (r, c)
+    # A bomb blocked on its first step (pushed into the border) has a one-tile path: the rows are the static ones.
+    s.bombs[0].r, s.bombs[0].c = 8.5, 8.5
+    danger = compute_danger_map(s)
+    assert commitment_rows(s, danger) == explosion_ticks_from_danger(danger).tolist()
+
+
+@functools.lru_cache(maxsize=1)
+def _powered_up_corpus_cached() -> tuple[tuple[GameState, int], ...]:
+    def ready(corpus) -> bool:
+        per_speed = {sp: 0 for sp in _POWERED_SPEEDS}
+        for st, pid in corpus:
+            per_speed[st.players[pid].speed] += 1
+        return min(per_speed.values()) >= 100 and sum(_has_moving_bomb(st) for st, _ in corpus) >= 50
+    return tuple(_decision_corpus(1000, powered_up=True, ready=ready))
+
+
+def _powered_up_corpus() -> list[tuple[GameState, int]]:
+    return list(_powered_up_corpus_cached())
+
+
+def _legal_actions(base: dict) -> list[tuple[int, bool]]:
+    actions = [(m, False) for m in range(5) if base["move_mask"][m]]
+    if base["bomb_mask"][1] and base["move_mask"][0]:
+        actions.append((0, True))
+    return actions
+
+
+@functools.lru_cache(maxsize=1)
+def _powered_up_verdicts() -> tuple[tuple[int, int, bool, bool, bool], ...]:
+    """(corpus index, ego move, place, model_fatal, oracle_survives) for every legal action of the powered-up corpus."""
+    out = []
+    for i, (state, pid) in enumerate(_powered_up_corpus()):
+        base, masks, pruned, doomed = _base_and_pruned(state, pid)
+        for ego_move, place in _legal_actions(base):
+            model_fatal = doomed or not (masks["bomb_mask"][1] if place else masks["move_mask"][ego_move])
+            world_move = flip_action_to_world((ego_move, 0), pid)[0]
+            out.append((i, ego_move, place, bool(model_fatal), _oracle_action_survives(state, pid, world_move, place)))
+    return tuple(out)
+
+
+def test_pruning_agrees_with_the_engine_oracle_powered_up() -> None:
+    """Contract: on decision states of players with random speed, bomb capacity, blast radius, kick, bomb-pass and a
+    partial shield, against a deepcopy engine rollout with an inert opponent, the pruning keeps at most 0.1% of the
+    legal actions that the oracle dies from (leak) and removes at most 1% of those the oracle survives
+    (over-prune). In a doomed decision every legal action counts as removed. The corpus holds at least 1000 states,
+    100 per speed value and 50 with a moving bomb."""
+    corpus = _powered_up_corpus()
+    verdicts = _powered_up_verdicts()
+    per_speed = {sp: 0 for sp in _POWERED_SPEEDS}
+    for state, pid in corpus:
+        per_speed[state.players[pid].speed] += 1
+    assert len(corpus) >= 1000 and min(per_speed.values()) >= 100
+    assert sum(_has_moving_bomb(state) for state, _ in corpus) >= 50
+
+    strata: dict[str, list[int]] = {}
+
+    def tally(label: str, leak: int, over: int) -> None:
+        row = strata.setdefault(label, [0, 0, 0])
+        row[0] += 1
+        row[1] += leak
+        row[2] += over
+
+    legal_total = leak_total = over_total = oracle_fatal = 0
+    for i, ego_move, place, model_fatal, survives in verdicts:
+        state, pid = corpus[i]
+        p = state.players[pid]
+        leak, over = int((not model_fatal) and (not survives)), int(model_fatal and survives)
+        legal_total += 1
+        leak_total += leak
+        over_total += over
+        oracle_fatal += int(not survives)
+        tally("all", leak, over)
+        tally(f"speed {p.speed}", leak, over)
+        if p.can_kick:
+            tally("kick", leak, over)
+        if _has_moving_bomb(state):
+            tally("rolling", leak, over)
+        if p.shield_timer > 0:
+            tally("shield", leak, over)
+    print(f"powered-up oracle corpus: {len(corpus)} states")
+    for label in sorted(strata):
+        n, leak, over = strata[label]
+        print(f"  {label:<12} actions={n:5d} leak={leak:3d} ({100.0 * leak / n:5.2f}%) over-prune={over:3d} ({100.0 * over / n:5.2f}%)")
+    assert oracle_fatal >= 200
+    assert leak_total <= 0.001 * legal_total, (leak_total, legal_total)
+    assert over_total <= 0.01 * legal_total, (over_total, legal_total)
+
+
+def test_inert_opponent_lookahead_matches_test_oracle() -> None:
+    """Contract: lookahead.inert_opponent_survives (the evaluation-time audit oracle) returns the verdict of the test
+    oracle for every legal action of 200 powered-up decision states."""
+    from bomberman_rl.rl.lookahead import inert_opponent_survives
+    corpus = _powered_up_corpus()
+    checked = disagreements = fatal = 0
+    for i, ego_move, place, _, survives in _powered_up_verdicts():
+        if i >= 200:
+            break
+        state, pid = corpus[i]
+        world_move = int(MoveAction.NOOP) if place else flip_action_to_world((ego_move, 0), pid)[0]
+        got = inert_opponent_survives(state, pid, world_move, place, K_TICKS)
+        checked += 1
+        fatal += int(not survives)
+        disagreements += int(got != survives)
+    assert checked > 400 and fatal >= 20
+    assert disagreements == 0

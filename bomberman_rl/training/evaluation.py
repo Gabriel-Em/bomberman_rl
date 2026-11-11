@@ -15,7 +15,12 @@ import torch
 
 from bomberman_rl.engine.config import MAX_TICKS
 from bomberman_rl.rl.observation import compute_danger_map
-from bomberman_rl.training.diagnostics import BehaviorDiagnostics, MatchStats, SuicideModeTracker
+from bomberman_rl.training.diagnostics import (
+    BehaviorDiagnostics,
+    MatchStats,
+    SuicideModeTracker,
+    policy_seat_death_counts,
+)
 from bomberman_rl.training.network import ActorCriticNetwork
 from bomberman_rl.training.vec_env import BombermanMatchEnv
 
@@ -78,6 +83,11 @@ def evaluate_policy(
     all suicides (0.0 when there are none). ``pruned_decision_rate`` is the share of policy-seat decisions
     at which commitment-safe pruning removed at least one action, and ``doomed_decision_rate`` the share
     at which every legal action was fatal and the masks were left unchanged (both 0.0 without decisions).
+    ``unforced_death_rate`` and ``forced_death_rate`` are policy-seat deaths per match (both seats against a
+    policy, player 0 alone against the heuristic). A death is unforced when the seat's latest non-doomed
+    decision was already fatal against an inert opponent (an engine rollout decides), that is, when the
+    action filter kept an action that could not be survived; it is forced otherwise, when the opponent's
+    bombs or kicks decided it. ``unforced_death_rate`` is the filter-integrity metric.
     """
     if num_matches <= 0:
         raise ValueError("num_matches must be positive")
@@ -104,6 +114,7 @@ def evaluate_policy(
             escape_guidance_prob=0.0,
             max_episode_ticks=max_episode_ticks,
             opponent_mix=opponent_mix,
+            audit_deaths=True,
         )
         for i in range(num_matches)
     ]
@@ -185,6 +196,7 @@ def evaluate_policy(
     decisions = sum(m.p0_decisions + m.p1_decisions for m in stats)
     pruned = sum(m.p0_pruned_decisions + m.p1_pruned_decisions for m in stats)
     doomed = sum(m.p0_doomed_decisions + m.p1_doomed_decisions for m in stats)
+    unforced_deaths, forced_deaths = policy_seat_death_counts(stats, heuristic_opponent)
     out = {
         "p0_win": sum(1 for m in stats if m.winner == 0) / n,
         "p0_loss": sum(1 for m in stats if m.winner == 1) / n,
@@ -203,6 +215,8 @@ def evaluate_policy(
         "suicide_reentry_per_bomb": reentry_suicides / total_bombs if total_bombs > 0 else 0.0,
         "pruned_decision_rate": pruned / decisions if decisions > 0 else 0.0,
         "doomed_decision_rate": doomed / decisions if decisions > 0 else 0.0,
+        "unforced_death_rate": unforced_deaths / n,
+        "forced_death_rate": forced_deaths / n,
     }
     if isinstance(opponent, str) and opponent == "self":
         p0_suicides = sum(1 for m in stats if m.p0_suicide)

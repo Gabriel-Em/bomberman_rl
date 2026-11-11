@@ -43,6 +43,10 @@ class MatchStats:
     p1_pruned_decisions: int = 0
     p0_doomed_decisions: int = 0
     p1_doomed_decisions: int = 0
+    p0_died: bool = False
+    p1_died: bool = False
+    p0_unforced_death: bool = False
+    p1_unforced_death: bool = False
 
     @property
     def powerups_collected(self) -> int:
@@ -53,6 +57,28 @@ class MatchStats:
             + self.p1_buffs_collected
             + self.p1_debuffs_collected
         )
+
+
+def policy_seat_death_counts(matches: list[MatchStats], heuristic_opponent: bool) -> tuple[int, int]:
+    """``(unforced, forced)`` policy-seat deaths over ``matches``.
+
+    A death is unforced when the seat's latest non-doomed decision was fatal against an inert opponent
+    (``p{i}_unforced_death``), forced otherwise. Both seats count unless the opponent is the heuristic,
+    in which case only player 0 does.
+    """
+    unforced = forced = 0
+    for m in matches:
+        seats = ((m.p0_died, m.p0_unforced_death),) if heuristic_opponent else (
+            (m.p0_died, m.p0_unforced_death),
+            (m.p1_died, m.p1_unforced_death),
+        )
+        for died, is_unforced in seats:
+            if died:
+                if is_unforced:
+                    unforced += 1
+                else:
+                    forced += 1
+    return unforced, forced
 
 
 class SuicideModeTracker:
