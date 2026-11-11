@@ -3,7 +3,9 @@
 Matches are advanced in lockstep so that each decision step (``decision_interval`` physics ticks)
 costs one batched forward pass per seat, regardless of the number of matches. Actions are sampled
 from the policy distributions (no exploration bonus, escape guidance disabled) using a private torch
-generator state that is restored afterwards, or taken as the argmax when ``greedy`` is set.
+generator state that is restored afterwards, or taken as the argmax when ``greedy`` is set. With
+``greedy_move`` only the move head is argmax: the bomb head is still sampled, so rare placements
+still occur.
 """
 
 from __future__ import annotations
@@ -12,7 +14,8 @@ import numpy as np
 import torch
 
 from bomberman_rl.engine.config import MAX_TICKS
-from bomberman_rl.training.diagnostics import BehaviorDiagnostics, MatchStats
+from bomberman_rl.rl.observation import compute_danger_map
+from bomberman_rl.training.diagnostics import BehaviorDiagnostics, MatchStats, SuicideModeTracker
 from bomberman_rl.training.network import ActorCriticNetwork
 from bomberman_rl.training.vec_env import BombermanMatchEnv
 
@@ -29,6 +32,7 @@ def _policy_actions(
     masks: list[dict[str, np.ndarray]],
     indices: list[int],
     deterministic: bool = False,
+    deterministic_move: bool | None = None,
 ) -> np.ndarray:
     """One batched forward pass over the given match indices; returns int actions [len(indices), 2]."""
     sel_obs = [obs[i] for i in indices]
@@ -39,6 +43,7 @@ def _policy_actions(
         np.stack([m["move_mask"] for m in sel_masks], axis=0),
         np.stack([m["bomb_mask"] for m in sel_masks], axis=0),
         deterministic=deterministic,
+        deterministic_move=deterministic_move,
     )
     return actions.cpu().numpy()
 
@@ -51,11 +56,13 @@ def evaluate_policy(
     max_episode_ticks: int = MAX_TICKS,
     device: str = "cpu",
     greedy: bool = False,
+    greedy_move: bool = False,
 ) -> dict[str, float]:
     """Play ``num_matches`` full matches with masks identical to training (escape guidance 0).
 
     ``opponent`` is ``"self"``, ``"heuristic"`` or a policy network. Player 0 is always ``policy``.
-    With ``greedy`` every policy seat plays its argmax action instead of sampling.
+    With ``greedy`` every policy seat plays its argmax action instead of sampling. With ``greedy_move``
+    every policy seat plays its argmax move and a sampled bomb action; the two options are exclusive.
 
     Returns rates and means over the matches: ``p0_win``, ``p0_loss``, ``draw``, ``kill_rate``
     (matches where a player died to the other's flames), ``suicide_rate_any``, ``timeout_rate``,
@@ -63,11 +70,17 @@ def evaluate_policy(
     ``mean_tiles_visited_p0`` (distinct tiles occupied by player 0) and ``mean_min_distance``
     (closest approach between the players, Euclidean, in tiles), ``own_bomb_escape_rate`` (one minus
     suicides per bomb placed, both seats pooled) and ``move_reversal_rate`` (share of chosen moves that
-    reverse the previous chosen move). In ``"self"`` mode ``p0_suicide_share`` is player 0's share of
+    reverse the previous chosen move). ``mean_bombs_placed`` is bombs placed per match (both seats
+    pooled); ``suicide_never_safe_per_bomb`` and ``suicide_reentry_per_bomb`` split the suicides per
+    bomb placed by whether the suicide victim had stood on a blast-free tile since its latest own
+    placement ("reentry") or never had ("never_safe"); they sum to ``1 - own_bomb_escape_rate`` and are
+    0.0 when no bomb was placed. In ``"self"`` mode ``p0_suicide_share`` is player 0's share of
     all suicides (0.0 when there are none).
     """
     if num_matches <= 0:
         raise ValueError("num_matches must be positive")
+    if greedy and greedy_move:
+        raise ValueError("greedy and greedy_move are mutually exclusive")
     if isinstance(opponent, str) and opponent not in ("self", "heuristic"):
         raise ValueError(f"opponent must be 'self', 'heuristic' or a policy, got {opponent!r}")
 
@@ -99,11 +112,20 @@ def evaluate_policy(
     visited: list[set[tuple[int, int]]] = [set() for _ in range(num_matches)]
     min_dist = np.full(num_matches, np.inf, dtype=np.float64)
     results: list[MatchStats | None] = [None] * num_matches
+    trackers = [SuicideModeTracker() for _ in range(num_matches)]
+    seen_bomb_ids: list[set[int]] = [set() for _ in range(num_matches)]
+    never_safe_suicides = 0
+    reentry_suicides = 0
 
     def observe(i: int, state: Any) -> None:
         p0, p1 = state.players
         visited[i].add(p0.tile)
         min_dist[i] = min(min_dist[i], float(np.hypot(p0.r - p1.r, p0.c - p1.c)))
+        for bomb in state.bombs:
+            if bomb.id not in seen_bomb_ids[i]:
+                seen_bomb_ids[i].add(bomb.id)
+                trackers[i].on_placement(bomb.owner_id)
+        trackers[i].observe(state, compute_danger_map(state))
 
     for i, env in enumerate(envs):
         obs_0[i], mask_0[i], obs_1[i], mask_1[i], _ = env.reset(seed=seed + i)
@@ -118,9 +140,12 @@ def evaluate_policy(
                 if not active:
                     break
 
-                acts_0 = _policy_actions(policy, obs_0, mask_0, active, greedy)
+                move_greedy = True if greedy_move else None
+                acts_0 = _policy_actions(policy, obs_0, mask_0, active, greedy, move_greedy)
                 if opponent_policy is not None:
-                    acts_1: np.ndarray | None = _policy_actions(opponent_policy, obs_1, mask_1, active, greedy)
+                    acts_1: np.ndarray | None = _policy_actions(
+                        opponent_policy, obs_1, mask_1, active, greedy, move_greedy
+                    )
                 else:
                     acts_1 = None
 
@@ -134,6 +159,12 @@ def evaluate_policy(
                     if terminated or truncated:
                         results[i] = info["match_stats"]
                         observe(i, info["final_state"])
+                        for seat, suicide in enumerate((results[i].p0_suicide, results[i].p1_suicide)):
+                            if suicide:
+                                if trackers[i].mode(seat) == "reentry":
+                                    reentry_suicides += 1
+                                else:
+                                    never_safe_suicides += 1
                     else:
                         obs_0[i], mask_0[i], obs_1[i], mask_1[i] = o0, m0, o1, m1
                         observe(i, env.env.state)
@@ -148,6 +179,7 @@ def evaluate_policy(
     for m in stats:
         diagnostics.record_match(m)
     motor = diagnostics.compute_metrics(0)
+    total_bombs = sum(m.p0_bombs_placed + m.p1_bombs_placed for m in stats)
     out = {
         "p0_win": sum(1 for m in stats if m.winner == 0) / n,
         "p0_loss": sum(1 for m in stats if m.winner == 1) / n,
@@ -161,6 +193,9 @@ def evaluate_policy(
         "mean_min_distance": float(np.mean(min_dist)),
         "own_bomb_escape_rate": float(motor["own_bomb_escape_rate"]),
         "move_reversal_rate": float(motor["move_reversal_rate"]),
+        "mean_bombs_placed": total_bombs / n,
+        "suicide_never_safe_per_bomb": never_safe_suicides / total_bombs if total_bombs > 0 else 0.0,
+        "suicide_reentry_per_bomb": reentry_suicides / total_bombs if total_bombs > 0 else 0.0,
     }
     if isinstance(opponent, str) and opponent == "self":
         p0_suicides = sum(1 for m in stats if m.p0_suicide)

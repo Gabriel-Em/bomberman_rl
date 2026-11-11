@@ -277,6 +277,7 @@ def test_match_continuity_across_generations() -> None:
     temp_dir = tempfile.mkdtemp(prefix="bomberman_cont_")
     ckpt_dir = os.path.join(temp_dir, "checkpoints")
     replays_dir = os.path.join(temp_dir, "replays")
+    torch.manual_seed(0)
 
     try:
         trainer = PPOTrainer(
@@ -291,6 +292,7 @@ def test_match_continuity_across_generations() -> None:
             device="cpu",
             use_async=False,
             seed=42,
+            decision_interval=4,
         )
 
         # Gen 0
@@ -1199,7 +1201,7 @@ def test_gamma_is_plumbed_from_trainer_to_reward_tracker(tmp_path) -> None:
 def test_only_genuine_truncation_is_a_terminal_transition_for_rewards(
     max_ticks: int, start_tick: int, expected_final_shaping: float
 ) -> None:
-    env = BombermanMatchEnv(seed=3, max_episode_ticks=max_ticks, gamma=0.997)
+    env = BombermanMatchEnv(seed=3, max_episode_ticks=max_ticks, gamma=0.997, decision_interval=4)
     env.reset(seed=3)
     env.opponent_type = "latest"
     env.env.state.players[0].blast_radius = 2  # Phi = 0.03 held for the whole episode
@@ -1294,7 +1296,7 @@ def test_artificial_truncation_bootstraps_from_final_state_value(tmp_path) -> No
     elapsed_ticks=2; with a constant critic (0.5) the stored reward is r + gamma**2 * 0.5 and the transition is
     terminal for GAE."""
     trainer = PPOTrainer(num_envs=1, rollout_steps=8, max_episode_ticks=6, gamma=0.997, use_async=False, seed=0,
-                         checkpoint_dir=str(tmp_path / "ck"), replays_dir=str(tmp_path / "rp"))
+                         decision_interval=4, checkpoint_dir=str(tmp_path / "ck"), replays_dir=str(tmp_path / "rp"))
     with torch.no_grad():
         trainer.policy.critic_head.weight.zero_()
         trainer.policy.critic_head.bias.fill_(0.5)
@@ -1560,7 +1562,7 @@ def _fresh_flame_state() -> GameState:
 
 
 def test_decision_step_advances_exactly_k_ticks() -> None:
-    env = _env_with(_pillars_only_state())
+    env = _env_with(_pillars_only_state(), decision_interval=4)
     t0 = env.env.state.tick
     *_, info, _, _, _ = env.step((0, 0), (0, 0))
     assert env.env.state.tick == t0 + 4 and info["elapsed_ticks"] == 4 and len(info["frames"]) == 4
@@ -1568,20 +1570,22 @@ def test_decision_step_advances_exactly_k_ticks() -> None:
 
 def test_move_is_repeated_for_the_whole_decision() -> None:
     s = _pillars_only_state()                       # P0 spawns at (0.5, 0.5)
-    env = _env_with(s)
+    env = _env_with(s, decision_interval=4)
     env.step((MoveAction.RIGHT, 0), (0, 0))         # P0's ego frame equals the world frame
     assert env.env.state.players[0].c == pytest.approx(1.0, abs=1e-9)   # 0.5 + 4 * 0.125
 
 
 def test_bomb_is_placed_only_on_the_first_subtick() -> None:
-    """max_bombs=2 and P0 starts at c=0.75: it is on tile (0,0) for sub-ticks 1-2 and on tile (0,1) from
-    sub-tick 3, so a repeated PLACE would drop a second bomb there."""
+    """max_bombs=2 and P0 starts at c=0.75 on tile (0,0). A placing decision holds position, so P0 stays on
+    (0,0) for all four sub-ticks and a PLACE repeated on a later sub-tick would drop a second bomb on the
+    same tile; only the first sub-tick places."""
     s = _pillars_only_state()
     s.players[0].c = 0.75
     s.players[0].max_bombs = 2
-    env = _env_with(s)
+    env = _env_with(s, decision_interval=4)
     env.step((MoveAction.RIGHT, BombAction.PLACE_BOMB), (0, 0))
     own = [b for b in env.env.state.bombs if b.owner_id == 0]
+    assert env.env.state.players[0].c == 0.75
     assert len(own) == 1 and own[0].tile == (0, 0) and own[0].timer == 56
 
 
@@ -1615,7 +1619,7 @@ def test_stat_pbrs_telescopes_across_a_decision_step() -> None:
     """Phi = 0.03 (blast_radius 2), constant over one NOOP decision: R = 0.03 * (G**4 - 1)."""
     s = _pillars_only_state()
     s.players[0].blast_radius = 2
-    env = _env_with(s)
+    env = _env_with(s, decision_interval=4)
     _, r0, *_ = env.step((0, 0), (0, 0))
     assert r0 == pytest.approx(-0.00035838323757, abs=1e-12)
 
@@ -1649,7 +1653,7 @@ def test_subtick_flame_guard_does_not_apply_to_shielded_players() -> None:
     """Shielded players are immune to flames, so the same walk completes all four sub-ticks: c = 5.0, alive."""
     s = _fresh_flame_state()
     s.players[0].shield_timer = 100
-    env = _env_with(s)
+    env = _env_with(s, decision_interval=4)
     env.step((MoveAction.RIGHT, 0), (0, 0))
     p0 = env.env.state.players[0]
     assert p0.alive and p0.c == pytest.approx(5.0, abs=1e-9)
@@ -1669,28 +1673,23 @@ def test_decision_interval_one_reproduces_single_tick_steps() -> None:
     assert env.env.state.tick == t0 + 1 and info["elapsed_ticks"] == 1
 
 
-def test_decision_interval_default_is_four_and_exported() -> None:
-    from bomberman_rl.training import DECISION_INTERVAL_TICKS
-    assert DECISION_INTERVAL_TICKS == 4
-    assert BombermanMatchEnv(seed=0).decision_interval == 4
-
-
 def test_frames_record_the_executed_ego_actions_per_tick() -> None:
-    """The bomb is part of sub-tick 1 only; the move repeats; frame j holds the state before tick j."""
+    """The bomb is part of sub-tick 1 only and a placing decision holds position (NOOP move); frame j holds
+    the state before tick j."""
     s = _pillars_only_state()
-    env = _env_with(s)
+    env = _env_with(s, decision_interval=4)
     t0 = env.env.state.tick
     *_, info, _, _, _ = env.step((MoveAction.RIGHT, BombAction.PLACE_BOMB), (0, 0))
     frames = info["frames"]
     assert [f[0].tick for f in frames] == [t0, t0 + 1, t0 + 2, t0 + 3]
-    assert [tuple(f[1][0]) for f in frames] == [(4, 1), (4, 0), (4, 0), (4, 0)]
+    assert [tuple(f[1][0]) for f in frames] == [(0, 1), (0, 0), (0, 0), (0, 0)]
     assert all(tuple(f[1][1]) == (0, 0) for f in frames)
     assert info["state_before"] is frames[0][0]
     assert all(set(f[2]) >= {"total", "pbrs_stats"} and set(f[3]) >= {"total", "pbrs_stats"} for f in frames)
 
 
 def test_frames_record_the_flame_guard_substitution_as_noop() -> None:
-    env = _env_with(_fresh_flame_state())
+    env = _env_with(_fresh_flame_state(), decision_interval=4)
     *_, info, _, _, _ = env.step((MoveAction.RIGHT, 0), (0, 0))
     assert [tuple(f[1][0]) for f in info["frames"]] == [(4, 0), (4, 0), (4, 0), (0, 0)]
 
@@ -1711,7 +1710,7 @@ class _ScriptedHeuristic:
 def test_heuristic_opponent_redecides_every_subtick() -> None:
     """Heuristic seat: its bomb on sub-tick 3 is executed (the bomb-only-on-first rule is for held policy
     actions) and each frame holds that sub-tick's own action; action_1 is the first sub-tick's."""
-    env = BombermanMatchEnv(seed=0, opponent_mix=(0.0, 0.0, 1.0), gamma=G)
+    env = BombermanMatchEnv(seed=0, opponent_mix=(0.0, 0.0, 1.0), gamma=G, decision_interval=4)
     env.reset(seed=0)
     env.env.state = _pillars_only_state()
     env.reward_tracker.reset(env.env.state)
@@ -1723,7 +1722,7 @@ def test_heuristic_opponent_redecides_every_subtick() -> None:
 
 
 def test_trainer_discounts_gae_per_decision(tmp_path) -> None:
-    trainer = PPOTrainer(num_envs=1, rollout_steps=4, gamma=G, use_async=False,
+    trainer = PPOTrainer(num_envs=1, rollout_steps=4, gamma=G, decision_interval=4, use_async=False,
                          checkpoint_dir=str(tmp_path / "ck"), replays_dir=str(tmp_path / "rp"))
     assert trainer.decision_gamma == pytest.approx(0.988053892081, abs=1e-12)
     trainer.close()
@@ -1733,8 +1732,8 @@ def test_gae_advantages_use_the_decision_discount(tmp_path) -> None:
     """Constant stat potential (blast_radius 2, Phi = 0.03) and a zero critic give every NOOP-free decision the
     reward r = 0.03 * (G**4 - 1) = -0.000358383; over two decisions A1 = r and A0 = r * (1 + G**4 * 0.95)
     with the per-decision discount G**4 = 0.988053892 (a per-tick discount would give 1 + 0.997 * 0.95)."""
-    trainer = PPOTrainer(num_envs=1, rollout_steps=2, gamma=G, use_async=False, seed=0, opponent_mix=(1.0, 0.0, 0.0),
-                         checkpoint_dir=str(tmp_path / "ck"), replays_dir=str(tmp_path / "rp"))
+    trainer = PPOTrainer(num_envs=1, rollout_steps=2, gamma=G, decision_interval=4, use_async=False, seed=0,
+                         opponent_mix=(1.0, 0.0, 0.0), checkpoint_dir=str(tmp_path / "ck"), replays_dir=str(tmp_path / "rp"))
     with torch.no_grad():
         trainer.policy.critic_head.weight.zero_()
         trainer.policy.critic_head.bias.zero_()
@@ -1806,7 +1805,7 @@ def test_motor_kpis_degenerate_denominators() -> None:
 def test_match_stats_count_moves_and_reversals_per_decision_on_ego_moves() -> None:
     """P0 ego moves RIGHT, LEFT, NOOP, LEFT, UP, DOWN: 5 moves, reversals at LEFT-after-RIGHT and
     DOWN-after-UP (a NOOP neither counts nor breaks the chain). P1: UP, DOWN -> 2 moves, 1 reversal."""
-    env = _env_with(_pillars_only_state(), max_episode_ticks=24)
+    env = _env_with(_pillars_only_state(), max_episode_ticks=24, decision_interval=4)
     p0_moves = [MoveAction.RIGHT, MoveAction.LEFT, MoveAction.NOOP, MoveAction.LEFT, MoveAction.UP, MoveAction.DOWN]
     p1_moves = [MoveAction.UP, MoveAction.DOWN, 0, 0, 0, 0]
     info = {}
@@ -1964,3 +1963,208 @@ def test_evaluate_policy_observes_every_subtick(monkeypatch) -> None:
         net.bomb_head.weight.zero_(); net.bomb_head.bias.copy_(torch.tensor([9.0, -9.0]))
     res = evaluate_policy(net, "self", num_matches=1, seed=0, max_episode_ticks=8, greedy=True)
     assert res["mean_tiles_visited_p0"] == 5.0
+
+
+# ---------------------------------------------------------------------------
+# Commitment-safe placement: a placing decision does not move; PLACE implies a legal NOOP
+# ---------------------------------------------------------------------------
+
+LOG_SIG_10 = -4.539889921686465e-05      # log sigmoid(10)
+LOG_P_RIGHT = -0.026594985342392175      # log(e^5 / (e^5 + 4))
+
+
+def _biased_net(move_bias, bomb_bias) -> ActorCriticNetwork:
+    torch.manual_seed(0)
+    net = ActorCriticNetwork()
+    with torch.no_grad():
+        net.movement_head.weight.zero_(); net.movement_head.bias.copy_(torch.tensor(move_bias))
+        net.bomb_head.weight.zero_(); net.bomb_head.bias.copy_(torch.tensor(bomb_bias))
+    return net
+
+
+def _obs_batch(n: int = 1):
+    return torch.zeros(n, SPATIAL_CHANNELS, 9, 9), torch.zeros(n, SCALAR_DIM)
+
+
+def test_default_decision_interval_is_eight() -> None:
+    from bomberman_rl.training import DECISION_INTERVAL_TICKS
+    assert DECISION_INTERVAL_TICKS == 8
+    assert BombermanMatchEnv(seed=0).decision_interval == 8
+
+
+def test_non_placing_decision_moves_one_tile_at_k8() -> None:
+    env = _env_with(_pillars_only_state())
+    env.step((MoveAction.RIGHT, 0), (0, 0))
+    assert env.env.state.players[0].c == pytest.approx(1.5, abs=1e-9)      # 0.5 + 8 * 0.125
+
+
+def test_placing_decision_holds_position() -> None:
+    env = _env_with(_pillars_only_state())
+    t0 = env.env.state.tick
+    *_, info, _, _, _ = env.step((MoveAction.RIGHT, BombAction.PLACE_BOMB), (0, 0))
+    p0 = env.env.state.players[0]
+    own = [b for b in env.env.state.bombs if b.owner_id == 0]
+    assert (p0.r, p0.c) == (0.5, 0.5)
+    assert len(own) == 1 and own[0].tile == (0, 0) and own[0].timer == 52
+    assert [tuple(f[1][0]) for f in info["frames"]] == [(0, 1)] + [(0, 0)] * 7
+    assert env.env.state.tick == t0 + 8
+
+
+def test_place_hold_applies_to_player_one_in_its_ego_frame() -> None:
+    """P1 at (8.5, 8.5): ego (RIGHT, PLACE) would be world LEFT. Held: P1 stays put, bomb at (8,8)."""
+    env = _env_with(_pillars_only_state())
+    env.opponent_type = "latest"
+    env.step((0, 0), (MoveAction.RIGHT, BombAction.PLACE_BOMB))
+    p1 = env.env.state.players[1]
+    assert (p1.r, p1.c) == (8.5, 8.5)
+    assert [b.tile for b in env.env.state.bombs if b.owner_id == 1] == [(8, 8)]
+
+
+def test_place_hold_does_not_apply_to_the_heuristic_seat() -> None:
+    """Scripted heuristic: ego (RIGHT, PLACE) on sub-tick 1, then ego RIGHT. World LEFT 8 ticks: c = 8.5 - 1.0."""
+    env = BombermanMatchEnv(seed=0, opponent_mix=(0.0, 0.0, 1.0), gamma=G)
+    env.reset(seed=0)
+    env.env.state = _pillars_only_state()
+    env.reward_tracker.reset(env.env.state)
+    env.heuristic = _ScriptedHeuristic([(4, 1)] + [(4, 0)] * 7)
+    env.step((0, 0), (-1, -1))
+    p1 = env.env.state.players[1]
+    assert p1.c == pytest.approx(7.5, abs=1e-9)
+    assert any(b.tile == (8, 8) and b.owner_id == 1 for b in env.env.state.bombs)
+
+
+def test_place_forces_noop_move_deterministic() -> None:
+    net = _biased_net([0, 0, 0, 0, 5.0], [-5.0, 5.0])        # RIGHT favoured, PLACE favoured
+    sp, sc = _obs_batch()
+    acts, lp, _, _ = net.get_action(sp, sc, torch.ones(1, 5, dtype=torch.bool), torch.ones(1, 2, dtype=torch.bool),
+                                    deterministic=True)
+    assert acts.tolist() == [[0, 1]] and lp.item() == pytest.approx(LOG_SIG_10, abs=1e-6)
+
+
+def test_no_place_keeps_the_free_move_deterministic() -> None:
+    net = _biased_net([0, 0, 0, 0, 5.0], [5.0, -5.0])
+    sp, sc = _obs_batch()
+    acts, lp, _, _ = net.get_action(sp, sc, torch.ones(1, 5, dtype=torch.bool), torch.ones(1, 2, dtype=torch.bool),
+                                    deterministic=True)
+    assert acts.tolist() == [[4, 0]] and lp.item() == pytest.approx(LOG_P_RIGHT + LOG_SIG_10, abs=1e-6)
+
+
+def test_evaluate_actions_reproduces_the_conditional_log_prob() -> None:
+    net = _biased_net([0, 0, 0, 0, 5.0], [-5.0, 5.0])
+    sp, sc = _obs_batch()
+    m, b = torch.ones(1, 5, dtype=torch.bool), torch.ones(1, 2, dtype=torch.bool)
+    lp, _, _ = net.evaluate_actions(sp, sc, torch.tensor([[0, 1]]), m, b)
+    assert lp.item() == pytest.approx(LOG_SIG_10, abs=1e-6)
+    lp_bad, _, _ = net.evaluate_actions(sp, sc, torch.tensor([[4, 1]]), m, b)
+    assert lp_bad.item() < -1e6                                   # outside the conditional support
+
+
+def test_place_requires_a_legal_noop() -> None:
+    """Escape guidance masked NOOP: PLACE is illegal even when the bomb mask allows it and the head prefers it."""
+    net = _biased_net([0, 0, 0, 0, 0], [-5.0, 5.0])
+    sp, sc = _obs_batch(1000)
+    m = torch.tensor([[False, True, False, False, True]]).repeat(1000, 1)
+    b = torch.ones(1000, 2, dtype=torch.bool)
+    torch.manual_seed(1)
+    acts, _, _, probs = net.get_action(sp, sc, m, b)
+    assert (acts[:, 1] == 0).all() and probs["bomb"][:, 1].max().item() < 1e-6
+
+
+def test_rollout_and_update_log_probs_agree() -> None:
+    """Property: random masks (each row keeps at least one legal move), sampled actions -> ratio exactly 1."""
+    torch.manual_seed(0)
+    net = ActorCriticNetwork()
+    n = 512
+    sp, sc = torch.randn(n, SPATIAL_CHANNELS, 9, 9), torch.randn(n, SCALAR_DIM)
+    m = torch.rand(n, 5) < 0.6; m[torch.arange(n), torch.randint(0, 5, (n,))] = True
+    b = torch.rand(n, 2) < 0.7; b[:, 0] = True
+    acts, lp, _, _ = net.get_action(sp, sc, m, b)
+    lp2, _, _ = net.evaluate_actions(sp, sc, acts, m, b)
+    assert torch.allclose(lp, lp2, atol=1e-5)
+    placed = acts[:, 1] == 1
+    assert (acts[placed, 0] == 0).all() and m[placed, 0].all()
+    assert placed.any() and (~placed).any()                       # both branches exercised
+
+
+@pytest.mark.parametrize("sampler_respects_coupling", [True, False])
+def test_placement_hold_never_strands_the_placer(sampler_respects_coupling: bool) -> None:
+    """Property, seeded: uniform-random legal actions, both seats, k=8, guidance 0. PLACE is drawn only where
+    NOOP is legal; the move is NOOP when the sampler respects the coupling and arbitrary when it does not.
+    After every decision that created an own bomb, the placer is alive and on that bomb's tile."""
+    rng = np.random.default_rng(0)
+    checked = 0
+    for seed in range(40):
+        env = BombermanMatchEnv(seed=seed, opponent_mix=(1.0, 0.0, 0.0), max_episode_ticks=1600)
+        _, k0, _, k1, _ = env.reset(seed=seed)
+        done = False
+        while not done:
+            acts = []
+            for k in (k0, k1):
+                bm = k["bomb_mask"].copy(); bm[1] &= k["move_mask"][0]
+                bomb = int(rng.random() < 0.5 and bm[1])
+                mm = np.array([True, False, False, False, False]) if (bomb and sampler_respects_coupling) \
+                    else k["move_mask"]
+                acts.append((int(rng.choice(np.flatnonzero(mm))), bomb))
+            before = {b.id for b in env.env.state.bombs}
+            _, _, term, trunc, info, k0, _, k1 = env.step(acts[0], acts[1])
+            done = term or trunc
+            st = info["final_state"] if done else env.env.state
+            for bomb in st.bombs:
+                if bomb.id not in before:
+                    pl = st.players[bomb.owner_id]
+                    assert pl.alive and pl.tile == bomb.tile
+                    checked += 1
+    assert checked >= 50
+
+
+def test_suicide_mode_tracker_hand_cases() -> None:
+    """Pillars-only map, P0 own bomb at (0,0) r=1: (0,1) is in the blast, (0,2) is not."""
+    from bomberman_rl.rl.observation import compute_danger_map
+    from bomberman_rl.training.diagnostics import SuicideModeTracker
+    s = _pillars_only_state()
+    s.bombs.append(BombState(id=0, owner_id=0, r=0.5, c=0.5, timer=40, blast_radius=1)); s.next_bomb_id = 1
+    t = SuicideModeTracker(); t.reset()
+    t.on_placement(0)
+    s.players[0].c = 1.5; t.observe(s, compute_danger_map(s)); assert t.mode(0) == "never_safe"
+    s.players[0].c = 2.5; t.observe(s, compute_danger_map(s)); assert t.mode(0) == "reentry"
+    t.on_placement(0);                                          assert t.mode(0) == "never_safe"
+    t.reset();                                                  assert t.mode(0) == "reentry"
+
+
+def test_evaluation_suicide_modes_are_conserved() -> None:
+    """Random-init policy: modes partition the suicides, so the two per-bomb rates sum to 1 - escape rate."""
+    from bomberman_rl.training.evaluation import evaluate_policy
+    torch.manual_seed(0)
+    r = evaluate_policy(ActorCriticNetwork(), "self", num_matches=6, seed=0, max_episode_ticks=800)
+    assert r["mean_bombs_placed"] > 0 and r["own_bomb_escape_rate"] < 1.0
+    assert r["suicide_never_safe_per_bomb"] + r["suicide_reentry_per_bomb"] == pytest.approx(
+        1.0 - r["own_bomb_escape_rate"], abs=1e-12)
+
+
+def test_greedy_move_samples_the_bomb_head() -> None:
+    """Bomb bias [0, 0]: full greedy takes argmax index 0 (no bomb) forever; greedy-move still samples placements."""
+    from bomberman_rl.training.evaluation import evaluate_policy
+    net = _biased_net([0, 0, 0, 0, 0], [0.0, 0.0])
+    g = evaluate_policy(net, "self", num_matches=4, seed=0, max_episode_ticks=800, greedy=True)
+    gm = evaluate_policy(net, "self", num_matches=4, seed=0, max_episode_ticks=800, greedy_move=True)
+    assert g["mean_bombs_placed"] == 0.0 and gm["mean_bombs_placed"] > 0.0
+    with pytest.raises(ValueError):
+        evaluate_policy(net, "self", num_matches=1, seed=0, greedy=True, greedy_move=True)
+
+
+def test_evaluate_cli_greedy_move_flag(tmp_path, capsys) -> None:
+    """--greedy-move parses, prints the Actions line and the three new keys; with --greedy it is a parse error."""
+    import evaluate
+    assert evaluate.parse_args([]).greedy_move is False
+    assert evaluate.parse_args(["--greedy-move"]).greedy_move is True
+    torch.manual_seed(0)
+    torch.save(ActorCriticNetwork().state_dict(), tmp_path / "checkpoint_gen_0001.pt")
+    rc = evaluate.main(["--checkpoint-dir", str(tmp_path), "--opponent", "self", "--matches", "2",
+                        "--max-ticks", "20", "--greedy-move"])
+    out = capsys.readouterr().out
+    assert rc == 0 and "greedy-move (argmax move, sampled bomb)" in out
+    for key in ("mean_bombs_placed", "suicide_never_safe_per_bomb", "suicide_reentry_per_bomb"):
+        assert key in out
+    with pytest.raises(SystemExit) as exc:
+        evaluate.parse_args(["--greedy", "--greedy-move"])
+    assert exc.value.code == 2

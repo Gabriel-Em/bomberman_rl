@@ -14,6 +14,11 @@ from torch.distributions import Categorical
 
 from bomberman_rl.rl.observation import SPATIAL_CHANNELS, SCALAR_DIM
 
+# Action indices of the two heads.
+MOVE_NOOP = 0
+BOMB_NONE = 0
+BOMB_PLACE = 1
+
 
 class ActionEntropy:
     """Encapsulates movement and bomb entropy with custom head weighting."""
@@ -160,6 +165,49 @@ class ActorCriticNetwork(nn.Module):
         values = self.critic_head(h).squeeze(-1)
         return move_logits, bomb_logits, values
 
+    def _masked_head_logits(
+        self,
+        move_logits: torch.Tensor,
+        bomb_logits: torch.Tensor,
+        move_mask: torch.Tensor | np.ndarray | None,
+        bomb_mask: torch.Tensor | np.ndarray | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Apply the environment masks and the placement coupling to the raw head logits.
+
+        Illegal actions are filled with -1e8. PLACE_BOMB is legal only where NOOP is also a legal move,
+        because a placing decision holds position. A ``None`` mask means every action is legal.
+        """
+        device = move_logits.device
+        if move_mask is not None:
+            move_mask = torch.as_tensor(move_mask, dtype=torch.bool, device=device)
+            if move_mask.dim() == 1:
+                move_mask = move_mask.unsqueeze(0)
+            move_logits = move_logits.masked_fill(~move_mask, -1e8)
+
+        bomb_allowed: torch.Tensor | None = None
+        if bomb_mask is not None:
+            bomb_allowed = torch.as_tensor(bomb_mask, dtype=torch.bool, device=device)
+            if bomb_allowed.dim() == 1:
+                bomb_allowed = bomb_allowed.unsqueeze(0)
+
+        if move_mask is not None:
+            if bomb_allowed is None:
+                bomb_allowed = torch.ones(move_mask.shape[0], 2, dtype=torch.bool, device=device)
+            else:
+                bomb_allowed = bomb_allowed.clone()
+            bomb_allowed[:, BOMB_PLACE] &= move_mask[:, MOVE_NOOP]
+
+        if bomb_allowed is not None:
+            bomb_logits = bomb_logits.masked_fill(~bomb_allowed, -1e8)
+
+        return move_logits, bomb_logits
+
+    @staticmethod
+    def _move_logits_given_bomb(move_logits: torch.Tensor, bomb_act: torch.Tensor) -> torch.Tensor:
+        """Move logits conditioned on the bomb action: a placing row may only choose NOOP."""
+        not_noop = torch.arange(move_logits.shape[-1], device=move_logits.device) != MOVE_NOOP
+        return move_logits.masked_fill((bomb_act == BOMB_PLACE).unsqueeze(-1) & not_noop, -1e8)
+
     def get_action(
         self,
         spatial: torch.Tensor | np.ndarray,
@@ -167,8 +215,17 @@ class ActorCriticNetwork(nn.Module):
         move_mask: torch.Tensor | np.ndarray | None = None,
         bomb_mask: torch.Tensor | np.ndarray | None = None,
         deterministic: bool = False,
+        deterministic_move: bool | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
-        """Sample actions under optional action masks and return probabilities and values."""
+        """Sample actions under optional action masks and return probabilities and values.
+
+        The bomb action is drawn first and the move is drawn from the distribution conditioned on it:
+        a PLACE_BOMB decision always carries NOOP, and PLACE_BOMB is only possible where NOOP is legal.
+        The returned log-probability is ``log P(bomb) + log P(move | bomb)``. ``deterministic`` takes the
+        argmax of both heads; ``deterministic_move`` overrides that for the move head only (``None``
+        follows ``deterministic``). ``action_probs["move"]`` is the unconditional masked move
+        distribution and ``action_probs["bomb"]`` is the coupled bomb distribution.
+        """
         device = self.movement_head.weight.device
 
         if not isinstance(spatial, torch.Tensor):
@@ -187,37 +244,19 @@ class ActorCriticNetwork(nn.Module):
             scalars = scalars.unsqueeze(0)
 
         move_logits, bomb_logits, values = self.forward(spatial, scalars)
-
-        if move_mask is not None:
-            if not isinstance(move_mask, torch.Tensor):
-                move_mask = torch.as_tensor(move_mask, dtype=torch.bool, device=device)
-            else:
-                move_mask = move_mask.to(device=device, dtype=torch.bool)
-            if move_mask.dim() == 1:
-                move_mask = move_mask.unsqueeze(0)
-            move_logits = move_logits.masked_fill(~move_mask, -1e8)
-
-        if bomb_mask is not None:
-            if not isinstance(bomb_mask, torch.Tensor):
-                bomb_mask = torch.as_tensor(bomb_mask, dtype=torch.bool, device=device)
-            else:
-                bomb_mask = bomb_mask.to(device=device, dtype=torch.bool)
-            if bomb_mask.dim() == 1:
-                bomb_mask = bomb_mask.unsqueeze(0)
-
-            bomb_logits = bomb_logits.masked_fill(~bomb_mask, -1e8)
+        move_logits, bomb_logits = self._masked_head_logits(move_logits, bomb_logits, move_mask, bomb_mask)
 
         move_dist = Categorical(logits=move_logits)
         bomb_dist = Categorical(logits=bomb_logits)
 
-        if deterministic:
-            move_act = torch.argmax(move_logits, dim=-1)
-            bomb_act = torch.argmax(bomb_logits, dim=-1)
-        else:
-            move_act = move_dist.sample()
-            bomb_act = bomb_dist.sample()
+        bomb_act = torch.argmax(bomb_logits, dim=-1) if deterministic else bomb_dist.sample()
 
-        log_probs = move_dist.log_prob(move_act) + bomb_dist.log_prob(bomb_act)
+        cond_move_logits = self._move_logits_given_bomb(move_logits, bomb_act)
+        cond_move_dist = Categorical(logits=cond_move_logits)
+        greedy_move = deterministic if deterministic_move is None else deterministic_move
+        move_act = torch.argmax(cond_move_logits, dim=-1) if greedy_move else cond_move_dist.sample()
+
+        log_probs = bomb_dist.log_prob(bomb_act) + cond_move_dist.log_prob(move_act)
         actions = torch.stack([move_act, bomb_act], dim=-1)
 
         action_probs = {
@@ -235,26 +274,20 @@ class ActorCriticNetwork(nn.Module):
         move_mask: torch.Tensor | None = None,
         bomb_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Compute action log probabilities, entropy, and state values for PPO updates."""
+        """Compute action log probabilities, entropy, and state values for PPO updates.
+
+        The log-probability is that of the stored bomb action plus that of the stored move under the move
+        distribution conditioned on the stored bomb action, matching ``get_action``. The move entropy is
+        that of the unconditional masked move distribution; the bomb entropy is that of the coupled bomb
+        distribution.
+        """
         device = self.movement_head.weight.device
         spatial = spatial.to(device=device, dtype=torch.float32)
         scalars = scalars.to(device=device, dtype=torch.float32)
         actions = actions.to(device=device)
 
         move_logits, bomb_logits, values = self.forward(spatial, scalars)
-
-        if move_mask is not None:
-            move_mask = move_mask.to(device=device, dtype=torch.bool)
-            if move_mask.dim() == 1:
-                move_mask = move_mask.unsqueeze(0)
-            move_logits = move_logits.masked_fill(~move_mask, -1e8)
-
-        if bomb_mask is not None:
-            bomb_mask = bomb_mask.to(device=device, dtype=torch.bool)
-            if bomb_mask.dim() == 1:
-                bomb_mask = bomb_mask.unsqueeze(0)
-
-            bomb_logits = bomb_logits.masked_fill(~bomb_mask, -1e8)
+        move_logits, bomb_logits = self._masked_head_logits(move_logits, bomb_logits, move_mask, bomb_mask)
 
         move_dist = Categorical(logits=move_logits)
         bomb_dist = Categorical(logits=bomb_logits)
@@ -262,7 +295,8 @@ class ActorCriticNetwork(nn.Module):
         move_act = actions[..., 0]
         bomb_act = actions[..., 1]
 
-        log_probs = move_dist.log_prob(move_act) + bomb_dist.log_prob(bomb_act)
+        cond_move_dist = Categorical(logits=self._move_logits_given_bomb(move_logits, bomb_act))
+        log_probs = bomb_dist.log_prob(bomb_act) + cond_move_dist.log_prob(move_act)
         entropy = ActionEntropy(move_dist.entropy(), bomb_dist.entropy())
 
         return log_probs, entropy, values

@@ -140,7 +140,7 @@ python train.py --sync --num-envs 4
 | :--- | :--- | :--- | :--- |
 | `--total-generations` | `int` | `500` | Total self-play generations to run. |
 | `--num-envs` | `int` | `8` | Number of parallel game environments on CPU workers. |
-| `--rollout-steps` | `int` | `128` | Decision steps collected per environment per generation (each decision spans up to 4 physics ticks). |
+| `--rollout-steps` | `int` | `128` | Decision steps collected per environment per generation (each decision spans up to 8 physics ticks). |
 | `--lr` | `float` | `3e-4` | Learning rate for Adam optimizer. |
 | `--num-epochs` | `int` | `4` | PPO optimization epochs per generation. |
 | `--minibatch-size` | `int` | `64` | Minibatch size for gradient descent steps. |
@@ -176,9 +176,10 @@ Episodes shortened by `max_episode_ticks` are bootstrapped with `gamma^elapsed_t
 
 ### Decision Interval
 
-Each environment step is one *decision*: the chosen ego action is held for up to `k = DECISION_INTERVAL_TICKS = 4` physics ticks (`decision_interval` argument of `BombermanMatchEnv`, `SyncVectorEnv`, `AsyncVectorEnv` and `PPOTrainer`). At base speed one decision moves a player half a tile.
+Each environment step is one *decision*: the chosen ego action is held for up to `k = DECISION_INTERVAL_TICKS = 8` physics ticks (`decision_interval` argument of `BombermanMatchEnv`, `SyncVectorEnv`, `AsyncVectorEnv` and `PPOTrainer`). At base speed one decision moves a player one tile.
 
 - **Bomb placement** happens on the first tick of the decision only; the move repeats on every tick.
+- **Placement hold:** a policy-controlled seat whose bomb action is `PLACE_BOMB` does not move: its move is `NOOP` for the whole decision, so the placer ends the decision on its own bomb tile, which is the precondition of the placement-safety mask. The network enforces this by drawing the bomb action first and the move from the distribution conditioned on it (a placing row can only choose `NOOP`), and the environment enforces it for every caller. `PLACE_BOMB` is legal only where `NOOP` is a legal move, so a seat whose `NOOP` is masked (escape guidance) cannot place. The heuristic opponent is exempt.
 - **Flame guard:** on every tick a policy-controlled player's held move is replaced with `NOOP` if it would put the player's centre on a burning tile it is not already standing on. Shielded players are exempt. The heuristic opponent is not held: it chooses a fresh action every tick.
 - **Early end:** a decision stops as soon as the episode ends, so only the last decision of an episode can be shorter than `k` ticks (`info["elapsed_ticks"]`).
 - **Discounting:** `gamma` is per tick. The reward of a decision is `sum_j gamma^j * r_j` over its ticks, and GAE discounts decisions with `gamma^k` (`PPOTrainer.decision_gamma`). Stat shaping still telescopes. Episodes shortened by `max_episode_ticks` are bootstrapped with `gamma^elapsed_ticks * V(final state)`.
@@ -212,8 +213,9 @@ python evaluate.py --checkpoint latest --opponent self --greedy
 | `--max-ticks` | engine `MAX_TICKS` | Episode tick limit. |
 | `--device` | `cpu` | Compute device. |
 | `--greedy` | off | Both policy seats play their argmax action instead of sampling. |
+| `--greedy-move` | off | Both policy seats play their argmax move but sample the bomb action, so rare placements still occur. Exclusive with `--greedy`. |
 
-Reported keys: `p0_win`, `p0_loss`, `draw`, `kill_rate`, `suicide_rate_any`, `timeout_rate`, `mean_ticks`, `mean_bricks`, `mean_tiles_visited_p0`, `mean_min_distance`, `own_bomb_escape_rate` and `move_reversal_rate` (defined as in the generation summary, over all matches; `0.0` when there are no bombs or moves). With `--opponent self`, `p0_suicide_share` (player 0's share of all suicides, `0.0` when there are none) is also reported. Comparing sampled and `--greedy` runs shows how much of the behavior comes from policy entropy rather than from the learned means. The same function is available as `bomberman_rl.training.evaluation.evaluate_policy`.
+Reported keys: `p0_win`, `p0_loss`, `draw`, `kill_rate`, `suicide_rate_any`, `timeout_rate`, `mean_ticks`, `mean_bricks`, `mean_tiles_visited_p0`, `mean_min_distance`, `own_bomb_escape_rate` and `move_reversal_rate` (defined as in the generation summary, over all matches; `0.0` when there are no bombs or moves), `mean_bombs_placed` (bombs placed per match, both seats pooled), `suicide_never_safe_per_bomb` and `suicide_reentry_per_bomb`. The last two split the suicides per bomb placed: `reentry` means the victim had stood on a blast-free tile since its latest own placement, `never_safe` means it had not. They sum to `1 - own_bomb_escape_rate` (both `0.0` when no bomb was placed). `move_reversal_rate` is informational: back-and-forth pacing on safe tiles is a legitimate way to wait, and in corridors a uniform walk already reverses about half the time. With `--opponent self`, `p0_suicide_share` (player 0's share of all suicides, `0.0` when there are none) is also reported. Comparing sampled and `--greedy` runs shows how much of the behavior comes from policy entropy rather than from the learned means. Full `--greedy` cannot show rare placements (the bomb head is a per-decision Bernoulli, so its argmax never places while P(place) < 0.5); `--greedy-move` is the diagnostic for the move head. The same function is available as `bomberman_rl.training.evaluation.evaluate_policy`.
 
 ### Archiving Training Runs
 

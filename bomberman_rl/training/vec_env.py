@@ -36,7 +36,7 @@ from bomberman_rl.training.diagnostics import MatchStats
 
 
 # Physics ticks executed per environment decision step.
-DECISION_INTERVAL_TICKS: int = 4
+DECISION_INTERVAL_TICKS: int = 8
 
 # Opposite of each MoveAction (UP <-> DOWN, LEFT <-> RIGHT; NOOP maps to itself), invariant under the
 # 180-degree ego flip.
@@ -421,10 +421,11 @@ class BombermanMatchEnv:
     ]:
         """Execute one decision: the ego actions are held for up to ``decision_interval`` physics ticks.
 
-        A bomb is placed on the first tick only; a held move is replaced by NOOP on any tick where it
-        would put a policy-controlled player's centre on a burning tile. The heuristic opponent chooses
-        a fresh action every tick. The returned reward is the per-tick reward sequence discounted by
-        ``gamma ** j``. Stops early when the episode ends.
+        A bomb is placed on the first tick only, and a policy-controlled seat whose bomb action is
+        PLACE_BOMB holds position (its move is NOOP) for the whole decision. A held move is replaced by
+        NOOP on any tick where it would put a policy-controlled player's centre on a burning tile. The
+        heuristic opponent chooses a fresh action every tick. The returned reward is the per-tick reward
+        sequence discounted by ``gamma ** j``. Stops early when the episode ends.
         """
         # Resolve Player 1 action if not provided externally or if heuristic
         p1_heuristic = False
@@ -442,10 +443,17 @@ class BombermanMatchEnv:
         # Ego (move, bomb) pairs; flip_action_to_world is the identity for player 0
         ego0_move, ego0_bomb = flip_action_to_world(action_p0, 0)
         ego1_move, ego1_bomb = flip_action_to_world(action_p1, 0)
+
+        # A placing decision does not move: the placer ends the decision on its own bomb tile.
+        place = int(BombAction.PLACE_BOMB)
+        noop = int(MoveAction.NOOP)
+        if ego0_bomb == place:
+            ego0_move = noop
+        if ego1_bomb == place and not p1_heuristic:
+            ego1_move = noop
         self._record_chosen_move(0, ego0_move)
         self._record_chosen_move(1, ego1_move)
 
-        noop = int(MoveAction.NOOP)
         gamma = self.gamma
         discount = 1.0
         total_0 = total_1 = 0.0

@@ -49,6 +49,39 @@ class MatchStats:
         )
 
 
+class SuicideModeTracker:
+    """Classifies a seat's suicide by whether it stood on a blast-free tile after its latest own placement.
+
+    Each seat carries one flag: "has stood on a blast-free tile since the most recent own placement".
+    A suicide with the flag set is a ``"reentry"`` (the seat reached safety and went back into danger);
+    with the flag clear it is ``"never_safe"`` (the seat never left the blast of its own bomb).
+    """
+
+    def __init__(self) -> None:
+        self._reached_safety = [True, True]
+
+    def reset(self) -> None:
+        """Start a new match: both seats count as having reached safety."""
+        self._reached_safety[0] = self._reached_safety[1] = True
+
+    def on_placement(self, seat: int) -> None:
+        """Record that ``seat`` placed a bomb; it has not yet reached a blast-free tile."""
+        self._reached_safety[seat] = False
+
+    def observe(self, state: Any, danger_map: np.ndarray) -> None:
+        """Mark every alive seat standing on a tile with no danger and no active flame as having reached safety."""
+        for seat, player in enumerate(state.players):
+            if not player.alive or self._reached_safety[seat]:
+                continue
+            r, c = player.tile
+            if danger_map[r, c] == 0 and state.flame_timer[r, c] == 0:
+                self._reached_safety[seat] = True
+
+    def mode(self, seat: int) -> str:
+        """``"reentry"`` when the seat has stood on a blast-free tile since its latest placement, else ``"never_safe"``."""
+        return "reentry" if self._reached_safety[seat] else "never_safe"
+
+
 def compute_interest_score(
     bricks_destroyed: int | float,
     powerups_collected: int | float,
