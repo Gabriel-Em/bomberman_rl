@@ -4,6 +4,7 @@
 Examples:
     python evaluate.py                                   # latest checkpoint vs. heuristic, 32 matches
     python evaluate.py --opponent self --matches 64
+    python evaluate.py --opponent self --greedy          # argmax actions instead of sampling
     python evaluate.py --checkpoint checkpoints/checkpoint_gen_0100.pt --opponent checkpoints/checkpoint_gen_0050.pt
 """
 
@@ -49,6 +50,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Episode tick limit (default: the engine's MAX_TICKS)",
     )
     parser.add_argument("--device", type=str, default="cpu", help="Compute device (default: cpu)")
+    parser.add_argument(
+        "--greedy",
+        action="store_true",
+        help="Play argmax actions instead of sampling from the policy distributions",
+    )
     return parser.parse_args(argv)
 
 
@@ -94,11 +100,13 @@ def main(argv: list[str] | None = None) -> int:
 
     kwargs = {} if args.max_ticks is None else {"max_episode_ticks": args.max_ticks}
     results = evaluate_policy(
-        policy, opponent, num_matches=args.matches, seed=args.seed, device=args.device, **kwargs
+        policy, opponent, num_matches=args.matches, seed=args.seed, device=args.device,
+        greedy=args.greedy, **kwargs
     )
     print(f"Policy:   {ckpt_path}")
     print(f"Opponent: {opponent_label}")
     print(f"Matches:  {args.matches} (seed {args.seed})")
+    print(f"Actions:  {'greedy (argmax)' if args.greedy else 'sampled'}")
     print(format_table(results))
     return 0
 

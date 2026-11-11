@@ -140,7 +140,7 @@ python train.py --sync --num-envs 4
 | :--- | :--- | :--- | :--- |
 | `--total-generations` | `int` | `500` | Total self-play generations to run. |
 | `--num-envs` | `int` | `8` | Number of parallel game environments on CPU workers. |
-| `--rollout-steps` | `int` | `128` | Rollout steps collected per environment per generation. |
+| `--rollout-steps` | `int` | `128` | Decision steps collected per environment per generation (each decision spans up to 4 physics ticks). |
 | `--lr` | `float` | `3e-4` | Learning rate for Adam optimizer. |
 | `--num-epochs` | `int` | `4` | PPO optimization epochs per generation. |
 | `--minibatch-size` | `int` | `64` | Minibatch size for gradient descent steps. |
@@ -157,8 +157,8 @@ python train.py --sync --num-envs 4
 
 1. **Snapshot Checkpointing:** At the end of each generation, agent weights are serialized to `--checkpoint-dir` (`checkpoint_gen_XXXX.pt`).
 2. **Opponent Sampling:** At every episode reset each environment draws its opponent from the league mix: 70% the current policy, 20% a past checkpoint (the latest policy when none exists), 10% the heuristic baseline. The mix is configurable through the `opponent_mix` argument of `PPOTrainer`, `SyncVectorEnv` and `AsyncVectorEnv` as `(latest, checkpoint, heuristic)` probabilities.
-3. **Replays:** Each generation saves the episode with the highest interest score as `gen_XXXX_score_<score>.npz`, and one finished episode drawn uniformly at random as `gen_XXXX_sample_<end_reason>.npz`. The uniform sample is an unbiased view of typical play. The newest 100 replays are retained. Replays record the actions both seats actually played, including the heuristic opponent's.
-4. **Generation Summary:** Every generation prints `Kills | Suicides | Timeouts | Bricks/match | Len` computed over all episodes that finished during the rollout. A kill is a death on a flame tile carrying the opponent's owner bit (chain reactions credit their initiator); a suicide is a death caused only by the player's own flames.
+3. **Replays:** Each generation saves the episode with the highest interest score as `gen_XXXX_score_<score>.npz`, and one finished episode drawn uniformly at random as `gen_XXXX_sample_<end_reason>.npz`. The uniform sample is an unbiased view of typical play. The newest 100 replays are retained. Replays record the actions both seats actually played on every physics tick (20 fps, one frame per tick), including the heuristic opponent's and any move the flame guard replaced with `NOOP`.
+4. **Generation Summary:** Every generation prints `Kills | Suicides | Timeouts | Bricks/match | Len | Escape | Reversal` computed over all episodes that finished during the rollout. `Escape` is the own-bomb escape rate, `1 - suicides / bombs placed` (both seats pooled), and `Reversal` is the move-reversal rate, the share of chosen moves that are the opposite of the previous chosen move (UP/DOWN or LEFT/RIGHT). A kill is a death on a flame tile carrying the opponent's owner bit (chain reactions credit their initiator); a suicide is a death caused only by the player's own flames.
 
 ### Reward Function
 
@@ -172,7 +172,17 @@ r_i = R_term_i + R_brick_i + F_i
 - **`R_brick`:** `0.02` per brick destroyed by a flame carrying player `i`'s owner bit. The total subsidy over a full map is below the win reward.
 - **`F` (stat shaping):** potential-based, `F = gamma * Phi(s') - Phi(s)` with `Phi = 0` on terminal transitions, where `Phi` rewards blast radius, bomb count, speed, kick, bomb pass and shield. Discounted shaping telescopes, so it does not change the optimal policy.
 
-Episodes shortened by `max_episode_ticks` are bootstrapped with `gamma * V(final state)`; the genuine `MAX_TICKS` limit is a zero-reward draw.
+Episodes shortened by `max_episode_ticks` are bootstrapped with `gamma^elapsed_ticks * V(final state)` (`elapsed_ticks` is the length of the final decision); the genuine `MAX_TICKS` limit is a zero-reward draw.
+
+### Decision Interval
+
+Each environment step is one *decision*: the chosen ego action is held for up to `k = DECISION_INTERVAL_TICKS = 4` physics ticks (`decision_interval` argument of `BombermanMatchEnv`, `SyncVectorEnv`, `AsyncVectorEnv` and `PPOTrainer`). At base speed one decision moves a player half a tile.
+
+- **Bomb placement** happens on the first tick of the decision only; the move repeats on every tick.
+- **Flame guard:** on every tick a policy-controlled player's held move is replaced with `NOOP` if it would put the player's centre on a burning tile it is not already standing on. Shielded players are exempt. The heuristic opponent is not held: it chooses a fresh action every tick.
+- **Early end:** a decision stops as soon as the episode ends, so only the last decision of an episode can be shorter than `k` ticks (`info["elapsed_ticks"]`).
+- **Discounting:** `gamma` is per tick. The reward of a decision is `sum_j gamma^j * r_j` over its ticks, and GAE discounts decisions with `gamma^k` (`PPOTrainer.decision_gamma`). Stat shaping still telescopes. Episodes shortened by `max_episode_ticks` are bootstrapped with `gamma^elapsed_ticks * V(final state)`.
+- **Telemetry:** `info["frames"]` lists the pre-tick state, the executed ego actions and the per-tick reward components of every tick, and `step_rewards_p0` / `step_rewards_p1` are the undiscounted component sums over the decision. Checkpoint opponents act once per decision.
 
 ### Action Masks & Escape Guidance
 
@@ -189,19 +199,21 @@ Masks are applied to the policy logits during both rollout and update:
 python evaluate.py --checkpoint latest --opponent heuristic --matches 32 --seed 0
 python evaluate.py --checkpoint checkpoints/checkpoint_gen_0100.pt --opponent self
 python evaluate.py --checkpoint latest --opponent checkpoints/checkpoint_gen_0050.pt
+python evaluate.py --checkpoint latest --opponent self --greedy
 ```
 
 | Argument | Default | Description |
 | :--- | :--- | :--- |
 | `--checkpoint` | `latest` | Checkpoint file, or `latest` for the newest in `--checkpoint-dir`. |
 | `--opponent` | `heuristic` | `self`, `heuristic`, or a checkpoint file path. |
-| `--matches` | `32` | Number of matches (advanced in lockstep with one batched forward pass per seat per tick). |
+| `--matches` | `32` | Number of matches (advanced in lockstep with one batched forward pass per seat per decision step). |
 | `--seed` | `0` | Evaluation seed; the same seed reproduces the same results. |
 | `--checkpoint-dir` | `./checkpoints` | Directory searched for `latest`. |
 | `--max-ticks` | engine `MAX_TICKS` | Episode tick limit. |
 | `--device` | `cpu` | Compute device. |
+| `--greedy` | off | Both policy seats play their argmax action instead of sampling. |
 
-Reported keys: `p0_win`, `p0_loss`, `draw`, `kill_rate`, `suicide_rate_any`, `timeout_rate`, `mean_ticks`, `mean_bricks`, `mean_tiles_visited_p0`, `mean_min_distance`. The same function is available as `bomberman_rl.training.evaluation.evaluate_policy`.
+Reported keys: `p0_win`, `p0_loss`, `draw`, `kill_rate`, `suicide_rate_any`, `timeout_rate`, `mean_ticks`, `mean_bricks`, `mean_tiles_visited_p0`, `mean_min_distance`, `own_bomb_escape_rate` and `move_reversal_rate` (defined as in the generation summary, over all matches; `0.0` when there are no bombs or moves). With `--opponent self`, `p0_suicide_share` (player 0's share of all suicides, `0.0` when there are none) is also reported. Comparing sampled and `--greedy` runs shows how much of the behavior comes from policy entropy rather than from the learned means. The same function is available as `bomberman_rl.training.evaluation.evaluate_policy`.
 
 ### Archiving Training Runs
 

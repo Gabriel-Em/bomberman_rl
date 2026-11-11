@@ -31,6 +31,12 @@ class MatchStats:
     debuffs_avoided: int = 0
     kicks_executed: int = 0
     chain_detonations: int = 0
+    p0_bombs_placed: int = 0
+    p1_bombs_placed: int = 0
+    p0_moves: int = 0
+    p0_reversals: int = 0
+    p1_moves: int = 0
+    p1_reversals: int = 0
 
     @property
     def powerups_collected(self) -> int:
@@ -103,6 +109,8 @@ class BehaviorDiagnostics:
                 "buff_debuff_ratio": 0.0,
                 "avg_kicks": 0.0,
                 "avg_chain_detonations": 0.0,
+                "own_bomb_escape_rate": 0.0,
+                "move_reversal_rate": 0.0,
             }
 
         wins = sum(1 for m in self.matches if m.winner == 0)
@@ -124,6 +132,10 @@ class BehaviorDiagnostics:
         )
         total_kicks = sum(m.kicks_executed for m in self.matches)
         total_chains = sum(m.chain_detonations for m in self.matches)
+        total_bombs = sum(m.p0_bombs_placed + m.p1_bombs_placed for m in self.matches)
+        total_self_kills = sum(int(m.p0_suicide) + int(m.p1_suicide) for m in self.matches)
+        total_moves = sum(m.p0_moves + m.p1_moves for m in self.matches)
+        total_reversals = sum(m.p0_reversals + m.p1_reversals for m in self.matches)
 
         # Ratio of buffs collected vs debuffs encountered/avoided
         buff_ratio = float(total_buffs) / max(1.0, float(total_debuffs))
@@ -147,6 +159,8 @@ class BehaviorDiagnostics:
             "buff_debuff_ratio": buff_ratio,
             "avg_kicks": total_kicks / n,
             "avg_chain_detonations": total_chains / n,
+            "own_bomb_escape_rate": 1.0 - total_self_kills / total_bombs if total_bombs > 0 else 0.0,
+            "move_reversal_rate": total_reversals / total_moves if total_moves > 0 else 0.0,
         }
 
     def format_table(self, generation: int = 0) -> str:

@@ -5,6 +5,7 @@ from bomberman_rl.training.network import (
     ResidualBlock,
 )
 from bomberman_rl.training.vec_env import (
+    DECISION_INTERVAL_TICKS,
     SyncVectorEnv,
     AsyncVectorEnv,
     BombermanMatchEnv,
@@ -22,6 +23,7 @@ from bomberman_rl.training.ppo_trainer import (
 from bomberman_rl.training.archive import archive_training_data, clean_training_data
 
 __all__ = [
+    "DECISION_INTERVAL_TICKS",
     "ActorCriticNetwork",
     "ResidualBlock",
     "SyncVectorEnv",

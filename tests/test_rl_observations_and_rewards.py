@@ -394,7 +394,7 @@ def test_pbrs_all_stat_upgrades() -> None:
 
 
 def test_brick_destruction_reward_and_attribution() -> None:
-    """Verify that brick destruction rewards +0.015 and attributes correctly by bomb owner."""
+    """Verify that brick destruction rewards +0.02 and attributes correctly by bomb owner."""
     state_before = create_clean_game_state()
     state_before.grid[1, 2] = TileType.BRICK
     state_before.grid[3, 4] = TileType.BRICK

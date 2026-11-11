@@ -1,9 +1,9 @@
 """Unbiased policy evaluation: full matches under training-identical action masks.
 
-Matches are advanced in lockstep so that each tick costs one batched forward pass per seat,
-regardless of the number of matches. Actions are sampled from the policy distributions
-(no exploration bonus, escape guidance disabled) using a private torch generator state that is
-restored afterwards.
+Matches are advanced in lockstep so that each decision step (``decision_interval`` physics ticks)
+costs one batched forward pass per seat, regardless of the number of matches. Actions are sampled
+from the policy distributions (no exploration bonus, escape guidance disabled) using a private torch
+generator state that is restored afterwards, or taken as the argmax when ``greedy`` is set.
 """
 
 from __future__ import annotations
@@ -12,7 +12,7 @@ import numpy as np
 import torch
 
 from bomberman_rl.engine.config import MAX_TICKS
-from bomberman_rl.training.diagnostics import MatchStats
+from bomberman_rl.training.diagnostics import BehaviorDiagnostics, MatchStats
 from bomberman_rl.training.network import ActorCriticNetwork
 from bomberman_rl.training.vec_env import BombermanMatchEnv
 
@@ -28,6 +28,7 @@ def _policy_actions(
     obs: list[dict[str, np.ndarray]],
     masks: list[dict[str, np.ndarray]],
     indices: list[int],
+    deterministic: bool = False,
 ) -> np.ndarray:
     """One batched forward pass over the given match indices; returns int actions [len(indices), 2]."""
     sel_obs = [obs[i] for i in indices]
@@ -37,6 +38,7 @@ def _policy_actions(
         _stack_obs(sel_obs, "scalars"),
         np.stack([m["move_mask"] for m in sel_masks], axis=0),
         np.stack([m["bomb_mask"] for m in sel_masks], axis=0),
+        deterministic=deterministic,
     )
     return actions.cpu().numpy()
 
@@ -48,16 +50,21 @@ def evaluate_policy(
     seed: int,
     max_episode_ticks: int = MAX_TICKS,
     device: str = "cpu",
+    greedy: bool = False,
 ) -> dict[str, float]:
     """Play ``num_matches`` full matches with masks identical to training (escape guidance 0).
 
     ``opponent`` is ``"self"``, ``"heuristic"`` or a policy network. Player 0 is always ``policy``.
+    With ``greedy`` every policy seat plays its argmax action instead of sampling.
 
     Returns rates and means over the matches: ``p0_win``, ``p0_loss``, ``draw``, ``kill_rate``
     (matches where a player died to the other's flames), ``suicide_rate_any``, ``timeout_rate``,
     ``mean_ticks``, ``mean_bricks`` (bricks destroyed by either player),
     ``mean_tiles_visited_p0`` (distinct tiles occupied by player 0) and ``mean_min_distance``
-    (closest approach between the players, Euclidean, in tiles).
+    (closest approach between the players, Euclidean, in tiles), ``own_bomb_escape_rate`` (one minus
+    suicides per bomb placed, both seats pooled) and ``move_reversal_rate`` (share of chosen moves that
+    reverse the previous chosen move). In ``"self"`` mode ``p0_suicide_share`` is player 0's share of
+    all suicides (0.0 when there are none).
     """
     if num_matches <= 0:
         raise ValueError("num_matches must be positive")
@@ -111,9 +118,9 @@ def evaluate_policy(
                 if not active:
                     break
 
-                acts_0 = _policy_actions(policy, obs_0, mask_0, active)
+                acts_0 = _policy_actions(policy, obs_0, mask_0, active, greedy)
                 if opponent_policy is not None:
-                    acts_1: np.ndarray | None = _policy_actions(opponent_policy, obs_1, mask_1, active)
+                    acts_1: np.ndarray | None = _policy_actions(opponent_policy, obs_1, mask_1, active, greedy)
                 else:
                     acts_1 = None
 
@@ -122,6 +129,8 @@ def evaluate_policy(
                     a1 = HEURISTIC_SENTINEL if acts_1 is None else (int(acts_1[pos, 0]), int(acts_1[pos, 1]))
                     env = envs[i]
                     o0, _, terminated, truncated, info, m0, o1, m1 = env.step(a0, a1)
+                    for frame in info["frames"]:
+                        observe(i, frame[0])
                     if terminated or truncated:
                         results[i] = info["match_stats"]
                         observe(i, info["final_state"])
@@ -135,7 +144,11 @@ def evaluate_policy(
 
     stats = [r for r in results if r is not None]
     n = float(num_matches)
-    return {
+    diagnostics = BehaviorDiagnostics()
+    for m in stats:
+        diagnostics.record_match(m)
+    motor = diagnostics.compute_metrics(0)
+    out = {
         "p0_win": sum(1 for m in stats if m.winner == 0) / n,
         "p0_loss": sum(1 for m in stats if m.winner == 1) / n,
         "draw": sum(1 for m in stats if m.winner is None) / n,
@@ -146,4 +159,11 @@ def evaluate_policy(
         "mean_bricks": float(np.mean([m.bricks_destroyed for m in stats])),
         "mean_tiles_visited_p0": float(np.mean([len(v) for v in visited])),
         "mean_min_distance": float(np.mean(min_dist)),
+        "own_bomb_escape_rate": float(motor["own_bomb_escape_rate"]),
+        "move_reversal_rate": float(motor["move_reversal_rate"]),
     }
+    if isinstance(opponent, str) and opponent == "self":
+        p0_suicides = sum(1 for m in stats if m.p0_suicide)
+        all_suicides = p0_suicides + sum(1 for m in stats if m.p1_suicide)
+        out["p0_suicide_share"] = p0_suicides / all_suicides if all_suicides > 0 else 0.0
+    return out

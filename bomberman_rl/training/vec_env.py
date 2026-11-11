@@ -9,7 +9,7 @@ default 70% / 20% / 10%):
 
 from __future__ import annotations
 import multiprocessing as mp
-from typing import Any, Callable
+from typing import Any, Callable, NamedTuple
 import numpy as np
 import torch
 
@@ -31,9 +31,16 @@ from bomberman_rl.rl.observation import (
     flip_action_to_world,
 )
 from bomberman_rl.rl.rewards import DEFAULT_GAMMA, RewardTracker
-from bomberman_rl.rl.action_filter import SafetyActionFilter, is_bomb_placement_safe
+from bomberman_rl.rl.action_filter import SafetyActionFilter, is_bomb_placement_safe, move_enters_flame
 from bomberman_rl.training.diagnostics import MatchStats
 
+
+# Physics ticks executed per environment decision step.
+DECISION_INTERVAL_TICKS: int = 4
+
+# Opposite of each MoveAction (UP <-> DOWN, LEFT <-> RIGHT; NOOP maps to itself), invariant under the
+# 180-degree ego flip.
+_OPPOSITE_MOVE: tuple[int, ...] = (0, 2, 1, 4, 3)
 
 # Opponent distribution as (latest policy, past checkpoint, heuristic) probabilities.
 DEFAULT_OPPONENT_MIX: tuple[float, float, float] = (0.7, 0.2, 0.1)
@@ -53,6 +60,19 @@ DEBUFF_TYPES: set[PowerUpType] = {
     PowerUpType.BOMB_DOWN,
 }
 _DEBUFF_ARRAY = np.array([int(PowerUpType.BLAST_DOWN), int(PowerUpType.BOMB_DOWN)], dtype=np.int8)
+
+
+class TickResult(NamedTuple):
+    """Outcome of one physics tick inside a decision step."""
+
+    state_before: GameState
+    w_act_0: tuple[int, int]
+    w_act_1: tuple[int, int]
+    rews: tuple[float, float]
+    tel: tuple[dict[str, float], dict[str, float]]
+    terminated: bool
+    truncated: bool
+    env_info: dict[str, Any]
 
 
 class HeuristicOpponent:
@@ -182,7 +202,12 @@ class BombermanMatchEnv:
         max_episode_ticks: int = MAX_TICKS,
         gamma: float = DEFAULT_GAMMA,
         opponent_mix: tuple[float, float, float] = DEFAULT_OPPONENT_MIX,
+        decision_interval: int = DECISION_INTERVAL_TICKS,
     ) -> None:
+        if isinstance(decision_interval, bool) or not isinstance(decision_interval, int) or decision_interval < 1:
+            raise ValueError(f"decision_interval must be an int >= 1, got {decision_interval!r}")
+        self.decision_interval = decision_interval
+        self.gamma = float(gamma)
         self.rng = np.random.RandomState(seed)
         self.opponent_mix = tuple(float(x) for x in opponent_mix)
         self.max_episode_ticks = max_episode_ticks
@@ -203,6 +228,7 @@ class BombermanMatchEnv:
 
         # Telemetry tracking for current match
         self._match_stats = MatchStats()
+        self._prev_move = [int(MoveAction.NOOP), int(MoveAction.NOOP)]
 
     def set_escape_guidance(self, prob: float) -> None:
         """Set the probability that threat-escape movement masking is applied on a given tick."""
@@ -250,6 +276,7 @@ class BombermanMatchEnv:
         self.reward_tracker.reset(self.env.state)
         self.sample_opponent(self.past_checkpoint_paths)
         self._match_stats = MatchStats()
+        self._prev_move = [int(MoveAction.NOOP), int(MoveAction.NOOP)]
 
         danger = compute_danger_map(self.env.state, out=self._danger)
         obs_0, obs_1 = self.obs_builder.build_both(self.env.state, copy=False, danger_map=danger)
@@ -262,6 +289,121 @@ class BombermanMatchEnv:
             "tick": self.env.state.tick,
         }
         return obs_0, mask_0, obs_1, mask_1, info
+
+    def _heuristic_ego_action(self) -> tuple[int, int]:
+        move, bomb = self.heuristic.act(self.env.state, 1)
+        return int(move), int(bomb)
+
+    def _record_chosen_move(self, seat: int, move: int) -> None:
+        """Count one chosen ego move for the seat; a move opposite to the previous non-NOOP one is a reversal."""
+        if move == int(MoveAction.NOOP):
+            return
+        stats = self._match_stats
+        reversal = self._prev_move[seat] == _OPPOSITE_MOVE[move]
+        if seat == 0:
+            stats.p0_moves += 1
+            stats.p0_reversals += int(reversal)
+        else:
+            stats.p1_moves += 1
+            stats.p1_reversals += int(reversal)
+        self._prev_move[seat] = move
+
+    def _tick(self, w_act_0: tuple[int, int], w_act_1: tuple[int, int]) -> TickResult:
+        """Advance the physics by one tick: rewards, per-tick match statistics and, when the episode
+        ends on this tick, winner and death attribution."""
+        state_before = self.env.state.clone()
+        _, _, terminated, truncated, env_info = self.env.step([w_act_0, w_act_1])
+        state_after = self.env.state
+
+        genuine_truncation = bool(truncated and not env_info.get("truncated", False))
+        step_rews, step_tel = self.reward_tracker.step(
+            state_before, [w_act_0, w_act_1], state_after, terminated, genuine_truncation
+        )
+
+        stats = self._match_stats
+        stats.ticks = state_after.tick
+
+        # Track newly destroyed bricks (vectorized fast check)
+        new_bricks = int(np.count_nonzero((state_before.grid == TileType.BRICK) & (state_after.grid == TileType.EMPTY)))
+        if new_bricks > 0:
+            stats.bricks_destroyed += new_bricks
+            # Debuffs can only spawn when bricks are destroyed
+            stats.debuffs_spawned += int(
+                np.count_nonzero(
+                    (state_before.powerups == PowerUpType.NONE)
+                    & np.isin(state_after.powerups, _DEBUFF_ARRAY)
+                )
+            )
+
+        # Track powerups collected
+        for pid, player in enumerate(state_after.players):
+            tr, tc = player.tile
+            if 0 <= tr < GRID_SIZE and 0 <= tc < GRID_SIZE:
+                consumed = state_before.powerups[tr, tc]
+                if consumed != PowerUpType.NONE and state_after.powerups[tr, tc] == PowerUpType.NONE:
+                    if consumed in BUFF_TYPES:
+                        if pid == 0:
+                            stats.p0_buffs_collected += 1
+                        else:
+                            stats.p1_buffs_collected += 1
+                    elif consumed in DEBUFF_TYPES:
+                        if pid == 0:
+                            stats.p0_debuffs_collected += 1
+                        else:
+                            stats.p1_debuffs_collected += 1
+
+        # Track bomb placements, kicks and chain detonations only when bombs exist
+        if state_before.bombs or state_after.bombs:
+            old_bombs = {ob.id: ob for ob in state_before.bombs}
+            for b in state_after.bombs:
+                old_b = old_bombs.get(b.id)
+                if old_b is None:
+                    if b.owner_id == 0:
+                        stats.p0_bombs_placed += 1
+                    else:
+                        stats.p1_bombs_placed += 1
+                elif (old_b.velocity_r == 0.0 and old_b.velocity_c == 0.0) and (b.velocity_r != 0.0 or b.velocity_c != 0.0):
+                    stats.kicks_executed += 1
+
+            detonated_ids = old_bombs.keys() - {b.id for b in state_after.bombs}
+            for bid in detonated_ids:
+                if old_bombs[bid].timer > 1:
+                    stats.chain_detonations += 1
+
+        if terminated or truncated:
+            # Determine winner and suicide
+            stats.winner = env_info.get("winner")
+            stats.draw = env_info.get("draw", False)
+            stats.debuffs_avoided = max(0, stats.debuffs_spawned - stats.p0_debuffs_collected)
+
+            for pid, player in enumerate(state_after.players):
+                if player.alive:
+                    continue
+                tr, tc = player.tile
+                in_bounds = 0 <= tr < GRID_SIZE and 0 <= tc < GRID_SIZE
+                mask = int(state_after.flame_owner_mask[tr, tc]) if in_bounds else 0
+                if mask == 0 and in_bounds:
+                    mask = int(state_before.flame_owner_mask[tr, tc])
+                killed_by_opponent = bool(mask & (1 << (1 - pid)))
+                suicide = bool(mask & (1 << pid)) and not killed_by_opponent
+                if pid == 0:
+                    stats.p0_killed_by_opponent = killed_by_opponent
+                    stats.p0_suicide = suicide
+                else:
+                    stats.p1_killed_by_opponent = killed_by_opponent
+                    stats.p1_suicide = suicide
+            stats.timeout = bool(truncated and state_after.players[0].alive and state_after.players[1].alive)
+
+        return TickResult(
+            state_before=state_before,
+            w_act_0=w_act_0,
+            w_act_1=w_act_1,
+            rews=(float(step_rews["player_0"]), float(step_rews["player_1"])),
+            tel=(step_tel["player_0"], step_tel["player_1"]),
+            terminated=bool(terminated),
+            truncated=bool(truncated),
+            env_info=env_info,
+        )
 
     def step(
         self,
@@ -277,117 +419,89 @@ class BombermanMatchEnv:
         dict[str, np.ndarray],
         dict[str, np.ndarray],
     ]:
-        state_before = self.env.state.clone()
+        """Execute one decision: the ego actions are held for up to ``decision_interval`` physics ticks.
 
+        A bomb is placed on the first tick only; a held move is replaced by NOOP on any tick where it
+        would put a policy-controlled player's centre on a burning tile. The heuristic opponent chooses
+        a fresh action every tick. The returned reward is the per-tick reward sequence discounted by
+        ``gamma ** j``. Stops early when the episode ends.
+        """
         # Resolve Player 1 action if not provided externally or if heuristic
+        p1_heuristic = False
         if action_p1 is None or (isinstance(action_p1, (tuple, list, np.ndarray)) and len(action_p1) >= 2 and action_p1[0] == -1 and action_p1[1] == -1):
             if self.opponent_type == "heuristic":
                 action_p1 = self.heuristic.act(self.env.state, 1)
+                p1_heuristic = True
             else:
                 action_p1 = (int(MoveAction.NOOP), int(BombAction.NOOP))
         elif self.opponent_type == "heuristic" and isinstance(action_p1, (tuple, list, np.ndarray)) and action_p1[0] == 0 and action_p1[1] == 0:
             # Fallback for dummy (0, 0) when opponent is heuristic
             action_p1 = self.heuristic.act(self.env.state, 1)
+            p1_heuristic = True
 
-        # Convert ego actions to world coordinate actions
-        w_act_0 = flip_action_to_world(action_p0, 0)
-        w_act_1 = flip_action_to_world(action_p1, 1)
+        # Ego (move, bomb) pairs; flip_action_to_world is the identity for player 0
+        ego0_move, ego0_bomb = flip_action_to_world(action_p0, 0)
+        ego1_move, ego1_bomb = flip_action_to_world(action_p1, 0)
+        self._record_chosen_move(0, ego0_move)
+        self._record_chosen_move(1, ego1_move)
 
-        # Step physics
-        raw_obs, env_rews, terminated, truncated, env_info = self.env.step([w_act_0, w_act_1])
+        noop = int(MoveAction.NOOP)
+        gamma = self.gamma
+        discount = 1.0
+        total_0 = total_1 = 0.0
+        tel_sum_0: dict[str, float] = {}
+        tel_sum_1: dict[str, float] = {}
+        frames: list[tuple[GameState, tuple[tuple[int, int], tuple[int, int]], dict[str, float], dict[str, float]]] = []
+        res: TickResult | None = None
 
-        # Step modular rewards & telemetry
-        genuine_truncation = bool(truncated and not env_info.get("truncated", False))
-        step_rews, step_tel = self.reward_tracker.step(
-            state_before, [w_act_0, w_act_1], self.env.state, terminated, genuine_truncation
-        )
+        for j in range(self.decision_interval):
+            state = self.env.state
+            if j > 0 and p1_heuristic:
+                ego1_move, ego1_bomb = self._heuristic_ego_action()
 
-        p0_reward = float(step_rews["player_0"])
-        p1_reward = float(step_rews["player_1"])
+            exec0_move = ego0_move
+            exec0_bomb = ego0_bomb if j == 0 else int(BombAction.NOOP)
+            if exec0_move != noop and move_enters_flame(state, 0, exec0_move):
+                exec0_move = noop
 
-        # Track match events
-        self._match_stats.ticks = self.env.state.tick
+            exec1_move = ego1_move
+            exec1_bomb = ego1_bomb if (j == 0 or p1_heuristic) else int(BombAction.NOOP)
+            if not p1_heuristic and exec1_move != noop:
+                if move_enters_flame(state, 1, flip_action_to_world((exec1_move, 0), 1)[0]):
+                    exec1_move = noop
 
-        # Track newly destroyed bricks (vectorized fast check)
-        new_bricks = int(np.count_nonzero((state_before.grid == TileType.BRICK) & (self.env.state.grid == TileType.EMPTY)))
-        if new_bricks > 0:
-            self._match_stats.bricks_destroyed += new_bricks
-            # Debuffs can only spawn when bricks are destroyed
-            self._match_stats.debuffs_spawned += int(
-                np.count_nonzero(
-                    (state_before.powerups == PowerUpType.NONE)
-                    & np.isin(self.env.state.powerups, _DEBUFF_ARRAY)
-                )
+            res = self._tick(
+                (exec0_move, exec0_bomb),
+                flip_action_to_world((exec1_move, exec1_bomb), 1),
             )
+            frames.append((
+                res.state_before,
+                ((exec0_move, exec0_bomb), (exec1_move, exec1_bomb)),
+                res.tel[0],
+                res.tel[1],
+            ))
+            total_0 += discount * res.rews[0]
+            total_1 += discount * res.rews[1]
+            discount *= gamma
+            if j == 0:
+                tel_sum_0 = dict(res.tel[0])
+                tel_sum_1 = dict(res.tel[1])
+            else:
+                for key in tel_sum_0:
+                    tel_sum_0[key] += res.tel[0][key]
+                    tel_sum_1[key] += res.tel[1][key]
+            if res.terminated or res.truncated:
+                break
 
-        # Track powerups collected
-        for pid, player in enumerate(self.env.state.players):
-            tr, tc = player.tile
-            if 0 <= tr < GRID_SIZE and 0 <= tc < GRID_SIZE:
-                consumed = state_before.powerups[tr, tc]
-                if consumed != PowerUpType.NONE and self.env.state.powerups[tr, tc] == PowerUpType.NONE:
-                    if consumed in BUFF_TYPES:
-                        if pid == 0:
-                            self._match_stats.p0_buffs_collected += 1
-                        else:
-                            self._match_stats.p1_buffs_collected += 1
-                    elif consumed in DEBUFF_TYPES:
-                        if pid == 0:
-                            self._match_stats.p0_debuffs_collected += 1
-                        else:
-                            self._match_stats.p1_debuffs_collected += 1
-
-        # Track kicks and chain detonations only when bombs exist
-        if state_before.bombs or self.env.state.bombs:
-            old_bombs = {ob.id: ob for ob in state_before.bombs}
-            for b in self.env.state.bombs:
-                old_b = old_bombs.get(b.id)
-                if old_b is not None:
-                    if (old_b.velocity_r == 0.0 and old_b.velocity_c == 0.0) and (b.velocity_r != 0.0 or b.velocity_c != 0.0):
-                        self._match_stats.kicks_executed += 1
-
-            detonated_ids = old_bombs.keys() - {b.id for b in self.env.state.bombs}
-            for bid in detonated_ids:
-                old_b = old_bombs[bid]
-                if old_b.timer > 1:
-                    self._match_stats.chain_detonations += 1
-
+        assert res is not None
+        terminated, truncated = res.terminated, res.truncated
+        env_info = res.env_info
         done = terminated or truncated
         match_stats_record = None
         final_state = None
         final_0 = final_1 = None
 
         if done:
-            # Determine winner and suicide
-            winner = env_info.get("winner")
-            draw = env_info.get("draw", False)
-            self._match_stats.winner = winner
-            self._match_stats.draw = draw
-            self._match_stats.debuffs_avoided = max(
-                0, self._match_stats.debuffs_spawned - self._match_stats.p0_debuffs_collected
-            )
-
-            p0 = self.env.state.players[0]
-            p1 = self.env.state.players[1]
-
-            for pid, player in enumerate((p0, p1)):
-                if player.alive:
-                    continue
-                tr, tc = player.tile
-                in_bounds = 0 <= tr < GRID_SIZE and 0 <= tc < GRID_SIZE
-                mask = int(self.env.state.flame_owner_mask[tr, tc]) if in_bounds else 0
-                if mask == 0 and in_bounds:
-                    mask = int(state_before.flame_owner_mask[tr, tc])
-                killed_by_opponent = bool(mask & (1 << (1 - pid)))
-                suicide = bool(mask & (1 << pid)) and not killed_by_opponent
-                if pid == 0:
-                    self._match_stats.p0_killed_by_opponent = killed_by_opponent
-                    self._match_stats.p0_suicide = suicide
-                else:
-                    self._match_stats.p1_killed_by_opponent = killed_by_opponent
-                    self._match_stats.p1_suicide = suicide
-            self._match_stats.timeout = bool(truncated and p0.alive and p1.alive)
-
             match_stats_record = MatchStats(**self._match_stats.__dict__)
             final_state = self.env.state.clone()
 
@@ -399,6 +513,7 @@ class BombermanMatchEnv:
             self.reward_tracker.reset(self.env.state)
             self.sample_opponent(self.past_checkpoint_paths)
             self._match_stats = MatchStats()
+            self._prev_move = [noop, noop]
 
         danger = compute_danger_map(self.env.state, out=self._danger)
         obs_0, obs_1 = self.obs_builder.build_both(self.env.state, copy=False, danger_map=danger)
@@ -411,20 +526,22 @@ class BombermanMatchEnv:
             "is_p1_learning": bool(self.opponent_type == "latest"),
             "match_stats": match_stats_record,
             "truncated": bool(env_info.get("truncated", False)),
-            "p0_reward": p0_reward,
-            "p1_reward": p1_reward,
+            "p0_reward": float(total_0),
+            "p1_reward": float(total_1),
             "tick": self.env.state.tick,
-            "state_before": state_before,
+            "elapsed_ticks": len(frames),
+            "frames": frames,
+            "state_before": frames[0][0],
             "final_state": final_state,
             "final_obs_0": final_0,
             "final_obs_1": final_1,
-            "step_rewards_p0": step_tel["player_0"],
-            "step_rewards_p1": step_tel["player_1"],
+            "step_rewards_p0": tel_sum_0,
+            "step_rewards_p1": tel_sum_1,
             "action_0": action_p0,
             "action_1": action_p1,
         }
 
-        return obs_0, p0_reward, terminated, truncated, info, mask_0, obs_1, mask_1
+        return obs_0, float(total_0), terminated, truncated, info, mask_0, obs_1, mask_1
 
 
 class SyncVectorEnv:
@@ -438,6 +555,7 @@ class SyncVectorEnv:
         max_episode_ticks: int = MAX_TICKS,
         gamma: float = DEFAULT_GAMMA,
         opponent_mix: tuple[float, float, float] = DEFAULT_OPPONENT_MIX,
+        decision_interval: int = DECISION_INTERVAL_TICKS,
     ) -> None:
         self.num_envs = num_envs
         self.envs = [
@@ -447,6 +565,7 @@ class SyncVectorEnv:
                 max_episode_ticks=max_episode_ticks,
                 gamma=gamma,
                 opponent_mix=opponent_mix,
+                decision_interval=decision_interval,
             )
             for i in range(num_envs)
         ]
@@ -589,6 +708,7 @@ def _worker_fn(
     max_episode_ticks: int = MAX_TICKS,
     gamma: float = DEFAULT_GAMMA,
     opponent_mix: tuple[float, float, float] = DEFAULT_OPPONENT_MIX,
+    decision_interval: int = DECISION_INTERVAL_TICKS,
 ) -> None:
     env = BombermanMatchEnv(
         seed=seed,
@@ -596,6 +716,7 @@ def _worker_fn(
         max_episode_ticks=max_episode_ticks,
         gamma=gamma,
         opponent_mix=opponent_mix,
+        decision_interval=decision_interval,
     )
     while True:
         try:
@@ -633,6 +754,7 @@ class AsyncVectorEnv:
         max_episode_ticks: int = MAX_TICKS,
         gamma: float = DEFAULT_GAMMA,
         opponent_mix: tuple[float, float, float] = DEFAULT_OPPONENT_MIX,
+        decision_interval: int = DECISION_INTERVAL_TICKS,
     ) -> None:
         self.num_envs = num_envs
         self.closed = False
@@ -646,7 +768,7 @@ class AsyncVectorEnv:
             w_seed = None if seed is None else seed + i
             proc = ctx.Process(
                 target=_worker_fn,
-                args=(child_pipe, w_seed, escape_guidance_prob, max_episode_ticks, gamma, opponent_mix),
+                args=(child_pipe, w_seed, escape_guidance_prob, max_episode_ticks, gamma, opponent_mix, decision_interval),
                 daemon=True,
             )
             proc.start()

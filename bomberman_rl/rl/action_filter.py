@@ -199,6 +199,38 @@ def is_bomb_placement_safe(
     return False
 
 
+# World-frame tile delta of one tick of each move action, as (dr, dc) signs indexed by MoveAction.
+_MOVE_SIGNS: tuple[tuple[int, int], ...] = ((0, 0), (-1, 0), (1, 0), (0, -1), (0, 1))
+
+
+def move_enters_flame(state: GameState, player_id: int, world_move: int) -> bool:
+    """True if one tick of world_move puts the player's centre on a burning tile it is not already on.
+
+    False for NOOP, for a dead player, for a shielded player, and when the player's current tile is
+    already burning. Constant time: a single array lookup, no simulation.
+    """
+    move = int(world_move)
+    if move == MoveAction.NOOP:
+        return False
+    player = state.players[player_id]
+    if not player.alive or player.shield_timer > 0:
+        return False
+    flame = state.flame_timer
+    cur_tr, cur_tc = player.tile
+    if 0 <= cur_tr < GRID_SIZE and 0 <= cur_tc < GRID_SIZE and flame[cur_tr, cur_tc] > 0:
+        return False
+
+    step_dist = player.speed * 0.05
+    sign_r, sign_c = _MOVE_SIGNS[move]
+    min_bound = PLAYER_HALF_SIZE
+    max_bound = GRID_SIZE - PLAYER_HALF_SIZE
+    raw_r = player.r + sign_r * step_dist
+    raw_c = player.c + sign_c * step_dist
+    target_r = min_bound if raw_r < min_bound else (max_bound if raw_r > max_bound else raw_r)
+    target_c = min_bound if raw_c < min_bound else (max_bound if raw_c > max_bound else raw_c)
+    return bool(flame[int(target_r), int(target_c)] > 0)
+
+
 class SafetyActionFilter:
     """Computes valid action masks to eliminate trivial 1-tick suicide actions and syntax violations."""
 

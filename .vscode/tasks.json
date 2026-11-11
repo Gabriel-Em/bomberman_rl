@@ -1,0 +1,61 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Launch All Terminals",
+      "dependsOn": [
+        "Gemini 3.8-flash",
+        "Claude Opus",
+        "Claude Sonette",
+        "training",
+        "replays"
+      ],
+      "dependsOrder": "parallel",
+      "runOptions": {
+        "runOn": "folderOpen"
+      }
+    },
+    {
+      "label": "Gemini 3.8-flash",
+      "type": "shell",
+      "command": "bash",
+      "args": ["-ic", "source .venv/bin/activate && agy; exec bash"],
+      "presentation": { "panel": "new", "reveal": "always" }
+    },
+    {
+      "label": "Gemini 4 Argon",
+      "type": "shell",
+      "command": "bash",
+      "args": ["-ic", "source .venv/bin/activate && agy; exec bash"],
+      "presentation": { "panel": "new", "reveal": "always" }
+    },
+    {
+      "label": "Claude Opus",
+      "type": "shell",
+      "command": "bash",
+      "args": ["-ic", "source .venv/bin/activate && claude; exec bash"],
+      "presentation": { "panel": "new", "reveal": "always" }
+    },
+    {
+      "label": "Claude Sonette",
+      "type": "shell",
+      "command": "bash",
+      "args": ["-ic", "source .venv/bin/activate && claude; exec bash"],
+      "presentation": { "panel": "new", "reveal": "always" }
+    },
+    {
+      "label": "training",
+      "type": "shell",
+      "command": "bash",
+      "args": ["-ic", "source .venv/bin/activate && exec bash"],
+      "presentation": { "panel": "new", "reveal": "always" }
+    },
+    {
+      "label": "replays",
+      "type": "shell",
+      "command": "bash",
+      "args": ["-ic", "source .venv/bin/activate && exec bash"],
+      "presentation": { "panel": "new", "reveal": "always" }
+    }
+  ]
+}

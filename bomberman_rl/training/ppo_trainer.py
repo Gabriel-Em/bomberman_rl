@@ -22,22 +22,19 @@ import torch.nn as nn
 import torch.optim as optim
 
 from bomberman_rl.engine.config import (
-    GRID_SIZE,
     MAX_TICKS,
     MoveAction,
     BombAction,
-    TileType,
-    PowerUpType,
 )
-from bomberman_rl.engine.env import BombermanEnv
-from bomberman_rl.rl.observation import ObservationBuilder, flip_action_to_world, SPATIAL_CHANNELS, SCALAR_DIM
-from bomberman_rl.rl.rewards import DEFAULT_GAMMA, RewardTracker
-from bomberman_rl.rl.action_filter import SafetyActionFilter
+from bomberman_rl.rl.observation import SPATIAL_CHANNELS, SCALAR_DIM
+from bomberman_rl.rl.rewards import DEFAULT_GAMMA
 from bomberman_rl.replays.recorder import ReplayRecorder, ReplayEpisode, cleanup_replays
 from bomberman_rl.training.network import ActorCriticNetwork
 from bomberman_rl.training.diagnostics import BehaviorDiagnostics, compute_interest_score
 from bomberman_rl.training.vec_env import (
+    DECISION_INTERVAL_TICKS,
     DEFAULT_OPPONENT_MIX,
+    BombermanMatchEnv,
     SyncVectorEnv,
     AsyncVectorEnv,
     HeuristicOpponent,
@@ -46,11 +43,11 @@ from bomberman_rl.training.archive import clean_training_data
 
 
 ESCAPE_GUIDANCE_INITIAL_PROB: float = 0.5
-ESCAPE_GUIDANCE_ANNEAL_GENERATIONS: int = 200
+ESCAPE_GUIDANCE_ANNEAL_GENERATIONS: int = 100
 
 
 def escape_guidance_prob_for_generation(generation: int) -> float:
-    """Linearly anneal escape-guidance masking from 0.5 at gen 0 to 0.0 at gen 200."""
+    """Linearly anneal escape-guidance masking from 0.5 at gen 0 to 0.0 at gen 100."""
     progress = min(1.0, max(0.0, generation / ESCAPE_GUIDANCE_ANNEAL_GENERATIONS))
     return ESCAPE_GUIDANCE_INITIAL_PROB * (1.0 - progress)
 
@@ -98,8 +95,7 @@ class PPOTrainer:
         gae_lambda: float = 0.95,
         clip_ratio: float = 0.2,
         value_loss_coef: float = 0.5,
-        entropy_coef: float = 0.05,
-        entropy_coef_move: float = 0.01,
+        entropy_coef_move: float = 0.002,
         entropy_coef_bomb: float = 0.01,
         max_grad_norm: float = 0.5,
         num_epochs: int = 4,
@@ -115,6 +111,7 @@ class PPOTrainer:
         show_telemetry: bool = False,
         max_episode_ticks: int = MAX_TICKS,
         opponent_mix: tuple[float, float, float] = DEFAULT_OPPONENT_MIX,
+        decision_interval: int = DECISION_INTERVAL_TICKS,
     ) -> None:
         self.device = torch.device(device)
         self.num_envs = num_envs
@@ -123,10 +120,12 @@ class PPOTrainer:
         self.start_generation = start_generation
         self.learning_rate = learning_rate
         self.gamma = gamma
+        self.decision_interval = decision_interval
+        # Discount per decision step: one decision spans decision_interval ticks of per-tick gamma
+        self.decision_gamma = gamma ** decision_interval
         self.gae_lambda = gae_lambda
         self.clip_ratio = clip_ratio
         self.value_loss_coef = value_loss_coef
-        self.entropy_coef = entropy_coef
         self.entropy_coef_move = entropy_coef_move
         self.entropy_coef_bomb = entropy_coef_bomb
         self.max_grad_norm = max_grad_norm
@@ -229,6 +228,7 @@ class PPOTrainer:
             max_episode_ticks=self.max_episode_ticks,
             gamma=self.gamma,
             opponent_mix=self.opponent_mix,
+            decision_interval=self.decision_interval,
         )
 
     def toggle_telemetry(self, show: bool | None = None) -> bool:
@@ -327,31 +327,23 @@ class PPOTrainer:
             },
         )
 
-        env = BombermanEnv(seed=self.seed + generation * 1000 + 7)
-        obs_builder = ObservationBuilder()
-        reward_tracker = RewardTracker(gamma=self.gamma)
-        action_filter = SafetyActionFilter(
-            enabled=True, escape_guidance_prob=0.0, rng=np.random.default_rng(self.seed + generation)
+        showcase_seed = self.seed + generation * 1000 + 7
+        env = BombermanMatchEnv(
+            seed=showcase_seed,
+            escape_guidance_prob=0.0,
+            opponent_mix=(1.0, 0.0, 0.0),
+            gamma=self.gamma,
+            decision_interval=self.decision_interval,
         )
+        obs_0, mask_0, obs_1, mask_1, _ = env.reset(seed=showcase_seed)
 
-        obs_builder.build_both(env.state)
-        reward_tracker.reset(env.state)
-
+        max_ticks = 1000
         done = False
-        step_count = 0
-        max_steps = 1000
-        bricks_destroyed = 0
-        powerups_collected = 0
-        kicks_executed = 0
+        info: dict[str, Any] = {}
 
         self.policy.eval()
 
-        while not done and step_count < max_steps:
-            step_count += 1
-            obs_0, obs_1 = obs_builder.build_both(env.state, copy=True)
-            mask_0 = action_filter.get_action_mask(env.state, 0, ego_perspective=True)
-            mask_1 = action_filter.get_action_mask(env.state, 1, ego_perspective=True)
-
+        while not done and env.env.state.tick < max_ticks:
             with torch.no_grad():
                 act_0, _, v_0, probs_0 = self.policy.get_action(
                     obs_0["spatial"], obs_0["scalars"], mask_0["move_mask"], mask_0["bomb_mask"]
@@ -363,57 +355,43 @@ class PPOTrainer:
             p0_act = (int(act_0[0, 0].item()), int(act_0[0, 1].item()))
             p1_act = (int(act_1[0, 0].item()), int(act_1[0, 1].item()))
 
-            w_act_0 = flip_action_to_world(p0_act, 0)
-            w_act_1 = flip_action_to_world(p1_act, 1)
-
-            # Record pre-step frame
             p0_p = np.concatenate([probs_0["move"][0].cpu().numpy(), probs_0["bomb"][0].cpu().numpy()])
             p1_p = np.concatenate([probs_1["move"][0].cpu().numpy(), probs_1["bomb"][0].cpu().numpy()])
+            val_0 = float(v_0[0].item())
+            val_1 = float(v_1[0].item())
 
-            state_before = env.state.clone()
-            _, _, term, trunc, _ = env.step([w_act_0, w_act_1])
-            step_rews, step_tel = reward_tracker.step(state_before, [w_act_0, w_act_1], env.state, term, trunc)
-
-            new_b = int(np.count_nonzero((state_before.grid == TileType.BRICK) & (env.state.grid == TileType.EMPTY)))
-            bricks_destroyed += new_b
-
-            for p in env.state.players:
-                tr, tc = p.tile
-                if 0 <= tr < GRID_SIZE and 0 <= tc < GRID_SIZE:
-                    if state_before.powerups[tr, tc] != PowerUpType.NONE and env.state.powerups[tr, tc] == PowerUpType.NONE:
-                        powerups_collected += 1
-
-            if state_before.bombs or env.state.bombs:
-                old_bombs = {ob.id: ob for ob in state_before.bombs}
-                for b in env.state.bombs:
-                    old_b = old_bombs.get(b.id)
-                    if old_b is not None and (old_b.velocity_r == 0.0 and old_b.velocity_c == 0.0) and (b.velocity_r != 0.0 or b.velocity_c != 0.0):
-                        kicks_executed += 1
-
-            recorder.record_frame(
-                state=state_before,
-                actions=[p0_act, p1_act],
-                action_probs_p0=p0_p,
-                action_probs_p1=p1_p,
-                value_p0=float(v_0[0].item()),
-                value_p1=float(v_1[0].item()),
-                rewards_p0=step_tel["player_0"],
-                rewards_p1=step_tel["player_1"],
-            )
-
+            obs_0, _, term, trunc, info, mask_0, obs_1, mask_1 = env.step(p0_act, p1_act)
             done = term or trunc
 
-        if trunc:
-            recorder.metadata["end_reason"] = "time_limit"
-        elif env.state.players[0].alive != env.state.players[1].alive:
-            recorder.metadata["end_reason"] = "win_p0" if env.state.players[0].alive else "win_p1"
-        else:
+            # One frame per physics tick; the decision's probabilities and values repeat across its ticks
+            for frame_state, frame_actions, tel_0, tel_1 in info["frames"]:
+                recorder.record_frame(
+                    state=frame_state,
+                    actions=list(frame_actions),
+                    action_probs_p0=p0_p,
+                    action_probs_p1=p1_p,
+                    value_p0=val_0,
+                    value_p1=val_1,
+                    rewards_p0=tel_0,
+                    rewards_p1=tel_1,
+                )
+
+        # A finished match reports its statistics and final state; a match cut off by the tick cap is still running
+        stats = info["match_stats"] if done else env._match_stats
+        final_state = info["final_state"] if done else env.env.state
+        if done and stats.winner == 0:
+            recorder.metadata["end_reason"] = "win_p0"
+        elif done and stats.winner == 1:
+            recorder.metadata["end_reason"] = "win_p1"
+        elif done and not stats.timeout:
             recorder.metadata["end_reason"] = "double_ko"
-        recorder.metadata["max_episode_ticks"] = int(env.max_ticks)
+        else:
+            recorder.metadata["end_reason"] = "time_limit"
+        recorder.metadata["max_episode_ticks"] = int(env.max_episode_ticks)
 
         # Record final frame
         recorder.record_frame(
-            state=env.state,
+            state=final_state,
             actions=[(0, 0), (0, 0)],
             action_probs_p0=None,
             action_probs_p1=None,
@@ -424,10 +402,10 @@ class PPOTrainer:
         )
 
         score = compute_interest_score(
-            bricks_destroyed=bricks_destroyed,
-            powerups_collected=powerups_collected,
-            kicks_executed=kicks_executed,
-            match_duration_ticks=step_count,
+            bricks_destroyed=stats.bricks_destroyed,
+            powerups_collected=stats.powerups_collected,
+            kicks_executed=stats.kicks_executed,
+            match_duration_ticks=stats.ticks,
         )
         if save_path is None:
             filename = f"gen_{generation:04d}_score_{score:.1f}.npz"
@@ -593,7 +571,7 @@ class PPOTrainer:
             ) = self.vec_env.step(act_0_np, act_1_np)
 
             dones = terminateds | truncateds
-            # Artificial time-limit truncations are folded into the reward as gamma * V(final state),
+            # Artificial time-limit truncations are folded into the reward as gamma**elapsed_ticks * V(final state),
             # so every episode end is terminal for GAE.
             artificial_trunc = np.array([bool(info.get("truncated", False)) for info in step_infos], dtype=bool) & dones
             rewards_0 = np.asarray(rewards_0, dtype=np.float32).copy()
@@ -611,8 +589,10 @@ class PPOTrainer:
                 with torch.no_grad():
                     v0 = self.policy.get_value(_stack("final_obs_0", "spatial"), _stack("final_obs_0", "scalars")).cpu().numpy()
                     v1 = self.policy.get_value(_stack("final_obs_1", "spatial"), _stack("final_obs_1", "scalars")).cpu().numpy()
-                rewards_0[idx] += self.gamma * v0
-                rewards_1[idx] += self.gamma * v1
+                elapsed = np.array([step_infos[i]["elapsed_ticks"] for i in idx], dtype=np.float64)
+                bootstrap_discount = self.gamma ** elapsed
+                rewards_0[idx] += bootstrap_discount * v0
+                rewards_1[idx] += bootstrap_discount * v1
             truncated_t = torch.zeros(self.num_envs, dtype=torch.bool, device=self.device)
 
             for i in range(self.num_envs):
@@ -660,23 +640,17 @@ class PPOTrainer:
             v0_np = values_0.cpu().numpy()
 
             for i in range(self.num_envs):
-                st_before = step_infos[i].get("state_before")
-                if st_before is not None:
-                    act_0 = (int(act_0_np[i, 0]), int(act_0_np[i, 1]))
-                    act_1 = act_1_send[i]
-                    if act_1 == (-1, -1):
-                        env_act_1 = step_infos[i]["action_1"]
-                        act_1 = (int(env_act_1[0]), int(env_act_1[1]))
-
+                # One replay frame per physics tick; the decision's probabilities and values repeat across its ticks
+                for frame_state, frame_actions, tel_0, tel_1 in step_infos[i]["frames"]:
                     self._episode_trajectories[i].record_frame(
-                        state=st_before,
-                        actions=[act_0, act_1],
+                        state=frame_state,
+                        actions=list(frame_actions),
                         action_probs_p0={"move": p0_move_np[i], "bomb": p0_bomb_np[i]},
                         action_probs_p1=probs_1_list[i],
                         value_p0=float(v0_np[i]),
                         value_p1=float(values_1_list[i]),
-                        rewards_p0=step_infos[i].get("step_rewards_p0", rewards_0[i]),
-                        rewards_p1=step_infos[i].get("step_rewards_p1", step_infos[i].get("p1_reward", 0.0)),
+                        rewards_p0=tel_0,
+                        rewards_p1=tel_1,
                     )
 
                 if dones[i]:
@@ -759,7 +733,7 @@ class PPOTrainer:
             self.buf_dones,
             self.buf_truncated,
             last_value,
-            self.gamma,
+            self.decision_gamma,
             self.gae_lambda,
         )
 
@@ -810,10 +784,7 @@ class PPOTrainer:
                 actor_loss = -torch.min(surr1, surr2).mean()
 
                 critic_loss = 0.5 * ((new_values - b_returns[mb_idx]) ** 2).mean()
-                if hasattr(entropy, "weighted_loss"):
-                    entropy_loss = entropy.weighted_loss(self.entropy_coef_move, self.entropy_coef_bomb)
-                else:
-                    entropy_loss = -self.entropy_coef * entropy.mean()
+                entropy_loss = entropy.weighted_loss(self.entropy_coef_move, self.entropy_coef_bomb)
 
                 total_loss = actor_loss + self.value_loss_coef * critic_loss + entropy_loss
 
@@ -892,7 +863,8 @@ class PPOTrainer:
             print(
                 f" Kills {metrics['kill_rate']:.0%} | Suicides {metrics['suicide_rate_any']:.0%} | "
                 f"Timeouts {metrics['timeout_rate']:.0%} | "
-                f"Bricks/match {metrics['avg_bricks_destroyed']:.1f} | Len {metrics['avg_match_length']:.0f}"
+                f"Bricks/match {metrics['avg_bricks_destroyed']:.1f} | Len {metrics['avg_match_length']:.0f} | "
+                f"Escape {metrics['own_bomb_escape_rate']:.1%} | Reversal {metrics['move_reversal_rate']:.0%}"
             )
             if metrics.get("replay_path"):
                 print(f" Interest Replay Saved: {metrics['replay_path']} (Score: {metrics.get('highest_interest_score', 0.0):.1f})")
