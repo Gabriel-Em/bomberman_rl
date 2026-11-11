@@ -1252,3 +1252,307 @@ def test_layout_v2_preserves_unchanged_channels_against_golden() -> None:
     g_sc, f_sc = golden["scalars"], fresh["scalars"]
     np.testing.assert_array_equal(f_sc[:, :, 0:11], g_sc[:, :, 0:11], err_msg="scalars 0-10")
     np.testing.assert_array_equal(f_sc[:, :, 12:19], g_sc[:, :, 11:18], err_msg="scalars 12-18")
+
+
+# ==============================================================================
+# Commitment-safe pruning: timing primitives and fatal-action pruning
+# (pillars-only map, k = 8, base speed 2.5 = 8 ticks per tile; move order [NOOP, UP, DOWN, LEFT, RIGHT])
+# ==============================================================================
+
+K_TICKS = 8
+
+
+def _bomb(state: GameState, owner: int, tile: tuple[int, int], timer: int, radius: int = 1) -> None:
+    state.bombs.append(BombState(
+        id=state.next_bomb_id, owner_id=owner, r=tile[0] + 0.5, c=tile[1] + 0.5, timer=timer, blast_radius=radius))
+    state.next_bomb_id += 1
+
+
+def _place(state: GameState, pid: int, tile: tuple[int, int]) -> None:
+    state.players[pid].r, state.players[pid].c = tile[0] + 0.5, tile[1] + 0.5
+
+
+def _base_and_pruned(state: GameState, pid: int):
+    """Existing masks, plus the pruned masks, flags and the danger map used."""
+    from bomberman_rl.rl.action_filter import prune_committed_fatal_actions
+    danger = compute_danger_map(state)
+    base = SafetyActionFilter().get_action_mask(state, pid, ego_perspective=True, danger_map=danger)
+    pruned_masks, pruned, doomed = prune_committed_fatal_actions(state, pid, base, danger, K_TICKS)
+    return base, pruned_masks, pruned, doomed
+
+
+def _blocked_pocket_state(timer: int) -> GameState:
+    """Opponent bomb (2,4) r=4 burns row 2 and column 4; bricks seal the (2,0)-(2,1) pocket; (2,3) is a pocket."""
+    s = _pillars_only_state()
+    for t in ((1, 0), (3, 0), (3, 2)):
+        s.grid[t] = TileType.BRICK
+    _bomb(s, 1, (2, 4), timer, radius=4)
+    _place(s, 0, (2, 2))
+    return s
+
+
+def _engine_first_burn_ticks(state: GameState, steps: int = 80) -> np.ndarray:
+    """Step the engine with every player on NOOP; tick count at which each tile first burns (-1 = never)."""
+    s = state.clone()
+    first = np.full((GRID_SIZE, GRID_SIZE), -1, dtype=np.int64)
+    for n in range(1, steps + 1):
+        BombermanPhysics.step(s, [(0, 0), (0, 0)])
+        first[(s.flame_timer > 0) & (first < 0)] = n
+    return first
+
+
+@pytest.mark.parametrize("timer", [1, 2, 10, 59])
+def test_explosion_tick_matches_engine(timer: int) -> None:
+    """Contract: explosion_ticks_from_danger gives, per tile, the engine's tick count at which it first burns."""
+    from bomberman_rl.rl.action_filter import explosion_ticks_from_danger
+    s = _pillars_only_state()
+    _bomb(s, 0, (4, 4), timer)
+    ticks = explosion_ticks_from_danger(compute_danger_map(s))
+    engine = _engine_first_burn_ticks(s)
+    for tile in ((4, 4), (3, 4), (5, 4), (4, 3), (4, 5)):
+        assert engine[tile] == timer and ticks[tile] == timer
+    burns = engine >= 0
+    np.testing.assert_array_equal(ticks[burns], engine[burns])
+    assert (ticks[~burns] > 1000).all()
+
+
+def test_explosion_tick_follows_chains_and_burning_tiles() -> None:
+    """Contract: a chained bomb's tiles take the triggering bomb's tick; tiles already burning are 0."""
+    from bomberman_rl.rl.action_filter import explosion_ticks_from_danger
+    s = _pillars_only_state()
+    _bomb(s, 0, (4, 4), 10)
+    _bomb(s, 1, (4, 5), 50, radius=2)             # inside A's arm: detonates with A
+    ticks = explosion_ticks_from_danger(compute_danger_map(s))
+    engine = _engine_first_burn_ticks(s)
+    for tile in ((4, 7), (4, 6), (4, 5), (4, 3)):
+        assert engine[tile] == 10 and ticks[tile] == 10
+    burns = engine >= 0
+    np.testing.assert_array_equal(ticks[burns], engine[burns])
+    for _ in range(10):
+        BombermanPhysics.step(s, [(0, 0), (0, 0)])
+    assert (s.flame_timer > 0).any()
+    after = explosion_ticks_from_danger(compute_danger_map(s))
+    assert (after[s.flame_timer > 0] == 0).all()
+
+
+def test_reentry_into_an_arriving_blast_is_pruned() -> None:
+    """Contract: a move whose k ticks end inside a blast arriving during the decision is removed; the same
+    move is kept when the blast is far enough away."""
+    for timer, expected_left, expected_pruned in ((6, 0, True), (40, 1, False)):
+        s = _pillars_only_state()
+        _bomb(s, 1, (0, 0), timer)
+        _place(s, 0, (0, 2))
+        base, masks, pruned, doomed = _base_and_pruned(s, 0)
+        assert base["move_mask"].tolist() == [1, 0, 1, 1, 1]
+        assert masks["move_mask"].tolist() == [1, 0, 1, expected_left, 1]
+        assert pruned is expected_pruned and doomed is False
+
+
+def test_dawdling_on_a_blast_tile_is_pruned() -> None:
+    """Contract: holding a blast tile whose exit takes longer than the fuse allows is removed (only RIGHT survives)."""
+    for timer, expected in ((10, [0, 0, 0, 0, 1]), (40, [1, 0, 0, 0, 1])):
+        s = _pillars_only_state()
+        _bomb(s, 0, (0, 0), timer)
+        _place(s, 0, (0, 1))
+        base, masks, pruned, doomed = _base_and_pruned(s, 0)
+        assert base["move_mask"].tolist() == [1, 0, 0, 0, 1]
+        assert masks["move_mask"].tolist() == expected
+        assert doomed is False
+
+
+def test_dead_end_branch_is_pruned() -> None:
+    """Contract: a move that ends where no timed escape exists (a pocket) is removed, even if it is not yet lethal."""
+    for timer, expected in ((16, [1, 1, 0, 0, 0]), (40, [1, 1, 0, 1, 1])):
+        base, masks, pruned, doomed = _base_and_pruned(_blocked_pocket_state(timer), 0)
+        assert base["move_mask"].tolist() == [1, 1, 0, 1, 1]
+        assert masks["move_mask"].tolist() == expected
+        assert doomed is False
+
+
+def test_placing_inside_a_pending_blast_is_pruned() -> None:
+    """Contract: PLACE is removed when the hypothetical bomb, with the hold, leaves no timed escape; the existing
+    placement check accepts that same placement."""
+    for timer, expected in ((10, [1, 0]), (40, [1, 1])):
+        s = _pillars_only_state()
+        _bomb(s, 1, (0, 0), timer)                # P1's bomb: P0's bomb slot is free
+        _place(s, 0, (0, 1))
+        base, masks, _, _ = _base_and_pruned(s, 0)
+        assert base["bomb_mask"].tolist() == [1, 1]
+        if timer == 10:
+            assert is_bomb_placement_safe(s, 0) is True
+        assert masks["bomb_mask"].tolist() == expected
+
+
+def test_doomed_decision_leaves_the_masks_unchanged() -> None:
+    """Contract: when every legal action is fatal, the masks are returned unchanged and doomed (not pruned) is flagged."""
+    base, masks, pruned, doomed = _base_and_pruned(_blocked_pocket_state(2), 0)
+    assert doomed is True and pruned is False
+    assert masks["move_mask"].tolist() == base["move_mask"].tolist()
+    assert masks["bomb_mask"].tolist() == base["bomb_mask"].tolist()
+
+
+def test_pruning_never_mutates_its_input_masks() -> None:
+    """Contract: the masks passed in are not modified."""
+    s = _blocked_pocket_state(16)
+    from bomberman_rl.rl.action_filter import prune_committed_fatal_actions
+    danger = compute_danger_map(s)
+    base = SafetyActionFilter().get_action_mask(s, 0, ego_perspective=True, danger_map=danger)
+    snapshot = {k: v.copy() for k, v in base.items()}
+    out, pruned, _ = prune_committed_fatal_actions(s, 0, base, danger, K_TICKS)
+    assert pruned is True and out["move_mask"].tolist() != base["move_mask"].tolist()
+    for k, v in snapshot.items():
+        np.testing.assert_array_equal(base[k], v)
+
+
+def test_pruning_respects_the_player_one_ego_frame() -> None:
+    """Contract: for player 1 the masks are in the ego frame: world RIGHT is pruned, which is ego LEFT."""
+    s = _pillars_only_state()
+    _bomb(s, 0, (8, 8), 6)
+    _place(s, 1, (8, 6))
+    base, masks, pruned, _ = _base_and_pruned(s, 1)
+    assert base["move_mask"].tolist() == [1, 0, 1, 1, 1]
+    assert masks["move_mask"].tolist() == [1, 0, 1, 0, 1]
+    assert pruned is True
+
+
+def test_no_danger_in_reach_is_identity() -> None:
+    """Property: bombs farther than the decision's reach plus their radius from both players change nothing."""
+    from bomberman_rl.rl.action_filter import prune_committed_fatal_actions
+    rng = np.random.default_rng(0)
+    reach = int(np.ceil(K_TICKS * 2.5 * 0.05)) + 1
+    checked_bombs = 0
+    for seed in range(200):
+        s = GameState.create_initial(seed=seed)
+        for _ in range(int(rng.integers(0, 4))):
+            radius = int(rng.integers(1, 3))
+            empties = [(r, c) for r in range(GRID_SIZE) for c in range(GRID_SIZE)
+                       if s.grid[r, c] == TileType.EMPTY and not any(b.tile == (r, c) for b in s.bombs)
+                       and all(abs(r - p.tile[0]) + abs(c - p.tile[1]) > reach + radius for p in s.players)]
+            if empties:
+                _bomb(s, int(rng.integers(0, 2)), empties[int(rng.integers(0, len(empties)))],
+                      int(rng.integers(1, 61)), radius)
+                checked_bombs += 1
+        danger = compute_danger_map(s)
+        for pid in (0, 1):
+            base = SafetyActionFilter().get_action_mask(s, pid, ego_perspective=True, danger_map=danger)
+            out, pruned, doomed = prune_committed_fatal_actions(s, pid, base, danger, K_TICKS)
+            assert pruned is False and doomed is False
+            np.testing.assert_array_equal(out["move_mask"], base["move_mask"])
+            np.testing.assert_array_equal(out["bomb_mask"], base["bomb_mask"])
+    assert checked_bombs > 100
+
+
+def test_shielded_player_is_not_pruned() -> None:
+    """Contract: a player whose shield covers the whole decision keeps every action the existing masks allow."""
+    s = _pillars_only_state()
+    _bomb(s, 1, (0, 0), 6)
+    _place(s, 0, (0, 2))
+    s.players[0].shield_timer = 100
+    base, masks, pruned, doomed = _base_and_pruned(s, 0)
+    assert pruned is False and doomed is False
+    assert masks["move_mask"].tolist() == base["move_mask"].tolist() == [1, 1, 1, 1, 1]
+
+
+# ---- engine oracle -----------------------------------------------------------------------------
+
+def _oracle_tick(state: GameState, pid: int, move: int, bomb: int) -> None:
+    from bomberman_rl.rl.action_filter import move_enters_flame
+    if move != int(MoveAction.NOOP) and move_enters_flame(state, pid, move):
+        move = int(MoveAction.NOOP)
+    acts = [(0, 0), (0, 0)]
+    acts[pid] = (move, bomb)
+    BombermanPhysics.step(state, acts)
+
+
+def _oracle_survives(state: GameState, pid: int, memo: dict) -> bool:
+    """True if, from this decision boundary, some sequence of world-frame moves ends with the player alive on a
+    blast-free tile (no pending blast, no flame). The opponent never acts; the player never places."""
+    p = state.players[pid]
+    if not p.alive:
+        return False
+    r, c = p.tile
+    if compute_danger_map(state)[r, c] == 0.0:
+        return True
+    key = (round(p.r, 3), round(p.c, 3), state.tick)
+    if key in memo:
+        return memo[key]
+    result = False
+    for move in range(5):
+        nxt = state.clone()
+        for _ in range(K_TICKS):
+            _oracle_tick(nxt, pid, move, 0)
+        if _oracle_survives(nxt, pid, memo):
+            result = True
+            break
+    memo[key] = result
+    return result
+
+
+def _oracle_action_survives(state: GameState, pid: int, world_move: int, place: bool) -> bool:
+    nxt = state.clone()
+    for j in range(K_TICKS):
+        _oracle_tick(nxt, pid, int(MoveAction.NOOP) if place else world_move, int(place and j == 0))
+    return _oracle_survives(nxt, pid, {})
+
+
+def _decision_corpus(minimum: int) -> list[tuple[GameState, int]]:
+    """Decision states from seeded uniform-random play under the existing masks only, both seats, in which a tile
+    within reach of the seat has danger > 0."""
+    from bomberman_rl.training.vec_env import BombermanMatchEnv
+    reach = int(np.ceil(K_TICKS * 2.5 * 0.05)) + 1
+    rng = np.random.default_rng(1)
+    corpus: list[tuple[GameState, int]] = []
+    seed = 0
+    while len(corpus) < minimum:
+        env = BombermanMatchEnv(seed=seed, opponent_mix=(1.0, 0.0, 0.0), max_episode_ticks=1600)
+        env.reset(seed=seed)
+        seed += 1
+        done = False
+        while not done and len(corpus) < minimum + 100:
+            st = env.env.state
+            danger = compute_danger_map(st)
+            acts = []
+            for pid in (0, 1):
+                p = st.players[pid]
+                base = env.action_filter.get_action_mask(st, pid, ego_perspective=True, danger_map=danger)
+                if p.alive and rng.random() < 0.5:
+                    pr, pc = p.tile
+                    r0, r1, c0, c1 = max(0, pr - reach), pr + reach + 1, max(0, pc - reach), pc + reach + 1
+                    window = danger[r0:r1, c0:c1] > 0
+                    rr, cc = np.nonzero(window)
+                    if np.any(np.abs(rr + r0 - pr) + np.abs(cc + c0 - pc) <= reach):
+                        corpus.append((st.clone(), pid))
+                bm = base["bomb_mask"].copy(); bm[1] &= base["move_mask"][0]
+                bomb = int(rng.random() < 0.5 and bm[1])
+                mm = np.array([True, False, False, False, False]) if bomb else base["move_mask"]
+                acts.append((int(rng.choice(np.flatnonzero(mm))), bomb))
+            _, _, term, trunc, _, _, _, _ = env.step(acts[0], acts[1])
+            done = term or trunc
+    return corpus
+
+
+def test_pruning_agrees_with_the_engine_oracle() -> None:
+    """Contract: against a deepcopy engine rollout with an inert opponent, the pruning removes at most 1% of the
+    legal actions that the oracle survives (over-prune) and keeps at most 1% that the oracle dies from (leak).
+    In a doomed decision every legal action counts as removed by the model."""
+    corpus = _decision_corpus(300)
+    assert len(corpus) >= 300
+    legal_total = over_prune = leak = oracle_fatal = 0
+    for state, pid in corpus:
+        base, masks, pruned, doomed = _base_and_pruned(state, pid)
+        world_of_ego = [flip_action_to_world((m, 0), pid)[0] for m in range(5)]
+        actions = [(m, False) for m in range(5) if base["move_mask"][m]]
+        if base["bomb_mask"][1] and base["move_mask"][0]:
+            actions.append((0, True))
+        for ego_move, place in actions:
+            model_fatal = doomed or not (masks["bomb_mask"][1] if place else masks["move_mask"][ego_move])
+            survives = _oracle_action_survives(state, pid, world_of_ego[ego_move], place)
+            legal_total += 1
+            oracle_fatal += int(not survives)
+            over_prune += int(model_fatal and survives)
+            leak += int((not model_fatal) and (not survives))
+    print(f"oracle corpus: {len(corpus)} states, {legal_total} legal actions, "
+          f"oracle-fatal={oracle_fatal}, over-prune={over_prune}, leak={leak}")
+    assert oracle_fatal >= 30
+    assert over_prune <= 0.01 * legal_total, (over_prune, legal_total)
+    assert leak <= 0.01 * legal_total, (leak, legal_total)

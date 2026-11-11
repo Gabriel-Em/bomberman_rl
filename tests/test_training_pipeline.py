@@ -2112,7 +2112,8 @@ def test_placement_hold_never_strands_the_placer(sampler_respects_coupling: bool
             for bomb in st.bombs:
                 if bomb.id not in before:
                     pl = st.players[bomb.owner_id]
-                    assert pl.alive and pl.tile == bomb.tile
+                    # The placer held position on its placement tile; the bomb may have been kicked away by the opponent.
+                    assert pl.alive and (pl.tile == bomb.tile or bomb.velocity_r != 0 or bomb.velocity_c != 0)
                     checked += 1
     assert checked >= 50
 
@@ -2136,7 +2137,7 @@ def test_evaluation_suicide_modes_are_conserved() -> None:
     from bomberman_rl.training.evaluation import evaluate_policy
     torch.manual_seed(0)
     r = evaluate_policy(ActorCriticNetwork(), "self", num_matches=6, seed=0, max_episode_ticks=800)
-    assert r["mean_bombs_placed"] > 0 and r["own_bomb_escape_rate"] < 1.0
+    assert r["mean_bombs_placed"] > 0 and r["own_bomb_escape_rate"] <= 1.0
     assert r["suicide_never_safe_per_bomb"] + r["suicide_reentry_per_bomb"] == pytest.approx(
         1.0 - r["own_bomb_escape_rate"], abs=1e-12)
 
@@ -2168,3 +2169,115 @@ def test_evaluate_cli_greedy_move_flag(tmp_path, capsys) -> None:
     with pytest.raises(SystemExit) as exc:
         evaluate.parse_args(["--greedy", "--greedy-move"])
     assert exc.value.code == 2
+
+
+# ---------------------------------------------------------------------------
+# Commitment-safe pruning in the environment and in evaluation
+# ---------------------------------------------------------------------------
+
+
+def _mirrored_blast_state() -> GameState:
+    """P0 at (0,2) and P1 at (8,6), each beside a corner bomb (timer 14, r=1) that the seat could re-enter."""
+    s = _pillars_only_state()
+    s.players[0].r, s.players[0].c = 0.5, 2.5
+    s.players[1].r, s.players[1].c = 8.5, 6.5
+    s.bombs.append(BombState(id=0, owner_id=1, r=0.5, c=0.5, timer=14, blast_radius=1))
+    s.bombs.append(BombState(id=1, owner_id=0, r=8.5, c=8.5, timer=14, blast_radius=1))
+    s.next_bomb_id = 2
+    return s
+
+
+def test_env_masks_are_pruned_for_policy_seats_only() -> None:
+    """Contract: after a decision the env returns pruned masks for every policy seat and unpruned masks for
+    the heuristic seat. After one 8-tick decision the timers read 6: P0 LEFT and, in ego frame, P1 LEFT
+    re-enter a blast."""
+    noop = (int(MoveAction.NOOP), int(BombAction.NOOP))
+    env = _env_with(_mirrored_blast_state())
+    _, _, _, _, _, m0, _, m1 = env.step(noop, noop)
+    assert m0["move_mask"].tolist() == [1, 0, 1, 0, 1]
+    assert m1["move_mask"].tolist() == [1, 0, 1, 0, 1]
+    assert env._match_stats.p0_pruned_decisions == 1 and env._match_stats.p1_pruned_decisions == 1
+
+    env = _env_with(_mirrored_blast_state())
+    env.opponent_type = "heuristic"
+    p1_decisions_before = env._match_stats.p1_decisions
+    _, _, _, _, _, m0, _, m1 = env.step(noop, (-1, -1))
+    assert m0["move_mask"].tolist() == [1, 0, 1, 0, 1]
+    base_1 = SafetyActionFilter().get_action_mask(env.env.state, 1, ego_perspective=True)
+    assert m1["move_mask"].tolist() == base_1["move_mask"].tolist()
+    assert env._match_stats.p1_pruned_decisions == 0 and env._match_stats.p1_decisions == p1_decisions_before
+    assert env._match_stats.p0_pruned_decisions == 1
+
+
+def test_pruned_play_has_no_suicides_against_an_inert_opponent() -> None:
+    """Property, seeded: P0 plays uniform-random legal actions under the returned masks (PLACE only where NOOP
+    is legal, move NOOP when placing) against an opponent that never acts. P0 never dies to its own bombs."""
+    rng = np.random.default_rng(0)
+    noop = (int(MoveAction.NOOP), int(BombAction.NOOP))
+    placements = matches = 0
+    seed = 0
+    while matches < 30 or placements < 150:
+        assert matches < 400, "150 placements not reached"
+        env = BombermanMatchEnv(seed=seed, opponent_mix=(1.0, 0.0, 0.0), max_episode_ticks=800)
+        _, k0, _, _, _ = env.reset(seed=seed)
+        seed += 1
+        done = False
+        while not done:
+            bm = k0["bomb_mask"].copy(); bm[1] &= k0["move_mask"][0]
+            bomb = int(rng.random() < 0.5 and bm[1])
+            mm = np.array([True, False, False, False, False]) if bomb else k0["move_mask"]
+            _, _, term, trunc, info, k0, _, _ = env.step((int(rng.choice(np.flatnonzero(mm))), bomb), noop)
+            done = term or trunc
+        stats = info["match_stats"]
+        assert not stats.p0_suicide, f"seed {seed - 1}"
+        placements += stats.p0_bombs_placed
+        matches += 1
+    assert placements >= 150
+
+
+def test_evaluation_reports_pruning_rates() -> None:
+    """Contract: evaluate_policy reports pruned_decision_rate and doomed_decision_rate in [0, 1], pooled over
+    policy seats; a random-init self-play evaluation prunes some decisions."""
+    from bomberman_rl.training.evaluation import evaluate_policy
+    torch.manual_seed(0)
+    r = evaluate_policy(ActorCriticNetwork(), "self", num_matches=6, seed=0, max_episode_ticks=800)
+    for key in ("pruned_decision_rate", "doomed_decision_rate"):
+        assert 0.0 <= r[key] <= 1.0
+    assert r["pruned_decision_rate"] > 0.0
+
+
+def test_pruning_counters_conserve() -> None:
+    """Invariant: per seat, pruned decisions equal the decisions whose returned masks differ from the existing
+    masks, every decision is counted once, and doomed decisions are a subset of the unpruned ones."""
+    rng = np.random.default_rng(0)
+    base_filter = SafetyActionFilter()
+    env = BombermanMatchEnv(seed=3, opponent_mix=(1.0, 0.0, 0.0), max_episode_ticks=1600)
+    _, k0, _, k1, _ = env.reset(seed=3)
+    steps = 0
+    differing = [0, 0]
+
+    def count(masks: tuple[dict, dict]) -> None:
+        for pid in (0, 1):
+            base = base_filter.get_action_mask(env.env.state, pid, ego_perspective=True)
+            differing[pid] += int(any((masks[pid][k] != base[k]).any() for k in ("move_mask", "bomb_mask")))
+
+    count((k0, k1))
+    done = False
+    while not done:
+        acts = []
+        for k in (k0, k1):
+            bm = k["bomb_mask"].copy(); bm[1] &= k["move_mask"][0]
+            bomb = int(rng.random() < 0.5 and bm[1])
+            mm = np.array([True, False, False, False, False]) if bomb else k["move_mask"]
+            acts.append((int(rng.choice(np.flatnonzero(mm))), bomb))
+        _, _, term, trunc, info, k0, _, k1 = env.step(acts[0], acts[1])
+        steps += 1
+        done = term or trunc
+        if not done:
+            count((k0, k1))
+    s = info["match_stats"]
+    assert s.p0_decisions == steps and s.p1_decisions == steps
+    assert s.p0_pruned_decisions == differing[0] and s.p1_pruned_decisions == differing[1]
+    assert s.p0_pruned_decisions + (steps - differing[0]) == s.p0_decisions
+    assert s.p0_doomed_decisions <= s.p0_decisions - s.p0_pruned_decisions
+    assert s.p1_doomed_decisions <= s.p1_decisions - s.p1_pruned_decisions

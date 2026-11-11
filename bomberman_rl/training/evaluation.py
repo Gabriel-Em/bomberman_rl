@@ -75,7 +75,9 @@ def evaluate_policy(
     bomb placed by whether the suicide victim had stood on a blast-free tile since its latest own
     placement ("reentry") or never had ("never_safe"); they sum to ``1 - own_bomb_escape_rate`` and are
     0.0 when no bomb was placed. In ``"self"`` mode ``p0_suicide_share`` is player 0's share of
-    all suicides (0.0 when there are none).
+    all suicides (0.0 when there are none). ``pruned_decision_rate`` is the share of policy-seat decisions
+    at which commitment-safe pruning removed at least one action, and ``doomed_decision_rate`` the share
+    at which every legal action was fatal and the masks were left unchanged (both 0.0 without decisions).
     """
     if num_matches <= 0:
         raise ValueError("num_matches must be positive")
@@ -180,6 +182,9 @@ def evaluate_policy(
         diagnostics.record_match(m)
     motor = diagnostics.compute_metrics(0)
     total_bombs = sum(m.p0_bombs_placed + m.p1_bombs_placed for m in stats)
+    decisions = sum(m.p0_decisions + m.p1_decisions for m in stats)
+    pruned = sum(m.p0_pruned_decisions + m.p1_pruned_decisions for m in stats)
+    doomed = sum(m.p0_doomed_decisions + m.p1_doomed_decisions for m in stats)
     out = {
         "p0_win": sum(1 for m in stats if m.winner == 0) / n,
         "p0_loss": sum(1 for m in stats if m.winner == 1) / n,
@@ -196,6 +201,8 @@ def evaluate_policy(
         "mean_bombs_placed": total_bombs / n,
         "suicide_never_safe_per_bomb": never_safe_suicides / total_bombs if total_bombs > 0 else 0.0,
         "suicide_reentry_per_bomb": reentry_suicides / total_bombs if total_bombs > 0 else 0.0,
+        "pruned_decision_rate": pruned / decisions if decisions > 0 else 0.0,
+        "doomed_decision_rate": doomed / decisions if decisions > 0 else 0.0,
     }
     if isinstance(opponent, str) and opponent == "self":
         p0_suicides = sum(1 for m in stats if m.p0_suicide)

@@ -37,6 +37,12 @@ class MatchStats:
     p0_reversals: int = 0
     p1_moves: int = 0
     p1_reversals: int = 0
+    p0_decisions: int = 0
+    p1_decisions: int = 0
+    p0_pruned_decisions: int = 0
+    p1_pruned_decisions: int = 0
+    p0_doomed_decisions: int = 0
+    p1_doomed_decisions: int = 0
 
     @property
     def powerups_collected(self) -> int:

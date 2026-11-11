@@ -31,7 +31,12 @@ from bomberman_rl.rl.observation import (
     flip_action_to_world,
 )
 from bomberman_rl.rl.rewards import DEFAULT_GAMMA, RewardTracker
-from bomberman_rl.rl.action_filter import SafetyActionFilter, is_bomb_placement_safe, move_enters_flame
+from bomberman_rl.rl.action_filter import (
+    SafetyActionFilter,
+    is_bomb_placement_safe,
+    move_enters_flame,
+    prune_committed_fatal_actions,
+)
 from bomberman_rl.training.diagnostics import MatchStats
 
 
@@ -280,8 +285,7 @@ class BombermanMatchEnv:
 
         danger = compute_danger_map(self.env.state, out=self._danger)
         obs_0, obs_1 = self.obs_builder.build_both(self.env.state, copy=False, danger_map=danger)
-        mask_0 = self.action_filter.get_action_mask(self.env.state, 0, ego_perspective=True, danger_map=danger)
-        mask_1 = self.action_filter.get_action_mask(self.env.state, 1, ego_perspective=True, danger_map=danger)
+        mask_0, mask_1 = self._decision_masks(danger)
 
         info = {
             "opponent_type": self.opponent_type,
@@ -289,6 +293,40 @@ class BombermanMatchEnv:
             "tick": self.env.state.tick,
         }
         return obs_0, mask_0, obs_1, mask_1, info
+
+    def _decision_masks(self, danger: np.ndarray) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+        """Action masks for the next decision of both seats.
+
+        Every policy-controlled seat gets the existing masks with the actions that are fatal once
+        committed for a whole decision removed (``prune_committed_fatal_actions``); the heuristic seat
+        gets the existing masks. The seat decision, pruned-decision and doomed-decision counters of the
+        current match are updated.
+        """
+        state = self.env.state
+        stats = self._match_stats
+        masks: list[dict[str, np.ndarray]] = []
+        rows = None
+        for seat in (0, 1):
+            base = self.action_filter.get_action_mask(state, seat, ego_perspective=True, danger_map=danger)
+            if seat == 1 and self.opponent_type == "heuristic":
+                masks.append(base)
+                continue
+            if rows is None and (state.bombs or (state.flame_timer > 0).any()):
+                from bomberman_rl.rl.action_filter import explosion_ticks_from_danger
+                rows = explosion_ticks_from_danger(danger).tolist()
+            pruned_masks, pruned, doomed = prune_committed_fatal_actions(
+                state, seat, base, danger, self.decision_interval, ego_perspective=True, rows=rows
+            )
+            if seat == 0:
+                stats.p0_decisions += 1
+                stats.p0_pruned_decisions += int(pruned)
+                stats.p0_doomed_decisions += int(doomed)
+            else:
+                stats.p1_decisions += 1
+                stats.p1_pruned_decisions += int(pruned)
+                stats.p1_doomed_decisions += int(doomed)
+            masks.append(pruned_masks)
+        return masks[0], masks[1]
 
     def _heuristic_ego_action(self) -> tuple[int, int]:
         move, bomb = self.heuristic.act(self.env.state, 1)
@@ -525,8 +563,7 @@ class BombermanMatchEnv:
 
         danger = compute_danger_map(self.env.state, out=self._danger)
         obs_0, obs_1 = self.obs_builder.build_both(self.env.state, copy=False, danger_map=danger)
-        mask_0 = self.action_filter.get_action_mask(self.env.state, 0, ego_perspective=True, danger_map=danger)
-        mask_1 = self.action_filter.get_action_mask(self.env.state, 1, ego_perspective=True, danger_map=danger)
+        mask_0, mask_1 = self._decision_masks(danger)
 
         info = {
             "opponent_type": self.opponent_type,
