@@ -39,6 +39,7 @@ from bomberman_rl.rl.action_filter import (
     prune_committed_fatal_actions,
 )
 from bomberman_rl.rl.lookahead import inert_opponent_survives
+from bomberman_rl.rl.threats import placement_dooms
 from bomberman_rl.training.diagnostics import MatchStats
 
 
@@ -246,6 +247,7 @@ class BombermanMatchEnv:
         self.audit_deaths = bool(audit_deaths)
         self._audit_decision: list[tuple[GameState, int, bool] | None] = [None, None]
         self._doomed = [False, False]
+        self._critic_bits = np.zeros((2, 4), dtype=np.float32)
 
     def set_escape_guidance(self, prob: float) -> None:
         """Set the probability that threat-escape movement masking is applied on a given tick."""
@@ -299,6 +301,8 @@ class BombermanMatchEnv:
         danger = compute_danger_map(self.env.state, out=self._danger)
         obs_0, obs_1 = self.obs_builder.build_both(self.env.state, copy=False, danger_map=danger)
         mask_0, mask_1 = self._decision_masks(danger)
+        obs_0["critic"] = self._critic_bits[0].copy()
+        obs_1["critic"] = self._critic_bits[1].copy()
 
         info = {
             "opponent_type": self.opponent_type,
@@ -306,6 +310,39 @@ class BombermanMatchEnv:
             "tick": self.env.state.tick,
         }
         return obs_0, mask_0, obs_1, mask_1, info
+
+    def _compute_critic_bits_only(self, state: GameState, danger: np.ndarray) -> np.ndarray:
+        """Compute the (2, 4) ego-frame critic bits without modifying match statistics."""
+        rows = None
+        doomed = [False, False]
+        masks: list[dict[str, np.ndarray]] = []
+        for seat in (0, 1):
+            base = self.action_filter.get_action_mask(state, seat, ego_perspective=True, danger_map=danger)
+            if rows is None and (state.bombs or (state.flame_timer > 0).any()):
+                rows = commitment_rows(state, danger)
+            pruned_masks, _, seat_doom = prune_committed_fatal_actions(
+                state, seat, base, danger, self.decision_interval, ego_perspective=True, rows=rows
+            )
+            doomed[seat] = seat_doom
+            if seat == 1 and self.opponent_type == "heuristic":
+                masks.append(base)
+            else:
+                masks.append(pruned_masks)
+
+        kill_op = [False, False]
+        both_alive = state.players[0].alive and state.players[1].alive
+        for seat in (0, 1):
+            opp = 1 - seat
+            if both_alive and not doomed[opp]:
+                kill_op[seat] = placement_dooms(
+                    state, seat, self.action_filter, self.decision_interval, masks[seat],
+                    danger=danger, opp_is_doomed=False
+                )
+
+        return np.array([
+            [float(doomed[0]), float(doomed[1]), float(kill_op[0]), float(kill_op[1])],
+            [float(doomed[1]), float(doomed[0]), float(kill_op[1]), float(kill_op[0])],
+        ], dtype=np.float32)
 
     def _decision_masks(self, danger: np.ndarray) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
         """Action masks for the next decision of both seats.
@@ -321,25 +358,45 @@ class BombermanMatchEnv:
         rows = None
         for seat in (0, 1):
             base = self.action_filter.get_action_mask(state, seat, ego_perspective=True, danger_map=danger)
-            if seat == 1 and self.opponent_type == "heuristic":
-                masks.append(base)
-                self._doomed[1] = False
-                continue
             if rows is None and (state.bombs or (state.flame_timer > 0).any()):
                 rows = commitment_rows(state, danger)
             pruned_masks, pruned, doomed = prune_committed_fatal_actions(
                 state, seat, base, danger, self.decision_interval, ego_perspective=True, rows=rows
             )
             self._doomed[seat] = doomed
-            if seat == 0:
-                stats.p0_decisions += 1
-                stats.p0_pruned_decisions += int(pruned)
-                stats.p0_doomed_decisions += int(doomed)
+            if seat == 1 and self.opponent_type == "heuristic":
+                masks.append(base)
             else:
-                stats.p1_decisions += 1
-                stats.p1_pruned_decisions += int(pruned)
-                stats.p1_doomed_decisions += int(doomed)
-            masks.append(pruned_masks)
+                if seat == 0:
+                    stats.p0_decisions += 1
+                    stats.p0_pruned_decisions += int(pruned)
+                    stats.p0_doomed_decisions += int(doomed)
+                else:
+                    stats.p1_decisions += 1
+                    stats.p1_pruned_decisions += int(pruned)
+                    stats.p1_doomed_decisions += int(doomed)
+                masks.append(pruned_masks)
+
+        kill_op = [False, False]
+        both_alive = state.players[0].alive and state.players[1].alive
+        for seat in (0, 1):
+            opp = 1 - seat
+            if both_alive and not self._doomed[opp]:
+                if masks[seat]["bomb_mask"][int(BombAction.PLACE_BOMB)] > 0:
+                    kill_op[seat] = placement_dooms(
+                        state, seat, self.action_filter, self.decision_interval, masks[seat],
+                        danger=danger, opp_is_doomed=False
+                    )
+
+        self._critic_bits[0, 0] = float(self._doomed[0])
+        self._critic_bits[0, 1] = float(self._doomed[1])
+        self._critic_bits[0, 2] = float(kill_op[0])
+        self._critic_bits[0, 3] = float(kill_op[1])
+        self._critic_bits[1, 0] = float(self._doomed[1])
+        self._critic_bits[1, 1] = float(self._doomed[0])
+        self._critic_bits[1, 2] = float(kill_op[1])
+        self._critic_bits[1, 3] = float(kill_op[0])
+
         return masks[0], masks[1]
 
     def _save_audit_decision(self, seat: int, world_move: int, place: bool) -> None:
@@ -597,6 +654,10 @@ class BombermanMatchEnv:
 
             if bool(env_info.get("truncated", False)):
                 final_0, final_1 = self.obs_builder.build_both(self.env.state, copy=True)
+                final_danger = compute_danger_map(self.env.state)
+                final_bits = self._compute_critic_bits_only(self.env.state, final_danger)
+                final_0["critic"] = final_bits[0]
+                final_1["critic"] = final_bits[1]
 
             # Auto-reset environment for the next match
             self.env.reset()
@@ -609,6 +670,8 @@ class BombermanMatchEnv:
         danger = compute_danger_map(self.env.state, out=self._danger)
         obs_0, obs_1 = self.obs_builder.build_both(self.env.state, copy=False, danger_map=danger)
         mask_0, mask_1 = self._decision_masks(danger)
+        obs_0["critic"] = self._critic_bits[0].copy()
+        obs_1["critic"] = self._critic_bits[1].copy()
 
         info = {
             "opponent_type": self.opponent_type,
@@ -679,9 +742,9 @@ class SyncVectorEnv:
         dict[str, np.ndarray],
         list[dict[str, Any]],
     ]:
-        obs_p0_spatial, obs_p0_scalars = [], []
+        obs_p0_spatial, obs_p0_scalars, obs_p0_critic = [], [], []
         masks_p0_move, masks_p0_bomb = [], []
-        obs_p1_spatial, obs_p1_scalars = [], []
+        obs_p1_spatial, obs_p1_scalars, obs_p1_critic = [], [], []
         masks_p1_move, masks_p1_bomb = [], []
         infos = []
 
@@ -690,11 +753,13 @@ class SyncVectorEnv:
             o0, m0, o1, m1, info = env.reset(seed=s, past_checkpoint_paths=past_checkpoint_paths)
             obs_p0_spatial.append(o0["spatial"])
             obs_p0_scalars.append(o0["scalars"])
+            obs_p0_critic.append(o0["critic"])
             masks_p0_move.append(m0["move_mask"])
             masks_p0_bomb.append(m0["bomb_mask"])
 
             obs_p1_spatial.append(o1["spatial"])
             obs_p1_scalars.append(o1["scalars"])
+            obs_p1_critic.append(o1["critic"])
             masks_p1_move.append(m1["move_mask"])
             masks_p1_bomb.append(m1["bomb_mask"])
             infos.append(info)
@@ -702,6 +767,7 @@ class SyncVectorEnv:
         obs_0 = {
             "spatial": np.stack(obs_p0_spatial, axis=0),
             "scalars": np.stack(obs_p0_scalars, axis=0),
+            "critic": np.stack(obs_p0_critic, axis=0),
         }
         mask_0 = {
             "move_mask": np.stack(masks_p0_move, axis=0),
@@ -710,6 +776,7 @@ class SyncVectorEnv:
         obs_1 = {
             "spatial": np.stack(obs_p1_spatial, axis=0),
             "scalars": np.stack(obs_p1_scalars, axis=0),
+            "critic": np.stack(obs_p1_critic, axis=0),
         }
         mask_1 = {
             "move_mask": np.stack(masks_p1_move, axis=0),
@@ -731,9 +798,9 @@ class SyncVectorEnv:
         dict[str, np.ndarray],
         dict[str, np.ndarray],
     ]:
-        obs_p0_spatial, obs_p0_scalars = [], []
+        obs_p0_spatial, obs_p0_scalars, obs_p0_critic = [], [], []
         masks_p0_move, masks_p0_bomb = [], []
-        obs_p1_spatial, obs_p1_scalars = [], []
+        obs_p1_spatial, obs_p1_scalars, obs_p1_critic = [], [], []
         masks_p1_move, masks_p1_bomb = [], []
         rewards = []
         terminateds = []
@@ -747,11 +814,13 @@ class SyncVectorEnv:
 
             obs_p0_spatial.append(o0["spatial"])
             obs_p0_scalars.append(o0["scalars"])
+            obs_p0_critic.append(o0["critic"])
             masks_p0_move.append(m0["move_mask"])
             masks_p0_bomb.append(m0["bomb_mask"])
 
             obs_p1_spatial.append(o1["spatial"])
             obs_p1_scalars.append(o1["scalars"])
+            obs_p1_critic.append(o1["critic"])
             masks_p1_move.append(m1["move_mask"])
             masks_p1_bomb.append(m1["bomb_mask"])
 
@@ -763,6 +832,7 @@ class SyncVectorEnv:
         obs_0 = {
             "spatial": np.stack(obs_p0_spatial, axis=0),
             "scalars": np.stack(obs_p0_scalars, axis=0),
+            "critic": np.stack(obs_p0_critic, axis=0),
         }
         mask_0 = {
             "move_mask": np.stack(masks_p0_move, axis=0),
@@ -771,6 +841,7 @@ class SyncVectorEnv:
         obs_1 = {
             "spatial": np.stack(obs_p1_spatial, axis=0),
             "scalars": np.stack(obs_p1_scalars, axis=0),
+            "critic": np.stack(obs_p1_critic, axis=0),
         }
         mask_1 = {
             "move_mask": np.stack(masks_p1_move, axis=0),
@@ -896,11 +967,13 @@ class AsyncVectorEnv:
         results = [pipe.recv() for pipe in self.pipes]
         obs_p0_spatial = [r[0]["spatial"] for r in results]
         obs_p0_scalars = [r[0]["scalars"] for r in results]
+        obs_p0_critic = [r[0]["critic"] for r in results]
         masks_p0_move = [r[1]["move_mask"] for r in results]
         masks_p0_bomb = [r[1]["bomb_mask"] for r in results]
 
         obs_p1_spatial = [r[2]["spatial"] for r in results]
         obs_p1_scalars = [r[2]["scalars"] for r in results]
+        obs_p1_critic = [r[2]["critic"] for r in results]
         masks_p1_move = [r[3]["move_mask"] for r in results]
         masks_p1_bomb = [r[3]["bomb_mask"] for r in results]
         infos = [r[4] for r in results]
@@ -908,6 +981,7 @@ class AsyncVectorEnv:
         obs_0 = {
             "spatial": np.stack(obs_p0_spatial, axis=0),
             "scalars": np.stack(obs_p0_scalars, axis=0),
+            "critic": np.stack(obs_p0_critic, axis=0),
         }
         mask_0 = {
             "move_mask": np.stack(masks_p0_move, axis=0),
@@ -916,6 +990,7 @@ class AsyncVectorEnv:
         obs_1 = {
             "spatial": np.stack(obs_p1_spatial, axis=0),
             "scalars": np.stack(obs_p1_scalars, axis=0),
+            "critic": np.stack(obs_p1_critic, axis=0),
         }
         mask_1 = {
             "move_mask": np.stack(masks_p1_move, axis=0),
@@ -946,6 +1021,7 @@ class AsyncVectorEnv:
 
         obs_p0_spatial = [r[0]["spatial"] for r in results]
         obs_p0_scalars = [r[0]["scalars"] for r in results]
+        obs_p0_critic = [r[0]["critic"] for r in results]
         rewards = [r[1] for r in results]
         terminateds = [r[2] for r in results]
         truncateds = [r[3] for r in results]
@@ -956,6 +1032,7 @@ class AsyncVectorEnv:
 
         obs_p1_spatial = [r[6]["spatial"] for r in results]
         obs_p1_scalars = [r[6]["scalars"] for r in results]
+        obs_p1_critic = [r[6]["critic"] for r in results]
 
         masks_p1_move = [r[7]["move_mask"] for r in results]
         masks_p1_bomb = [r[7]["bomb_mask"] for r in results]
@@ -963,6 +1040,7 @@ class AsyncVectorEnv:
         obs_0 = {
             "spatial": np.stack(obs_p0_spatial, axis=0),
             "scalars": np.stack(obs_p0_scalars, axis=0),
+            "critic": np.stack(obs_p0_critic, axis=0),
         }
         mask_0 = {
             "move_mask": np.stack(masks_p0_move, axis=0),
@@ -971,6 +1049,7 @@ class AsyncVectorEnv:
         obs_1 = {
             "spatial": np.stack(obs_p1_spatial, axis=0),
             "scalars": np.stack(obs_p1_scalars, axis=0),
+            "critic": np.stack(obs_p1_critic, axis=0),
         }
         mask_1 = {
             "move_mask": np.stack(masks_p1_move, axis=0),

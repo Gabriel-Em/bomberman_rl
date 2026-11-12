@@ -14,6 +14,8 @@ from torch.distributions import Categorical
 
 from bomberman_rl.rl.observation import SPATIAL_CHANNELS, SCALAR_DIM
 
+CRITIC_PRIVILEGED_DIM: int = 4
+
 # Action indices of the two heads.
 MOVE_NOOP = 0
 BOMB_NONE = 0
@@ -325,3 +327,162 @@ class ActorCriticNetwork(nn.Module):
 
         h = self.extract_features(spatial, scalars)
         return self.critic_head(h).squeeze(-1)
+
+
+class CriticNetwork(nn.Module):
+    """Residual CNN + Scalar MLP Fusion Critic Network with Privileged Inputs.
+
+    Processes SPATIAL_CHANNELS spatial features and (SCALAR_DIM + CRITIC_PRIVILEGED_DIM) scalar features
+    into a scalar state-value estimate V(s) = critic_head(h) + bit_head(critic_bits). ``bit_head`` is a
+    bias-free linear map from the privileged bits straight to the value, initialised to zero.
+    """
+
+    def __init__(
+        self,
+        spatial_channels: int = SPATIAL_CHANNELS,
+        scalar_dim: int = SCALAR_DIM + CRITIC_PRIVILEGED_DIM,
+        num_res_blocks: int = 2,
+        hidden_dim: int = 256,
+    ) -> None:
+        super().__init__()
+        self.spatial_channels = spatial_channels
+        self.scalar_dim = scalar_dim
+
+        # Spatial Trunk
+        self.conv_in = nn.Conv2d(spatial_channels, 64, kernel_size=3, padding=1)
+        self.res_blocks = nn.Sequential(*[ResidualBlock(64) for _ in range(num_res_blocks)])
+
+        # Spatial reduction via 1x1 conv to 16 channels
+        self.conv_1x1 = nn.Conv2d(64, 16, kernel_size=1)
+        self.spatial_flatten = nn.Flatten()
+        # 16 * 9 * 9 = 1296 features
+
+        # Scalar Trunk
+        self.scalar_mlp = nn.Sequential(
+            nn.Linear(scalar_dim, 64),
+            nn.ReLU(inplace=True),
+        )
+
+        # Fusion Core
+        self.fusion_fc1 = nn.Linear(1296 + 64, hidden_dim)
+        self.fusion_fc2 = nn.Linear(hidden_dim, hidden_dim)
+
+        # Head
+        self.critic_head = nn.Linear(hidden_dim, 1)
+
+        self._init_weights()
+
+        # Direct privileged-bit path to V, created after weight initialisation so it stays at zero
+        self.bit_head = nn.Linear(CRITIC_PRIVILEGED_DIM, 1, bias=False)
+        nn.init.zeros_(self.bit_head.weight)
+
+    def _init_weights(self) -> None:
+        for m in self.modules():
+            if isinstance(m, nn.Conv2d):
+                nn.init.kaiming_normal_(m.weight, mode="fan_out", nonlinearity="relu")
+                if m.bias is not None:
+                    nn.init.zeros_(m.bias)
+            elif isinstance(m, nn.Linear):
+                nn.init.orthogonal_(m.weight, gain=np.sqrt(2))
+                if m.bias is not None:
+                    nn.init.zeros_(m.bias)
+
+        nn.init.orthogonal_(self.critic_head.weight, gain=1.0)
+
+    def extract_features(
+        self, spatial: torch.Tensor, scalars: torch.Tensor, critic_bits: torch.Tensor
+    ) -> torch.Tensor:
+        """Fuse spatial convolutional representation and combined scalar embedding."""
+        x_spatial = F.relu(self.conv_in(spatial))
+        x_spatial = self.res_blocks(x_spatial)
+        x_spatial = F.relu(self.conv_1x1(x_spatial))
+        flat_spatial = self.spatial_flatten(x_spatial)
+
+        full_scalars = torch.cat([scalars, critic_bits], dim=-1)
+        flat_scalar = self.scalar_mlp(full_scalars)
+
+        fused = torch.cat([flat_spatial, flat_scalar], dim=-1)
+        h = F.relu(self.fusion_fc1(fused))
+        h = F.relu(self.fusion_fc2(h))
+        return h
+
+    def forward(
+        self,
+        spatial: torch.Tensor,
+        scalars: torch.Tensor,
+        critic_bits: torch.Tensor,
+    ) -> torch.Tensor:
+        """Compute state value V(s) = critic_head(h) + bit_head(critic_bits)."""
+        if (
+            type(spatial) is torch.Tensor
+            and spatial.dim() == 4
+            and type(scalars) is torch.Tensor
+            and scalars.dim() == 2
+            and type(critic_bits) is torch.Tensor
+            and critic_bits.dim() == 2
+        ):
+            device = self.critic_head.weight.device
+            if spatial.device != device or spatial.dtype != torch.float32:
+                spatial = spatial.to(device=device, dtype=torch.float32)
+            if scalars.device != device or scalars.dtype != torch.float32:
+                scalars = scalars.to(device=device, dtype=torch.float32)
+            if critic_bits.device != device or critic_bits.dtype != torch.float32:
+                critic_bits = critic_bits.to(device=device, dtype=torch.float32)
+            h = self.extract_features(spatial, scalars, critic_bits)
+            return self.critic_head(h).squeeze(-1) + self.bit_head(critic_bits).squeeze(-1)
+
+        device = self.critic_head.weight.device
+        if type(spatial) is not torch.Tensor or spatial.device != device or spatial.dtype != torch.float32:
+            spatial = torch.as_tensor(spatial, dtype=torch.float32, device=device)
+
+        if type(scalars) is not torch.Tensor or scalars.device != device or scalars.dtype != torch.float32:
+            scalars = torch.as_tensor(scalars, dtype=torch.float32, device=device)
+
+        if type(critic_bits) is not torch.Tensor or critic_bits.device != device or critic_bits.dtype != torch.float32:
+            critic_bits = torch.as_tensor(critic_bits, dtype=torch.float32, device=device)
+
+        if spatial.dim() == 3:
+            spatial = spatial.unsqueeze(0)
+        if scalars.dim() == 1:
+            scalars = scalars.unsqueeze(0)
+        if critic_bits.dim() == 1:
+            critic_bits = critic_bits.unsqueeze(0)
+
+        h = self.extract_features(spatial, scalars, critic_bits)
+        return self.critic_head(h).squeeze(-1) + self.bit_head(critic_bits).squeeze(-1)
+
+    def get_value(
+        self,
+        spatial: torch.Tensor,
+        scalars: torch.Tensor,
+        critic_bits: torch.Tensor,
+    ) -> torch.Tensor:
+        return self.forward(spatial, scalars, critic_bits)
+
+
+def critic_from_actor(actor: ActorCriticNetwork) -> CriticNetwork:
+    """Construct a CriticNetwork warm-started from an ActorCriticNetwork.
+
+    Copies every trunk tensor and critic_head from the actor. The 4 privileged input columns
+    of the critic's first scalar layer are set to zero, so for any privileged inputs,
+    the warm-started critic's V equals the actor's critic-head V. ``bit_head`` stays at zero.
+    """
+    device = next(actor.parameters()).device
+    critic = CriticNetwork(
+        spatial_channels=actor.spatial_channels,
+        scalar_dim=actor.scalar_dim + CRITIC_PRIVILEGED_DIM,
+    ).to(device)
+
+    critic.conv_in.load_state_dict(actor.conv_in.state_dict())
+    critic.res_blocks.load_state_dict(actor.res_blocks.state_dict())
+    critic.conv_1x1.load_state_dict(actor.conv_1x1.state_dict())
+    critic.fusion_fc1.load_state_dict(actor.fusion_fc1.state_dict())
+    critic.fusion_fc2.load_state_dict(actor.fusion_fc2.state_dict())
+    critic.critic_head.load_state_dict(actor.critic_head.state_dict())
+
+    with torch.no_grad():
+        critic.scalar_mlp[0].bias.copy_(actor.scalar_mlp[0].bias)
+        critic.scalar_mlp[0].weight[:, :actor.scalar_dim].copy_(actor.scalar_mlp[0].weight)
+        critic.scalar_mlp[0].weight[:, actor.scalar_dim:].zero_()
+
+    return critic

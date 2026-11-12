@@ -3,6 +3,9 @@
 from bomberman_rl.training.network import (
     ActorCriticNetwork,
     ResidualBlock,
+    CriticNetwork,
+    critic_from_actor,
+    CRITIC_PRIVILEGED_DIM,
 )
 from bomberman_rl.training.vec_env import (
     DECISION_INTERVAL_TICKS,
@@ -11,10 +14,12 @@ from bomberman_rl.training.vec_env import (
     BombermanMatchEnv,
     HeuristicOpponent,
 )
+from bomberman_rl.training.calibration import BitCalibration, episode_complete_mask
 from bomberman_rl.training.diagnostics import (
     BehaviorDiagnostics,
     MatchStats,
     compute_interest_score,
+    critic_health_metrics,
 )
 from bomberman_rl.training.ppo_trainer import (
     PPOTrainer,
@@ -26,6 +31,11 @@ __all__ = [
     "DECISION_INTERVAL_TICKS",
     "ActorCriticNetwork",
     "ResidualBlock",
+    "CriticNetwork",
+    "critic_from_actor",
+    "CRITIC_PRIVILEGED_DIM",
+    "BitCalibration",
+    "episode_complete_mask",
     "SyncVectorEnv",
     "AsyncVectorEnv",
     "BombermanMatchEnv",
@@ -33,6 +43,7 @@ __all__ = [
     "BehaviorDiagnostics",
     "MatchStats",
     "compute_interest_score",
+    "critic_health_metrics",
     "PPOTrainer",
     "escape_guidance_prob_for_generation",
     "archive_training_data",

@@ -108,6 +108,27 @@ def parse_args() -> argparse.Namespace:
         help="Random seed (default: 42)",
     )
     parser.add_argument(
+        "--critic-warmup-generations",
+        type=int,
+        default=0,
+        help="Number of critic-only generations that follow the calibration generations, "
+        "with the actor frozen (default: 0)",
+    )
+    parser.add_argument(
+        "--critic-calibration-generations",
+        type=int,
+        default=0,
+        help="Number of initial generations that freeze the actor and the critic while accumulating "
+        "the closed-form calibration of the critic's privileged-bit weights (default: 0)",
+    )
+    parser.add_argument(
+        "--critic-epochs",
+        type=int,
+        default=None,
+        help="PPO epochs per generation in which the critic is updated, between 1 and --num-epochs "
+        "(default: --num-epochs)",
+    )
+    parser.add_argument(
         "--show-telemetry",
         action="store_true",
         default=False,
@@ -180,6 +201,9 @@ def main() -> int:
         device=args.device,
         use_async=not args.sync,
         seed=args.seed,
+        critic_warmup_generations=args.critic_warmup_generations,
+        critic_calibration_generations=args.critic_calibration_generations,
+        critic_epochs=args.critic_epochs,
         show_telemetry=args.show_telemetry,
     )
 

@@ -263,3 +263,106 @@ class BehaviorDiagnostics:
             "=" * 72,
         ]
         return "\n".join(lines)
+
+
+def critic_health_metrics(
+    returns: np.ndarray | Any,
+    values: np.ndarray | Any,
+    dones: np.ndarray | Any,
+    decisive_terminals: np.ndarray | Any,
+    critic_bits: np.ndarray | Any,
+    learning_mask: np.ndarray | Any,
+    tail_min_samples: int = 20,
+    tail_steps: int = 8,
+) -> dict[str, Any]:
+    """Compute per-generation critic health metrics over learning samples."""
+    if hasattr(returns, "detach"):
+        returns = returns.detach().cpu().numpy()
+    else:
+        returns = np.asarray(returns)
+
+    if hasattr(values, "detach"):
+        values = values.detach().cpu().numpy()
+    else:
+        values = np.asarray(values)
+
+    if hasattr(dones, "detach"):
+        dones = dones.detach().cpu().numpy()
+    else:
+        dones = np.asarray(dones, dtype=bool)
+
+    if hasattr(decisive_terminals, "detach"):
+        decisive_terminals = decisive_terminals.detach().cpu().numpy()
+    else:
+        decisive_terminals = np.asarray(decisive_terminals, dtype=bool)
+
+    if hasattr(critic_bits, "detach"):
+        critic_bits = critic_bits.detach().cpu().numpy()
+    else:
+        critic_bits = np.asarray(critic_bits)
+
+    if hasattr(learning_mask, "detach"):
+        learning_mask = learning_mask.detach().cpu().numpy()
+    else:
+        learning_mask = np.asarray(learning_mask, dtype=bool)
+
+    terminal_events = int(np.count_nonzero(decisive_terminals & learning_mask))
+
+    r_learn = returns[learning_mask]
+    v_learn = values[learning_mask]
+    if len(r_learn) >= 2:
+        var_r = float(np.var(r_learn))
+        if var_r > 1e-8:
+            ev: float | None = float(1.0 - np.var(r_learn - v_learn) / var_r)
+        else:
+            ev = 0.0
+    else:
+        ev = None
+
+    T, S = returns.shape[:2]
+    tail_mask = np.zeros((T, S), dtype=bool)
+
+    for s in range(S):
+        for t in range(T):
+            if not learning_mask[t, s]:
+                continue
+            in_tail = False
+            for step_ahead in range(t, min(t + tail_steps, T)):
+                if dones[step_ahead, s]:
+                    if decisive_terminals[step_ahead, s]:
+                        in_tail = True
+                    break
+            tail_mask[t, s] = in_tail
+
+    tail_r = returns[tail_mask]
+    tail_v = values[tail_mask]
+    if len(tail_r) >= tail_min_samples:
+        var_tail_r = float(np.var(tail_r))
+        if var_tail_r > 1e-8:
+            ev_tail: float | None = float(1.0 - np.var(tail_r - tail_v) / var_tail_r)
+        else:
+            ev_tail = 0.0
+    else:
+        ev_tail = None
+
+    self_doomed = (critic_bits[..., 0] == 1.0) & learning_mask
+    opp_doomed = (critic_bits[..., 1] == 1.0) & learning_mask
+
+    if np.count_nonzero(self_doomed) > 0:
+        v_doomed_mean: float | None = float(np.mean(values[self_doomed]))
+    else:
+        v_doomed_mean = None
+
+    if np.count_nonzero(opp_doomed) > 0:
+        v_opp_doomed_mean: float | None = float(np.mean(values[opp_doomed]))
+    else:
+        v_opp_doomed_mean = None
+
+    return {
+        "terminal_events": terminal_events,
+        "explained_variance": ev,
+        "ev_decisive_tail": ev_tail,
+        "v_doomed_mean": v_doomed_mean,
+        "v_opp_doomed_mean": v_opp_doomed_mean,
+    }
+

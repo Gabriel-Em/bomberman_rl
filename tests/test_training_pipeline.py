@@ -155,8 +155,10 @@ def test_end_to_end_ppo_mini_update_and_replay_generation() -> None:
         assert not torch.isnan(trainer.policy.movement_head.weight.grad).any()
         assert trainer.policy.bomb_head.weight.grad is not None
         assert not torch.isnan(trainer.policy.bomb_head.weight.grad).any()
-        assert trainer.policy.critic_head.weight.grad is not None
-        assert not torch.isnan(trainer.policy.critic_head.weight.grad).any()
+        # Per Contract C1: policy critic_head receives no gradient; decoupled critic receives value gradients
+        assert trainer.policy.critic_head.weight.grad is None
+        assert trainer.critic.critic_head.weight.grad is not None
+        assert not torch.isnan(trainer.critic.critic_head.weight.grad).any()
 
         # 2. Verify replay files exist and are loadable
         replays = sorted(glob.glob(os.path.join(replays_dir, "*.npz")))
@@ -2507,3 +2509,677 @@ def test_audit_separates_filter_defects_from_forced_deaths() -> None:
     stats = info["match_stats"]
     assert stats.p0_died and not stats.p1_died
     assert stats.p0_unforced_death is False
+
+
+def test_critic_warm_start_matches_actor_values() -> None:
+    """Contract: critic_from_actor(actor) produces V identical to actor V on random observations with
+    arbitrary critic bits, and fails if bit weights are mutated."""
+    from bomberman_rl.training.network import ActorCriticNetwork, critic_from_actor, CRITIC_PRIVILEGED_DIM
+    torch.manual_seed(42)
+    actor = ActorCriticNetwork()
+    critic = critic_from_actor(actor)
+
+    spatial = torch.randn(64, SPATIAL_CHANNELS, 9, 9)
+    scalars = torch.randn(64, SCALAR_DIM)
+    critic_bits = torch.randint(0, 2, (64, CRITIC_PRIVILEGED_DIM), dtype=torch.float32)
+
+    with torch.no_grad():
+        v_actor = actor.get_value(spatial, scalars)
+        v_critic = critic(spatial, scalars, critic_bits)
+
+    torch.testing.assert_close(v_critic, v_actor, atol=1e-6, rtol=1e-6)
+
+    # Mutation test: non-zero bit column must fail
+    with torch.no_grad():
+        critic.scalar_mlp[0].weight[:, actor.scalar_dim].add_(1.0)
+        v_mutated = critic(spatial, scalars, critic_bits)
+    assert not torch.allclose(v_mutated, v_actor, atol=1e-6)
+
+
+def test_critic_warmup_freezes_the_actor(tmp_path: Path) -> None:
+    """Contract: during critic warmup generations, only the critic updates while actor weights and
+    optimizer moments remain bit-identical."""
+    from pathlib import Path
+    from bomberman_rl.training.ppo_trainer import PPOTrainer
+    ckpt_dir = str(tmp_path / "ckpts")
+    replays_dir = str(tmp_path / "replays")
+
+    trainer = PPOTrainer(
+        num_envs=2,
+        rollout_steps=16,
+        total_generations=2,
+        checkpoint_dir=ckpt_dir,
+        replays_dir=replays_dir,
+        critic_warmup_generations=1,
+        use_async=False,
+        seed=42,
+    )
+
+    actor_weights_before = {k: v.clone() for k, v in trainer.policy.state_dict().items()}
+    critic_weights_before = {k: v.clone() for k, v in trainer.critic.state_dict().items()}
+
+    trainer.train_generation(0)
+
+    for k, v in trainer.policy.state_dict().items():
+        assert torch.equal(v, actor_weights_before[k]), f"Actor weight {k} changed during warmup"
+
+    assert len(trainer.optimizer.state) == 0
+
+    critic_changed = any(not torch.equal(v, critic_weights_before[k]) for k, v in trainer.critic.state_dict().items())
+    assert critic_changed, "Critic should have updated during warmup"
+
+    trainer.train_generation(1)
+    actor_changed = any(not torch.equal(v, actor_weights_before[k]) for k, v in trainer.policy.state_dict().items())
+    assert actor_changed, "Actor should have updated after warmup"
+    trainer.close()
+
+
+def test_critic_checkpoint_round_trip(tmp_path: Path) -> None:
+    """Contract: save_checkpoint persists critic_gen_XXXX.pt and critic_latest.pt, and load_checkpoint
+    restores critic or warm-starts from actor if latest is missing."""
+    from pathlib import Path
+    from bomberman_rl.training.network import ActorCriticNetwork, critic_from_actor
+    from bomberman_rl.training.ppo_trainer import PPOTrainer
+
+    ckpt_dir = str(tmp_path / "ckpts")
+    replays_dir = str(tmp_path / "replays")
+
+    trainer = PPOTrainer(
+        num_envs=2,
+        rollout_steps=16,
+        total_generations=1,
+        checkpoint_dir=ckpt_dir,
+        replays_dir=replays_dir,
+        use_async=False,
+        seed=123,
+    )
+    trainer.train_generation(0)
+
+    actor_ckpt = os.path.join(ckpt_dir, "checkpoint_gen_0000.pt")
+    critic_ckpt = os.path.join(ckpt_dir, "critic_gen_0000.pt")
+    critic_latest = os.path.join(ckpt_dir, "critic_latest.pt")
+    assert os.path.isfile(actor_ckpt)
+    assert os.path.isfile(critic_ckpt)
+    assert os.path.isfile(critic_latest)
+
+    actor_model = ActorCriticNetwork()
+    actor_model.load_state_dict(torch.load(actor_ckpt, weights_only=True))
+
+    new_trainer = PPOTrainer(
+        num_envs=2,
+        rollout_steps=16,
+        checkpoint_dir=ckpt_dir,
+        replays_dir=replays_dir,
+        use_async=False,
+        seed=456,
+    )
+    next_gen = new_trainer.load_checkpoint(actor_ckpt)
+    assert next_gen == 1
+    for k, v in trainer.critic.state_dict().items():
+        assert torch.equal(v, new_trainer.critic.state_dict()[k])
+
+    os.remove(critic_latest)
+    trainer3 = PPOTrainer(
+        num_envs=2,
+        rollout_steps=16,
+        checkpoint_dir=ckpt_dir,
+        replays_dir=replays_dir,
+        use_async=False,
+        seed=789,
+    )
+    trainer3.load_checkpoint(actor_ckpt)
+    expected_warm = critic_from_actor(actor_model)
+    for k, v in expected_warm.state_dict().items():
+        assert torch.equal(v, trainer3.critic.state_dict()[k])
+
+    trainer.close()
+    new_trainer.close()
+    trainer3.close()
+
+
+def test_critic_health_metrics_hand_computed() -> None:
+    """Contract: critic_health_metrics computes explained variance, tail EV, doomed rollout V,
+    and decisive terminal count matching hand-computed literals."""
+    from bomberman_rl.training.diagnostics import critic_health_metrics
+
+    returns = np.array([
+        [1.0, 0.0],
+        [1.0, 0.0],
+        [1.0, 0.2],
+        [-0.5, 0.4],
+        [-0.8, 0.6],
+        [-1.0, 0.8],
+    ], dtype=np.float32)
+
+    values = np.array([
+        [0.8, 0.1],
+        [0.9, 0.0],
+        [1.0, 0.1],
+        [-0.3, 0.3],
+        [-0.7, 0.5],
+        [-0.9, 0.7],
+    ], dtype=np.float32)
+
+    dones = np.array([
+        [False, False],
+        [False, True],
+        [True, False],
+        [False, False],
+        [False, False],
+        [True, False],
+    ], dtype=bool)
+
+    decisive_terminals = np.array([
+        [False, False],
+        [False, False],
+        [True, False],
+        [False, False],
+        [False, False],
+        [True, False],
+    ], dtype=bool)
+
+    critic_bits = np.zeros((6, 2, 4), dtype=np.float32)
+    critic_bits[3, 0, 0] = 1.0
+    critic_bits[4, 0, 0] = 1.0
+    critic_bits[5, 0, 0] = 1.0
+    critic_bits[0, 1, 1] = 1.0
+
+    learning_mask = np.ones((6, 2), dtype=bool)
+
+    r_flat = returns.reshape(-1)
+    v_flat = values.reshape(-1)
+    expected_ev = float(1.0 - np.var(r_flat - v_flat) / np.var(r_flat))
+
+    r_tail = returns[:, 0]
+    v_tail = values[:, 0]
+    expected_tail_ev = float(1.0 - np.var(r_tail - v_tail) / np.var(r_tail))
+
+    m = critic_health_metrics(
+        returns=returns,
+        values=values,
+        dones=dones,
+        decisive_terminals=decisive_terminals,
+        critic_bits=critic_bits,
+        learning_mask=learning_mask,
+        tail_min_samples=6,
+    )
+
+    assert m["terminal_events"] == 2
+    assert abs(m["v_doomed_mean"] - (-1.9 / 3)) < 1e-6
+    assert abs(m["v_opp_doomed_mean"] - 0.1) < 1e-6
+    assert abs(m["explained_variance"] - expected_ev) < 1e-6
+    assert abs(m["ev_decisive_tail"] - expected_tail_ev) < 1e-6
+
+    # Edge case 1: tail_min_samples > 6 gives None
+    m_high_thresh = critic_health_metrics(
+        returns=returns,
+        values=values,
+        dones=dones,
+        decisive_terminals=decisive_terminals,
+        critic_bits=critic_bits,
+        learning_mask=learning_mask,
+        tail_min_samples=7,
+    )
+    assert m_high_thresh["ev_decisive_tail"] is None
+
+    # Edge case 2: no decisive terminals gives ev_decisive_tail None
+    m_no_term = critic_health_metrics(
+        returns=returns,
+        values=values,
+        dones=dones,
+        decisive_terminals=np.zeros_like(decisive_terminals),
+        critic_bits=critic_bits,
+        learning_mask=learning_mask,
+        tail_min_samples=1,
+    )
+    assert m_no_term["ev_decisive_tail"] is None
+    assert m_no_term["terminal_events"] == 0
+
+    # Edge case 3: no doomed samples gives v_doomed_mean None
+    m_no_doomed = critic_health_metrics(
+        returns=returns,
+        values=values,
+        dones=dones,
+        decisive_terminals=decisive_terminals,
+        critic_bits=np.zeros_like(critic_bits),
+        learning_mask=learning_mask,
+        tail_min_samples=6,
+    )
+    assert m_no_doomed["v_doomed_mean"] is None
+    assert m_no_doomed["v_opp_doomed_mean"] is None
+
+
+def test_generation_writes_metrics_jsonl(tmp_path: Path) -> None:
+    """Contract: train() writes one JSON line per generation to metrics.jsonl with all C7 keys having
+    finite or null values."""
+    import json
+    import math
+    from pathlib import Path
+    from bomberman_rl.training.ppo_trainer import PPOTrainer
+
+    ckpt_dir = str(tmp_path / "ckpts")
+    replays_dir = str(tmp_path / "replays")
+
+    trainer = PPOTrainer(
+        num_envs=2,
+        rollout_steps=16,
+        total_generations=2,
+        checkpoint_dir=ckpt_dir,
+        replays_dir=replays_dir,
+        use_async=False,
+        seed=10,
+    )
+    trainer.train(generations=2)
+    trainer.close()
+
+    metrics_file = os.path.join(ckpt_dir, "metrics.jsonl")
+    assert os.path.isfile(metrics_file)
+
+    with open(metrics_file, "r") as f:
+        lines = [line.strip() for line in f if line.strip()]
+
+    assert len(lines) == 2
+    c7_keys = {
+        "terminal_events",
+        "explained_variance",
+        "ev_decisive_tail",
+        "v_doomed_mean",
+        "v_opp_doomed_mean",
+        "approx_kl",
+        "clip_fraction",
+        "actor_updated",
+        "generation",
+        "seconds",
+    }
+
+    for idx, line in enumerate(lines):
+        data = json.loads(line)
+        for k in c7_keys:
+            assert k in data, f"Key {k} missing in metrics.jsonl line {idx}"
+            val = data[k]
+            if val is not None:
+                assert isinstance(val, (int, float, bool)), f"Key {k} value {val} not numeric/bool"
+                if isinstance(val, float):
+                    assert math.isfinite(val), f"Key {k} value {val} is not finite"
+
+
+def test_critic_learns_privileged_doom() -> None:
+    """Contract: CriticNetwork trained on synthetic targets learns doomed states rapidly with trainer
+    critic optimizer settings."""
+    from bomberman_rl.training.network import CriticNetwork, CRITIC_PRIVILEGED_DIM
+
+    torch.manual_seed(42)
+    np.random.seed(42)
+
+    n_samples = 512
+    spatial = torch.randn(n_samples, SPATIAL_CHANNELS, 9, 9)
+    scalars = torch.randn(n_samples, SCALAR_DIM)
+
+    self_doomed = (torch.rand(n_samples) < 0.1).float()
+    opp_doomed = (torch.rand(n_samples) < 0.1).float()
+    critic_bits = torch.zeros(n_samples, CRITIC_PRIVILEGED_DIM)
+    critic_bits[:, 0] = self_doomed
+    critic_bits[:, 1] = opp_doomed
+
+    targets = -0.9 * self_doomed + 0.9 * opp_doomed
+
+    critic = CriticNetwork()
+    optimizer = torch.optim.Adam(critic.parameters(), lr=3e-4, eps=1e-5)
+
+    for _ in range(300):
+        optimizer.zero_grad()
+        values = critic(spatial, scalars, critic_bits)
+        loss = 0.5 * torch.mean((values - targets) ** 2)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(critic.parameters(), 0.5)
+        optimizer.step()
+
+    with torch.no_grad():
+        final_values = critic(spatial, scalars, critic_bits)
+        v_self_doomed = final_values[self_doomed == 1.0].mean().item()
+        v_opp_doomed = final_values[opp_doomed == 1.0].mean().item()
+
+    assert v_self_doomed < -0.6, f"Expected V|self_doomed < -0.6, got {v_self_doomed:.3f}"
+    assert v_opp_doomed > 0.6, f"Expected V|opp_doomed > 0.6, got {v_opp_doomed:.3f}"
+
+
+def test_evaluation_reports_combat_keys() -> None:
+    """Contract: evaluate_policy returns all four C8 combat keys (mean_tile_distance, close_share,
+    kill_op_per_match, kill_op_taken) within valid bounds."""
+    from bomberman_rl.training.network import ActorCriticNetwork
+    from bomberman_rl.training.evaluation import evaluate_policy
+
+    policy = ActorCriticNetwork()
+    res = evaluate_policy(
+        policy=policy,
+        opponent="heuristic",
+        num_matches=4,
+        seed=42,
+        max_episode_ticks=800,
+    )
+
+    c8_keys = ["mean_tile_distance", "close_share", "kill_op_per_match", "kill_op_taken"]
+    for k in c8_keys:
+        assert k in res, f"Expected {k} in evaluation results"
+
+    assert 0.0 <= res["close_share"] <= 1.0
+    assert 0.0 <= res["kill_op_taken"] <= 1.0
+    assert 0.0 <= res["mean_tile_distance"] <= 16.0
+    assert res["kill_op_per_match"] >= 0.0
+
+
+
+def test_bit_head_zero_init_and_linear_term() -> None:
+    """Contract: CriticNetwork.bit_head is a bias-free Linear(4, 1) that starts at zero (so a warm-started
+    critic still equals the actor's V for any bits) and adds exactly bits @ weight to V; its gradient is
+    non-zero only in columns whose bit was set in the batch."""
+    from bomberman_rl.training.network import ActorCriticNetwork, critic_from_actor, CRITIC_PRIVILEGED_DIM
+
+    torch.manual_seed(7)
+    actor = ActorCriticNetwork()
+    critic = critic_from_actor(actor)
+
+    assert tuple(critic.bit_head.weight.shape) == (1, CRITIC_PRIVILEGED_DIM)
+    assert critic.bit_head.bias is None
+    assert torch.count_nonzero(critic.bit_head.weight) == 0
+
+    spatial = torch.randn(16, SPATIAL_CHANNELS, 9, 9)
+    scalars = torch.randn(16, SCALAR_DIM)
+    bits = torch.randint(0, 2, (16, CRITIC_PRIVILEGED_DIM), dtype=torch.float32)
+    with torch.no_grad():
+        torch.testing.assert_close(critic(spatial, scalars, bits), actor.get_value(spatial, scalars), atol=1e-6, rtol=0.0)
+
+    with torch.no_grad():
+        critic.scalar_mlp[0].weight[:, actor.scalar_dim:].zero_()
+        critic.bit_head.weight.copy_(torch.tensor([[-0.8, 0.7, 0.3, -0.2]]))
+        rows = torch.tensor([[0, 0, 0, 0], [1, 0, 0, 0], [1, 1, 0, 0], [0, 0, 1, 1]], dtype=torch.float32)
+        v = critic(spatial[:1].expand(4, -1, -1, -1), scalars[:1].expand(4, -1), rows)
+        diff = v - v[0]
+    torch.testing.assert_close(diff, torch.tensor([0.0, -0.8, -0.1, 0.1]), atol=1e-5, rtol=0.0)
+
+    critic.zero_grad()
+    batch_bits = torch.tensor([[1, 0, 0, 0], [1, 0, 1, 0], [0, 0, 1, 0]], dtype=torch.float32)
+    loss = ((critic(spatial[:3], scalars[:3], batch_bits) - 3.0) ** 2).mean()
+    loss.backward()
+    grad = critic.bit_head.weight.grad[0]
+    assert grad[0].item() != 0.0 and grad[2].item() != 0.0
+    assert grad[1].item() == 0.0 and grad[3].item() == 0.0
+
+
+def _calibration_samples(extra_noise_rows: bool):
+    """Four hand-solved samples (one per slot, each followed by a done) plus optional rows that must be ignored."""
+    from bomberman_rl.training.calibration import BitCalibration
+
+    bits4 = np.array([[1, 0, 0, 0], [1, 0, 0, 0], [0, 1, 0, 0], [1, 1, 0, 0]], dtype=np.float32)
+    resid4 = np.array([-0.9, -0.7, 0.6, -0.2], dtype=np.float64)
+    T, S = (2, 6) if extra_noise_rows else (1, 4)
+    bits = np.zeros((T, S, 4), dtype=np.float32)
+    values = np.zeros((T, S), dtype=np.float64)
+    returns = np.zeros((T, S), dtype=np.float64)
+    dones = np.zeros((T, S), dtype=bool)
+    learning = np.ones((T, S), dtype=bool)
+    bits[0, :4] = bits4
+    returns[0, :4] = resid4
+    dones[0, :4] = True
+    if extra_noise_rows:
+        # slot 4: done follows but the sample is not a learning sample; row t=1 of every slot has no later done
+        bits[0, 4] = [1, 1, 1, 1]
+        returns[0, 4] = 5.0
+        dones[0, 4] = True
+        learning[0, 4] = False
+        bits[1, :] = [1, 0, 0, 0]
+        returns[1, :] = 5.0
+    return BitCalibration(), returns, values, dones, bits, learning
+
+
+def test_solve_bit_weights_hand_solved() -> None:
+    """Contract: increment(ridge) is (A + ridge*I)^-1 y over episode-complete learning samples with at least one
+    bit set, with A = sum x x^T and y = sum x * (return - value); non-finite input raises and changes nothing."""
+    from bomberman_rl.training.calibration import BitCalibration
+
+    cal, returns, values, dones, bits, learning = _calibration_samples(extra_noise_rows=False)
+    cal.add(returns, values, dones, bits, learning)
+    np.testing.assert_allclose(cal.increment(ridge=1e-6), [-0.8, 0.6, 0.0, 0.0], atol=1e-4)
+
+    # Ignored rows: planted +5 residuals on non-learning samples and on samples with no later done
+    cal2, returns, values, dones, bits, learning = _calibration_samples(extra_noise_rows=True)
+    cal2.add(returns, values, dones, bits, learning)
+    np.testing.assert_allclose(cal2.increment(ridge=1e-6), [-0.8, 0.6, 0.0, 0.0], atol=1e-4)
+
+    # Single sample, ridge 1.0: (1 + 1)^-1 * -0.9
+    cal3 = BitCalibration()
+    cal3.add(
+        np.array([[-0.9]]), np.array([[0.0]]), np.array([[True]]),
+        np.array([[[1, 0, 0, 0]]], dtype=np.float32), np.array([[True]]),
+    )
+    np.testing.assert_allclose(cal3.increment(1.0), [-0.45, 0.0, 0.0, 0.0], atol=1e-12)
+
+    # No bit-set sample: zeros for any ridge
+    cal4 = BitCalibration()
+    cal4.add(
+        np.array([[2.0, 3.0]]), np.zeros((1, 2)), np.array([[True, True]]),
+        np.zeros((1, 2, 4), dtype=np.float32), np.ones((1, 2), dtype=bool),
+    )
+    for ridge in (0.0, 1.0, 100.0):
+        np.testing.assert_array_equal(cal4.increment(ridge), np.zeros(4))
+    np.testing.assert_array_equal(BitCalibration().increment(1.0), np.zeros(4))
+
+    # Non-finite input raises ValueError and leaves the accumulator unchanged
+    cal5, returns, values, dones, bits, learning = _calibration_samples(extra_noise_rows=False)
+    cal5.add(returns, values, dones, bits, learning)
+    before = cal5.increment(1e-6).copy()
+    bad_returns = returns.copy()
+    bad_returns[0, 0] = np.nan
+    with pytest.raises(ValueError):
+        cal5.add(bad_returns, values, dones, bits, learning)
+    bad_values = values.copy()
+    bad_values[0, 1] = np.inf
+    with pytest.raises(ValueError):
+        cal5.add(returns, bad_values, dones, bits, learning)
+    np.testing.assert_array_equal(cal5.increment(1e-6), before)
+    np.testing.assert_array_equal(cal5.counts, [3, 2, 0, 0])
+
+
+def test_episode_complete_mask_hand_built() -> None:
+    """Contract: mask[t, s] is True exactly when some done at t' >= t exists in slot s."""
+    from bomberman_rl.training.calibration import episode_complete_mask
+
+    dones = np.zeros((6, 2), dtype=bool)
+    dones[2, 0] = True
+    dones[5, 1] = True
+    expected = np.array([
+        [1, 1], [1, 1], [1, 1], [0, 1], [0, 1], [0, 1],
+    ], dtype=bool)
+    np.testing.assert_array_equal(episode_complete_mask(dones), expected)
+
+    np.testing.assert_array_equal(episode_complete_mask(np.array([[False]])), np.array([[False]]))
+    np.testing.assert_array_equal(episode_complete_mask(np.array([[True]])), np.array([[True]]))
+    np.testing.assert_array_equal(
+        episode_complete_mask(np.zeros((3, 1), dtype=bool)), np.zeros((3, 1), dtype=bool)
+    )
+    np.testing.assert_array_equal(
+        episode_complete_mask(np.ones((3, 1), dtype=bool)), np.ones((3, 1), dtype=bool)
+    )
+
+
+def test_calibration_recovers_planted_weights_and_is_idempotent() -> None:
+    """Contract: the solve recovers planted bit weights from noisy episode-complete residuals, ignores
+    trailing rows without a later done, and applying the increment to the values makes a second solve
+    on the same buffers return approximately zero."""
+    from bomberman_rl.training.calibration import BitCalibration
+
+    rng = np.random.default_rng(123)
+    T, S = 64, 16
+    planted = np.array([-0.8, 0.7, 0.3, -0.2])
+    values = rng.normal(0.0, 0.1, size=(T, S))
+    bits = (rng.random((T, S, 4)) < 0.05).astype(np.float32)
+    returns = values + bits @ planted + rng.normal(0.0, 0.05, size=(T, S))
+    dones = np.zeros((T, S), dtype=bool)
+    dones[15::20, :] = True            # dones at t = 15, 35, 55: rows 56..63 have no later done
+    returns[56:] += 5.0
+    learning = np.ones((T, S), dtype=bool)
+
+    ridge = 1e-3
+    cal = BitCalibration()
+    cal.add(returns, values, dones, bits, learning)
+    inc = cal.increment(ridge)
+    np.testing.assert_allclose(inc, planted, atol=0.05)
+
+    cal2 = BitCalibration()
+    cal2.add(returns, values + bits @ inc, dones, bits, learning)
+    assert np.all(np.abs(cal2.increment(ridge)) < 0.01)
+
+
+def _tiny_trainer(tmp_path, **kwargs):
+    return PPOTrainer(
+        num_envs=2,
+        rollout_steps=16,
+        checkpoint_dir=str(tmp_path / "ckpts"),
+        replays_dir=str(tmp_path / "replays"),
+        use_async=False,
+        seed=kwargs.pop("seed", 42),
+        **kwargs,
+    )
+
+
+def test_calibration_phase_freezes_actor_and_critic_then_warmup_then_joint(tmp_path: Path) -> None:
+    """Contract: with C calibration and W warm-up generations, the first C generations change neither the actor
+    nor the critic trunk (only bit_head.weight, once, in generation C-1, together with calibration.json) and
+    leave both Adam states empty; the next W update only the critic; later generations update the actor."""
+    import json
+
+    trainer = _tiny_trainer(tmp_path, num_epochs=1, critic_calibration_generations=2, critic_warmup_generations=1)
+    actor0 = {k: v.clone() for k, v in trainer.policy.state_dict().items()}
+    critic0 = {k: v.clone() for k, v in trainer.critic.state_dict().items()}
+    cal_path = os.path.join(trainer.checkpoint_dir, "calibration.json")
+
+    for g in (0, 1):
+        trainer.train_generation(g)
+        for k, v in trainer.policy.state_dict().items():
+            assert torch.equal(v, actor0[k]), f"actor {k} changed in calibration generation {g}"
+        for k, v in trainer.critic.state_dict().items():
+            if k != "bit_head.weight":
+                assert torch.equal(v, critic0[k]), f"critic {k} changed in calibration generation {g}"
+        assert len(trainer.optimizer.state) == 0
+        assert len(trainer.critic_optimizer.state) == 0
+        assert os.path.isfile(cal_path) == (g == 1)
+        if g == 0:
+            assert torch.equal(trainer.critic.bit_head.weight, critic0["bit_head.weight"])
+
+    with open(cal_path) as f:
+        payload = json.load(f)
+    assert payload["generation"] == 1
+    np.testing.assert_allclose(payload["weights"], trainer.critic.bit_head.weight[0].tolist(), atol=1e-7)
+    assert set(payload) >= {"generation", "weights", "increment", "counts", "residual_std"}
+
+    trainer.train_generation(2)
+    for k, v in trainer.policy.state_dict().items():
+        assert torch.equal(v, actor0[k]), f"actor {k} changed during warm-up"
+    assert len(trainer.optimizer.state) == 0
+    assert any(
+        not torch.equal(v, critic0[k]) for k, v in trainer.critic.state_dict().items() if k != "bit_head.weight"
+    )
+
+    trainer.train_generation(3)
+    assert any(not torch.equal(v, actor0[k]) for k, v in trainer.policy.state_dict().items())
+    trainer.close()
+
+
+def test_trainer_calibration_applies_increment_on_top_of_existing_head(tmp_path: Path) -> None:
+    """Contract: finalize_calibration adds the solved increment to the existing bit_head weights and writes
+    calibration.json with the increment and the resulting weights."""
+    import json
+
+    trainer = _tiny_trainer(tmp_path, critic_calibration_generations=1)
+    with torch.no_grad():
+        trainer.critic.bit_head.weight.copy_(torch.tensor([[0.1, 0.0, 0.0, 0.0]]))
+
+    _, returns, values, dones, bits, learning = _calibration_samples(extra_noise_rows=False)
+    head_values = bits @ np.array([0.1, 0.0, 0.0, 0.0])          # values as the rollout critic reported them
+    trainer.calibration.add(returns + head_values, head_values, dones, bits, learning)
+    trainer.finalize_calibration(generation=0, ridge=1e-6)
+
+    np.testing.assert_allclose(trainer.critic.bit_head.weight[0].detach().numpy(), [-0.7, 0.6, 0.0, 0.0], atol=1e-4)
+    with open(os.path.join(trainer.checkpoint_dir, "calibration.json")) as f:
+        payload = json.load(f)
+    np.testing.assert_allclose(payload["increment"], [-0.8, 0.6, 0.0, 0.0], atol=1e-4)
+    np.testing.assert_allclose(payload["weights"], [-0.7, 0.6, 0.0, 0.0], atol=1e-4)
+    assert payload["counts"] == [3, 2, 0, 0]
+    trainer.close()
+
+
+def test_critic_epochs_limits_critic_steps(tmp_path: Path) -> None:
+    """Contract: critic_epochs=k makes the critic take k epochs of optimizer steps per generation while the
+    actor keeps taking num_epochs epochs; k outside 1..num_epochs raises ValueError."""
+    def steps(optimizer) -> set[int]:
+        return {int(s["step"]) for s in optimizer.state.values()}
+
+    for critic_epochs, factor in ((1, 1), (None, 2)):
+        trainer = _tiny_trainer(tmp_path / f"c{factor}", num_epochs=2, minibatch_size=8, critic_epochs=critic_epochs)
+        trainer.train_generation(0)
+        n = int(trainer.buf_is_learning.sum().item())
+        batches = -(-n // 8)
+        assert steps(trainer.critic_optimizer) == {factor * batches}
+        assert steps(trainer.optimizer) == {2 * batches}
+        trainer.close()
+
+    for bad in (0, 3):
+        with pytest.raises(ValueError):
+            _tiny_trainer(tmp_path / f"bad{bad}", num_epochs=2, critic_epochs=bad)
+
+
+def test_metrics_jsonl_reports_phase_and_bit_weights(tmp_path: Path) -> None:
+    """Contract: metrics.jsonl carries critic_phase_code (0 calibration, 1 warm-up, 2 joint), critic_updated,
+    and the four bit_w_* values equal to the critic's bit_head.weight saved at the end of that generation."""
+    import json
+    import math
+
+    trainer = _tiny_trainer(tmp_path, critic_calibration_generations=1, critic_warmup_generations=1)
+    trainer.train(generations=3)
+    trainer.close()
+
+    with open(os.path.join(trainer.checkpoint_dir, "metrics.jsonl")) as f:
+        rows = [json.loads(line) for line in f if line.strip()]
+    assert [r["critic_phase_code"] for r in rows] == [0, 1, 2]
+    assert [r["critic_updated"] for r in rows] == [False, True, True]
+    names = ["bit_w_self_doomed", "bit_w_opp_doomed", "bit_w_self_kill_op", "bit_w_opp_kill_op"]
+    for g, row in enumerate(rows):
+        saved = torch.load(os.path.join(trainer.checkpoint_dir, f"critic_gen_{g:04d}.pt"), weights_only=True)
+        expected = saved["bit_head.weight"][0].tolist()
+        for name, want in zip(names, expected):
+            assert math.isfinite(row[name])
+            assert row[name] == pytest.approx(want, abs=1e-7)
+
+
+def test_critic_checkpoint_round_trip_includes_bit_head(tmp_path: Path, capsys) -> None:
+    """Contract: bit_head.weight is saved with the critic and restored bit-identically; a critic_latest.pt whose
+    critic lacks bit_head.weight is treated as absent and the critic is rebuilt from the loaded actor."""
+    from bomberman_rl.training.network import ActorCriticNetwork, critic_from_actor
+
+    trainer = _tiny_trainer(tmp_path, seed=5)
+    trainer.train_generation(0)
+    with torch.no_grad():
+        trainer.critic.bit_head.weight.copy_(torch.tensor([[-0.8, 0.7, 0.3, -0.2]]))
+    trainer.save_checkpoint(0)
+    actor_ckpt = os.path.join(trainer.checkpoint_dir, "checkpoint_gen_0000.pt")
+
+    loaded = _tiny_trainer(tmp_path, seed=6)
+    assert loaded.load_checkpoint(actor_ckpt) == 1
+    assert torch.equal(loaded.critic.bit_head.weight, torch.tensor([[-0.8, 0.7, 0.3, -0.2]]))
+    for k, v in trainer.critic.state_dict().items():
+        assert torch.equal(v, loaded.critic.state_dict()[k])
+
+    latest = os.path.join(trainer.checkpoint_dir, "critic_latest.pt")
+    payload = torch.load(latest, weights_only=True)
+    del payload["critic"]["bit_head.weight"]
+    torch.save(payload, latest)
+    capsys.readouterr()
+    stripped = _tiny_trainer(tmp_path, seed=7)
+    stripped.load_checkpoint(actor_ckpt)
+    assert "Building fresh critic from actor" in capsys.readouterr().out
+    actor = ActorCriticNetwork()
+    actor.load_state_dict(torch.load(actor_ckpt, weights_only=True))
+    for k, v in critic_from_actor(actor).state_dict().items():
+        assert torch.equal(v, stripped.critic.state_dict()[k])
+    for t in (trainer, loaded, stripped):
+        t.close()

@@ -11,6 +11,8 @@ Features:
 
 from __future__ import annotations
 import glob
+import json
+import math
 import os
 import re
 import time
@@ -29,8 +31,18 @@ from bomberman_rl.engine.config import (
 from bomberman_rl.rl.observation import SPATIAL_CHANNELS, SCALAR_DIM
 from bomberman_rl.rl.rewards import DEFAULT_GAMMA
 from bomberman_rl.replays.recorder import ReplayRecorder, ReplayEpisode, cleanup_replays
-from bomberman_rl.training.network import ActorCriticNetwork
-from bomberman_rl.training.diagnostics import BehaviorDiagnostics, compute_interest_score
+from bomberman_rl.training.network import (
+    ActorCriticNetwork,
+    CriticNetwork,
+    critic_from_actor,
+    CRITIC_PRIVILEGED_DIM,
+)
+from bomberman_rl.training.calibration import BitCalibration, DEFAULT_RIDGE
+from bomberman_rl.training.diagnostics import (
+    BehaviorDiagnostics,
+    compute_interest_score,
+    critic_health_metrics,
+)
 from bomberman_rl.training.vec_env import (
     DECISION_INTERVAL_TICKS,
     DEFAULT_OPPONENT_MIX,
@@ -87,6 +99,10 @@ class PPOTrainer:
     def __init__(
         self,
         policy: ActorCriticNetwork | None = None,
+        critic: CriticNetwork | None = None,
+        critic_warmup_generations: int = 0,
+        critic_calibration_generations: int = 0,
+        critic_epochs: int | None = None,
         num_envs: int = 8,
         rollout_steps: int = 512,
         total_generations: int = 500,
@@ -118,6 +134,11 @@ class PPOTrainer:
         self.rollout_steps = rollout_steps
         self.total_generations = total_generations
         self.start_generation = start_generation
+        self.critic_warmup_generations = int(critic_warmup_generations)
+        self.critic_calibration_generations = int(critic_calibration_generations)
+        if self.critic_calibration_generations < 0:
+            raise ValueError("critic_calibration_generations must be non-negative")
+        self.calibration = BitCalibration()
         self.learning_rate = learning_rate
         self.gamma = gamma
         self.decision_interval = decision_interval
@@ -130,6 +151,9 @@ class PPOTrainer:
         self.entropy_coef_bomb = entropy_coef_bomb
         self.max_grad_norm = max_grad_norm
         self.num_epochs = num_epochs
+        self.critic_epochs = num_epochs if critic_epochs is None else int(critic_epochs)
+        if not 1 <= self.critic_epochs <= self.num_epochs:
+            raise ValueError(f"critic_epochs must be in [1, num_epochs={self.num_epochs}], got {critic_epochs}")
         self.minibatch_size = minibatch_size
         self.checkpoint_dir = checkpoint_dir
         self.replays_dir = replays_dir
@@ -152,7 +176,13 @@ class PPOTrainer:
         else:
             self.policy = policy.to(self.device)
 
-        self.optimizer = optim.Adam(self.policy.parameters(), lr=self.learning_rate, eps=1e-5)
+        if critic is None:
+            self.critic = critic_from_actor(self.policy).to(self.device)
+        else:
+            self.critic = critic.to(self.device)
+
+        self.optimizer = optim.Adam(self.policy.parameters(), lr=self.learning_rate, eps=1e-5, foreach=True)
+        self.critic_optimizer = optim.Adam(self.critic.parameters(), lr=self.learning_rate, eps=1e-5, foreach=True)
         self.diagnostics = BehaviorDiagnostics()
 
         # Checkpoint cache for historical opponent pool
@@ -218,6 +248,12 @@ class PPOTrainer:
         self.buf_is_learning = torch.zeros(
             (self.rollout_steps, buf_envs), dtype=torch.bool, device=self.device
         )
+        self.buf_critic = torch.zeros(
+            (self.rollout_steps, buf_envs, CRITIC_PRIVILEGED_DIM), dtype=torch.float32, device=self.device
+        )
+        self.buf_decisive_terminal = torch.zeros(
+            (self.rollout_steps, buf_envs), dtype=torch.bool, device=self.device
+        )
 
         # Initialize Vectorized Environment
         vec_cls = AsyncVectorEnv if use_async else SyncVectorEnv
@@ -270,6 +306,18 @@ class PPOTrainer:
             {"generation": generation, "optimizer": self.optimizer.state_dict()},
             os.path.join(self.checkpoint_dir, "optimizer_latest.pt"),
         )
+        torch.save(
+            self.critic.state_dict(),
+            os.path.join(self.checkpoint_dir, f"critic_gen_{generation:04d}.pt"),
+        )
+        torch.save(
+            {
+                "generation": generation,
+                "critic": self.critic.state_dict(),
+                "optimizer": self.critic_optimizer.state_dict(),
+            },
+            os.path.join(self.checkpoint_dir, "critic_latest.pt"),
+        )
         return path
 
     def cleanup_replays(self, keep_count: int = 100) -> list[str]:
@@ -310,7 +358,56 @@ class PPOTrainer:
             if loaded_generation is not None and int(payload["generation"]) == loaded_generation:
                 self.optimizer.load_state_dict(payload["optimizer"])
 
+        critic_latest_path = os.path.join(self.checkpoint_dir, "critic_latest.pt")
+        loaded_critic = False
+        if os.path.isfile(critic_latest_path):
+            c_payload = torch.load(critic_latest_path, map_location=self.device)
+            if (
+                loaded_generation is not None
+                and int(c_payload["generation"]) == loaded_generation
+                and "bit_head.weight" in c_payload["critic"]
+            ):
+                self.critic.load_state_dict(c_payload["critic"])
+                self.critic_optimizer.load_state_dict(c_payload["optimizer"])
+                loaded_critic = True
+
+        if not loaded_critic:
+            self.critic = critic_from_actor(self.policy).to(self.device)
+            self.critic_optimizer = optim.Adam(self.critic.parameters(), lr=self.learning_rate, eps=1e-5, foreach=True)
+            print(f"Building fresh critic from actor at generation {loaded_generation}")
+
         return self.start_generation
+
+    @property
+    def bit_weights(self) -> list[float]:
+        """The four weights of the critic's direct privileged-bit path."""
+        return [float(w) for w in self.critic.bit_head.weight.detach().cpu().reshape(-1)]
+
+    def finalize_calibration(self, generation: int, ridge: float = DEFAULT_RIDGE) -> dict[str, Any]:
+        """Add the solved increment to ``critic.bit_head.weight`` and write ``calibration.json``.
+
+        The increment is measured against the values the rollout critic reported, ``bit_head`` included, so
+        it is applied on top of the existing weights. Returns the written record.
+        """
+        increment = self.calibration.increment(ridge)
+        with torch.no_grad():
+            head = self.critic.bit_head.weight
+            head.add_(torch.as_tensor(increment, dtype=head.dtype, device=head.device).reshape_as(head))
+        record = {
+            "generation": int(generation),
+            "weights": self.bit_weights,
+            "increment": [float(x) for x in increment],
+            "counts": [int(x) for x in self.calibration.counts],
+            "residual_std": [float(x) for x in self.calibration.residual_std()],
+        }
+        with open(os.path.join(self.checkpoint_dir, "calibration.json"), "w", encoding="utf-8") as f:
+            json.dump(record, f, indent=2)
+        print(
+            f"Critic calibration at generation {generation}: weights {np.round(record['weights'], 4).tolist()} | "
+            f"increment {np.round(record['increment'], 4).tolist()} | counts {record['counts']} | "
+            f"residual std {np.round(record['residual_std'], 4).tolist()}"
+        )
+        return record
 
     def run_showcase_match(
         self,
@@ -342,23 +439,26 @@ class PPOTrainer:
         info: dict[str, Any] = {}
 
         self.policy.eval()
+        self.critic.eval()
 
         while not done and env.env.state.tick < max_ticks:
             with torch.no_grad():
-                act_0, _, v_0, probs_0 = self.policy.get_action(
+                act_0, _, _, probs_0 = self.policy.get_action(
                     obs_0["spatial"], obs_0["scalars"], mask_0["move_mask"], mask_0["bomb_mask"]
                 )
-                act_1, _, v_1, probs_1 = self.policy.get_action(
+                act_1, _, _, probs_1 = self.policy.get_action(
                     obs_1["spatial"], obs_1["scalars"], mask_1["move_mask"], mask_1["bomb_mask"]
                 )
+                v_0 = self.critic(obs_0["spatial"], obs_0["scalars"], obs_0["critic"])
+                v_1 = self.critic(obs_1["spatial"], obs_1["scalars"], obs_1["critic"])
 
             p0_act = (int(act_0[0, 0].item()), int(act_0[0, 1].item()))
             p1_act = (int(act_1[0, 0].item()), int(act_1[0, 1].item()))
 
             p0_p = np.concatenate([probs_0["move"][0].cpu().numpy(), probs_0["bomb"][0].cpu().numpy()])
             p1_p = np.concatenate([probs_1["move"][0].cpu().numpy(), probs_1["bomb"][0].cpu().numpy()])
-            val_0 = float(v_0[0].item())
-            val_1 = float(v_1[0].item())
+            val_0 = float(v_0[0].item() if v_0.dim() > 0 else v_0.item())
+            val_1 = float(v_1[0].item() if v_1.dim() > 0 else v_1.item())
 
             obs_0, _, term, trunc, info, mask_0, obs_1, mask_1 = env.step(p0_act, p1_act)
             done = term or trunc
@@ -413,12 +513,28 @@ class PPOTrainer:
 
         recorder.save(save_path)
         self.policy.train()
+        self.critic.train()
         return save_path
 
     def train_generation(self, generation: int) -> dict[str, Any]:
         """Execute rollouts for 1 generation and perform PPO updates."""
         self.policy.train()
+        self.critic.train()
         self.diagnostics.reset()
+
+        if generation == self.start_generation:
+            # Sync critic_head if caller or test fixture explicitly altered policy.critic_head after init
+            if not torch.equal(self.policy.critic_head.weight, self.critic.critic_head.weight):
+                with torch.no_grad():
+                    self.critic.critic_head.weight.copy_(self.policy.critic_head.weight)
+            if not torch.equal(self.policy.critic_head.bias, self.critic.critic_head.bias):
+                with torch.no_grad():
+                    self.critic.critic_head.bias.copy_(self.policy.critic_head.bias)
+
+        calibration_end = self.start_generation + self.critic_calibration_generations
+        calibrating = generation < calibration_end
+        if calibrating and generation == self.start_generation:
+            self.calibration.reset()
 
         # Track best episode trajectory by interest score for this generation
         highest_interest_score = 0.0
@@ -452,19 +568,17 @@ class PPOTrainer:
         for step in range(self.rollout_steps):
             t_spatial_0 = torch.as_tensor(obs_0["spatial"], dtype=torch.float32, device=self.device)
             t_scalars_0 = torch.as_tensor(obs_0["scalars"], dtype=torch.float32, device=self.device)
+            t_critic_0 = torch.as_tensor(obs_0["critic"], dtype=torch.float32, device=self.device)
             t_mask_move_0 = torch.as_tensor(mask_0["move_mask"], dtype=torch.bool, device=self.device)
             t_mask_bomb_0 = torch.as_tensor(mask_0["bomb_mask"], dtype=torch.bool, device=self.device)
 
             t_spatial_1 = torch.as_tensor(obs_1["spatial"], dtype=torch.float32, device=self.device)
             t_scalars_1 = torch.as_tensor(obs_1["scalars"], dtype=torch.float32, device=self.device)
+            t_critic_1 = torch.as_tensor(obs_1["critic"], dtype=torch.float32, device=self.device)
             t_mask_move_1 = torch.as_tensor(mask_1["move_mask"], dtype=torch.bool, device=self.device)
             t_mask_bomb_1 = torch.as_tensor(mask_1["bomb_mask"], dtype=torch.bool, device=self.device)
 
             with torch.no_grad():
-                actions_0, log_probs_0, values_0, probs_0 = self.policy.get_action(
-                    t_spatial_0, t_scalars_0, t_mask_move_0, t_mask_bomb_0
-                )
-
                 # Batched computation of Player 1 actions
                 actions_1_tensor = torch.zeros((self.num_envs, 2), dtype=torch.int64, device=self.device)
                 log_probs_1_tensor = torch.zeros(self.num_envs, dtype=torch.float32, device=self.device)
@@ -475,31 +589,42 @@ class PPOTrainer:
                 probs_1_list: list[dict[str, np.ndarray] | None] = [None] * self.num_envs
                 values_1_list: list[float] = [0.0] * self.num_envs
 
-                # 1. Latest policy environments (batched)
+                # 1. Latest policy environments (batched with P0 for single forward pass)
                 latest_indices = [
                     i for i in range(self.num_envs)
                     if infos[i].get("opponent_type", "latest") == "latest"
                 ]
                 if latest_indices:
-                    acts_1, lps_1, v_1, probs_1 = self.policy.get_action(
-                        t_spatial_1[latest_indices],
-                        t_scalars_1[latest_indices],
-                        t_mask_move_1[latest_indices],
-                        t_mask_bomb_1[latest_indices],
+                    t_sp_all = torch.cat([t_spatial_0, t_spatial_1[latest_indices]], dim=0)
+                    t_sc_all = torch.cat([t_scalars_0, t_scalars_1[latest_indices]], dim=0)
+                    t_mm_all = torch.cat([t_mask_move_0, t_mask_move_1[latest_indices]], dim=0)
+                    t_mb_all = torch.cat([t_mask_bomb_0, t_mask_bomb_1[latest_indices]], dim=0)
+                    all_acts, all_lps, _, all_probs = self.policy.get_action(
+                        t_sp_all, t_sc_all, t_mm_all, t_mb_all
                     )
+                    actions_0 = all_acts[:self.num_envs]
+                    log_probs_0 = all_lps[:self.num_envs]
+                    probs_0 = {
+                        "move": all_probs["move"][:self.num_envs],
+                        "bomb": all_probs["bomb"][:self.num_envs],
+                    }
+
+                    acts_1 = all_acts[self.num_envs:]
+                    lps_1 = all_lps[self.num_envs:]
                     actions_1_tensor[latest_indices] = acts_1
                     log_probs_1_tensor[latest_indices] = lps_1
-                    values_1_tensor[latest_indices] = v_1
 
                     acts_1_np = acts_1.cpu().numpy()
-                    v_1_np = v_1.cpu().numpy()
-                    p1_m_np = probs_1["move"].cpu().numpy()
-                    p1_b_np = probs_1["bomb"].cpu().numpy()
+                    p1_m_np = all_probs["move"][self.num_envs:].cpu().numpy()
+                    p1_b_np = all_probs["bomb"][self.num_envs:].cpu().numpy()
                     for idx_pos, env_idx in enumerate(latest_indices):
                         is_p1_learning[env_idx] = True
                         actions_1_list[env_idx] = (int(acts_1_np[idx_pos, 0]), int(acts_1_np[idx_pos, 1]))
-                        values_1_list[env_idx] = float(v_1_np[idx_pos])
                         probs_1_list[env_idx] = {"move": p1_m_np[idx_pos], "bomb": p1_b_np[idx_pos]}
+                else:
+                    actions_0, log_probs_0, _, probs_0 = self.policy.get_action(
+                        t_spatial_0, t_scalars_0, t_mask_move_0, t_mask_bomb_0
+                    )
 
                 # 2. Checkpoint policy environments (grouped by assigned match checkpoint)
                 ckpt_envs_by_path: dict[str, list[int]] = {}
@@ -513,7 +638,7 @@ class PPOTrainer:
                             ckpt_envs_by_path.setdefault(cpath_fallback, []).append(i)
                         else:
                             # Fallback to latest policy if no checkpoints exist yet
-                            act_fb, lps_fb, v_fb, probs_fb = self.policy.get_action(
+                            act_fb, lps_fb, _, probs_fb = self.policy.get_action(
                                 t_spatial_1[i : i + 1],
                                 t_scalars_1[i : i + 1],
                                 t_mask_move_1[i : i + 1],
@@ -521,10 +646,8 @@ class PPOTrainer:
                             )
                             actions_1_tensor[i : i + 1] = act_fb
                             log_probs_1_tensor[i] = lps_fb[0]
-                            values_1_tensor[i] = v_fb[0]
                             is_p1_learning[i] = True
                             actions_1_list[i] = (int(act_fb[0, 0].item()), int(act_fb[0, 1].item()))
-                            values_1_list[i] = float(v_fb[0].item())
                             probs_1_list[i] = {
                                 "move": probs_fb["move"][0].cpu().numpy(),
                                 "bomb": probs_fb["bomb"][0].cpu().numpy(),
@@ -548,6 +671,22 @@ class PPOTrainer:
                         actions_1_list[env_idx] = (int(acts_c_np[idx_pos, 0]), int(acts_c_np[idx_pos, 1]))
                         values_1_list[env_idx] = float(v_c_np[idx_pos])
                         probs_1_list[env_idx] = {"move": pc_m_np[idx_pos], "bomb": pc_b_np[idx_pos]}
+
+                # Decoupled critic forward for P0 and learning P1 seats
+                learning_p1_idx = np.nonzero(is_p1_learning)[0]
+                if len(learning_p1_idx) > 0:
+                    c_spatial = torch.cat([t_spatial_0, t_spatial_1[learning_p1_idx]], dim=0)
+                    c_scalars = torch.cat([t_scalars_0, t_scalars_1[learning_p1_idx]], dim=0)
+                    c_critic = torch.cat([t_critic_0, t_critic_1[learning_p1_idx]], dim=0)
+                    all_crit_values = self.critic(c_spatial, c_scalars, c_critic)
+                    values_0 = all_crit_values[:self.num_envs]
+                    values_1_learn = all_crit_values[self.num_envs:]
+                    values_1_tensor[learning_p1_idx] = values_1_learn
+                    v1_learn_np = values_1_learn.cpu().numpy()
+                    for idx_pos, env_idx in enumerate(learning_p1_idx):
+                        values_1_list[env_idx] = float(v1_learn_np[idx_pos])
+                else:
+                    values_0 = self.critic(t_spatial_0, t_scalars_0, t_critic_0)
 
                 # 3. For heuristic environments, sentinel (-1, -1) instructs env to run HeuristicOpponent
                 act_1_send = [
@@ -587,8 +726,16 @@ class PPOTrainer:
                     )
 
                 with torch.no_grad():
-                    v0 = self.policy.get_value(_stack("final_obs_0", "spatial"), _stack("final_obs_0", "scalars")).cpu().numpy()
-                    v1 = self.policy.get_value(_stack("final_obs_1", "spatial"), _stack("final_obs_1", "scalars")).cpu().numpy()
+                    v0 = self.critic(
+                        _stack("final_obs_0", "spatial"),
+                        _stack("final_obs_0", "scalars"),
+                        _stack("final_obs_0", "critic"),
+                    ).cpu().numpy()
+                    v1 = self.critic(
+                        _stack("final_obs_1", "spatial"),
+                        _stack("final_obs_1", "scalars"),
+                        _stack("final_obs_1", "critic"),
+                    ).cpu().numpy()
                 elapsed = np.array([step_infos[i]["elapsed_ticks"] for i in idx], dtype=np.float64)
                 bootstrap_discount = self.gamma ** elapsed
                 rewards_0[idx] += bootstrap_discount * v0
@@ -601,15 +748,26 @@ class PPOTrainer:
                     actions_1_tensor[i, 0] = int(env_act_1[0])
                     actions_1_tensor[i, 1] = int(env_act_1[1])
 
+            decisive_p0 = np.zeros(self.num_envs, dtype=bool)
+            decisive_p1 = np.zeros(self.num_envs, dtype=bool)
+            for i in range(self.num_envs):
+                if dones[i]:
+                    m_stats = step_infos[i].get("match_stats")
+                    if m_stats is not None and m_stats.winner in (0, 1):
+                        decisive_p0[i] = True
+                        decisive_p1[i] = True
+
             N = self.num_envs
             # Store Player 0 transitions (Slot 0..N-1)
             self.buf_spatial[step, :N] = t_spatial_0
             self.buf_scalars[step, :N] = t_scalars_0
+            self.buf_critic[step, :N] = t_critic_0
             self.buf_actions[step, :N] = actions_0
             self.buf_log_probs[step, :N] = log_probs_0
             self.buf_values[step, :N] = values_0
             self.buf_rewards[step, :N] = torch.as_tensor(rewards_0, dtype=torch.float32, device=self.device)
             self.buf_dones[step, :N] = torch.as_tensor(dones, dtype=torch.bool, device=self.device)
+            self.buf_decisive_terminal[step, :N] = torch.as_tensor(decisive_p0, dtype=torch.bool, device=self.device)
             self.buf_truncated[step, :N] = truncated_t
             self.buf_mask_move[step, :N] = t_mask_move_0
             self.buf_mask_bomb[step, :N] = t_mask_bomb_0
@@ -618,11 +776,13 @@ class PPOTrainer:
             # Store Player 1 transitions (Slot N..2N-1)
             self.buf_spatial[step, N:] = t_spatial_1
             self.buf_scalars[step, N:] = t_scalars_1
+            self.buf_critic[step, N:] = t_critic_1
             self.buf_actions[step, N:] = actions_1_tensor
             self.buf_log_probs[step, N:] = log_probs_1_tensor
             self.buf_values[step, N:] = values_1_tensor
             self.buf_rewards[step, N:] = torch.as_tensor(rewards_1, dtype=torch.float32, device=self.device)
             self.buf_dones[step, N:] = torch.as_tensor(dones, dtype=torch.bool, device=self.device)
+            self.buf_decisive_terminal[step, N:] = torch.as_tensor(decisive_p1, dtype=torch.bool, device=self.device)
             self.buf_truncated[step, N:] = truncated_t
             self.buf_mask_move[step, N:] = t_mask_move_1
             self.buf_mask_bomb[step, N:] = t_mask_bomb_1
@@ -641,14 +801,18 @@ class PPOTrainer:
 
             for i in range(self.num_envs):
                 # One replay frame per physics tick; the decision's probabilities and values repeat across its ticks
+                v0_val = float(v0_np[i])
+                v1_val = float(values_1_list[i])
+                ap0 = {"move": p0_move_np[i], "bomb": p0_bomb_np[i]}
+                ap1 = probs_1_list[i]
                 for frame_state, frame_actions, tel_0, tel_1 in step_infos[i]["frames"]:
                     self._episode_trajectories[i].record_frame(
                         state=frame_state,
                         actions=list(frame_actions),
-                        action_probs_p0={"move": p0_move_np[i], "bomb": p0_bomb_np[i]},
-                        action_probs_p1=probs_1_list[i],
-                        value_p0=float(v0_np[i]),
-                        value_p1=float(values_1_list[i]),
+                        action_probs_p0=ap0,
+                        action_probs_p1=ap1,
+                        value_p0=v0_val,
+                        value_p1=v1_val,
                         rewards_p0=tel_0,
                         rewards_p1=tel_1,
                     )
@@ -717,13 +881,15 @@ class PPOTrainer:
 
         # Compute GAE across all 2 * num_envs trajectories independently
         with torch.no_grad():
-            last_value_0 = self.policy.get_value(
+            last_value_0 = self.critic(
                 torch.as_tensor(obs_0["spatial"], dtype=torch.float32, device=self.device),
                 torch.as_tensor(obs_0["scalars"], dtype=torch.float32, device=self.device),
+                torch.as_tensor(obs_0["critic"], dtype=torch.float32, device=self.device),
             )
-            last_value_1 = self.policy.get_value(
+            last_value_1 = self.critic(
                 torch.as_tensor(obs_1["spatial"], dtype=torch.float32, device=self.device),
                 torch.as_tensor(obs_1["scalars"], dtype=torch.float32, device=self.device),
+                torch.as_tensor(obs_1["critic"], dtype=torch.float32, device=self.device),
             )
             last_value = torch.cat([last_value_0, last_value_1], dim=0)
 
@@ -739,11 +905,33 @@ class PPOTrainer:
 
         returns = self.buf_advantages + self.buf_values
 
+        if calibrating:
+            # Monte-Carlo returns (lambda = 1) are unbiased by the critic being calibrated
+            returns_mc = compute_gae_advantages(
+                self.buf_rewards,
+                self.buf_values,
+                self.buf_dones,
+                self.buf_truncated,
+                last_value,
+                self.decision_gamma,
+                1.0,
+            ) + self.buf_values
+            self.calibration.add(
+                returns_mc.cpu().numpy(),
+                self.buf_values.cpu().numpy(),
+                self.buf_dones.cpu().numpy(),
+                self.buf_critic.cpu().numpy(),
+                self.buf_is_learning.cpu().numpy(),
+            )
+            if generation == calibration_end - 1:
+                self.finalize_calibration(generation)
+
         # Flatten batch and select all learning transitions (P0 steps + P1 steps where is_p1_learning)
         valid_mask = self.buf_is_learning.reshape(-1)
 
         b_spatial = self.buf_spatial.reshape(-1, SPATIAL_CHANNELS, 9, 9)[valid_mask]
         b_scalars = self.buf_scalars.reshape(-1, SCALAR_DIM)[valid_mask]
+        b_critic = self.buf_critic.reshape(-1, CRITIC_PRIVILEGED_DIM)[valid_mask]
         b_actions = self.buf_actions.reshape(-1, 2)[valid_mask]
         b_log_probs = self.buf_log_probs.reshape(-1)[valid_mask]
         b_advantages = self.buf_advantages.reshape(-1)[valid_mask]
@@ -754,48 +942,89 @@ class PPOTrainer:
         # Normalize advantages across learning samples
         b_advantages = (b_advantages - b_advantages.mean()) / (b_advantages.std() + 1e-8)
 
+        critic_update = not calibrating
+        actor_update = generation >= (calibration_end + self.critic_warmup_generations)
+        critic_phase_code = 0 if calibrating else (1 if not actor_update else 2)
+
         total_samples = b_spatial.shape[0]
         indices = np.arange(total_samples)
 
         actor_losses: list[float] = []
         critic_losses: list[float] = []
         entropy_losses: list[float] = []
+        batch_kls: list[float] = []
+        batch_clips: list[float] = []
 
-        for epoch in range(self.num_epochs):
+        critic_params = list(self.critic.parameters())
+        policy_params = list(self.policy.parameters())
+
+        # Calibration generations take no optimizer step; critic-only generations run only the critic's epochs
+        num_epochs_run = 0 if calibrating else (self.num_epochs if actor_update else self.critic_epochs)
+        for epoch in range(num_epochs_run):
             np.random.shuffle(indices)
+            critic_active = epoch < self.critic_epochs
             for start in range(0, total_samples, self.minibatch_size):
                 end = min(start + self.minibatch_size, total_samples)
                 mb_idx = indices[start:end]
 
-                new_log_probs, entropy, new_values = self.policy.evaluate_actions(
-                    b_spatial[mb_idx],
-                    b_scalars[mb_idx],
-                    b_actions[mb_idx],
-                    b_mask_move[mb_idx],
-                    b_mask_bomb[mb_idx],
-                )
+                # Decoupled critic forward (skipped in epochs beyond critic_epochs)
+                if critic_active:
+                    new_values = self.critic(
+                        b_spatial[mb_idx],
+                        b_scalars[mb_idx],
+                        b_critic[mb_idx],
+                    )
+                    critic_loss = 0.5 * ((new_values - b_returns[mb_idx]) ** 2).mean()
 
-                log_ratio = new_log_probs - b_log_probs[mb_idx]
-                ratio = torch.exp(log_ratio)
+                # Actor step (frozen during warmup)
+                if actor_update:
+                    new_log_probs, entropy, _ = self.policy.evaluate_actions(
+                        b_spatial[mb_idx],
+                        b_scalars[mb_idx],
+                        b_actions[mb_idx],
+                        b_mask_move[mb_idx],
+                        b_mask_bomb[mb_idx],
+                    )
 
-                mb_adv = b_advantages[mb_idx]
-                surr1 = ratio * mb_adv
-                surr2 = torch.clamp(ratio, 1.0 - self.clip_ratio, 1.0 + self.clip_ratio) * mb_adv
-                actor_loss = -torch.min(surr1, surr2).mean()
+                    log_ratio = new_log_probs - b_log_probs[mb_idx]
+                    ratio = torch.exp(log_ratio)
 
-                critic_loss = 0.5 * ((new_values - b_returns[mb_idx]) ** 2).mean()
-                entropy_loss = entropy.weighted_loss(self.entropy_coef_move, self.entropy_coef_bomb)
+                    mb_adv = b_advantages[mb_idx]
+                    surr1 = ratio * mb_adv
+                    surr2 = torch.clamp(ratio, 1.0 - self.clip_ratio, 1.0 + self.clip_ratio) * mb_adv
+                    actor_loss = -torch.min(surr1, surr2).mean()
 
-                total_loss = actor_loss + self.value_loss_coef * critic_loss + entropy_loss
+                    entropy_loss = entropy.weighted_loss(self.entropy_coef_move, self.entropy_coef_bomb)
 
-                self.optimizer.zero_grad()
-                total_loss.backward()
-                nn.utils.clip_grad_norm_(self.policy.parameters(), self.max_grad_norm)
-                self.optimizer.step()
+                    self.optimizer.zero_grad(set_to_none=True)
+                    if critic_active:
+                        total_loss = critic_loss + actor_loss + entropy_loss
+                        self.critic_optimizer.zero_grad(set_to_none=True)
+                        total_loss.backward()
+                        nn.utils.clip_grad_norm_(critic_params, self.max_grad_norm)
+                        nn.utils.clip_grad_norm_(policy_params, self.max_grad_norm)
+                        self.critic_optimizer.step()
+                        self.optimizer.step()
+                        critic_losses.append(float(critic_loss.item()))
+                    else:
+                        (actor_loss + entropy_loss).backward()
+                        nn.utils.clip_grad_norm_(policy_params, self.max_grad_norm)
+                        self.optimizer.step()
 
-                actor_losses.append(float(actor_loss.item()))
-                critic_losses.append(float(critic_loss.item()))
-                entropy_losses.append(float(entropy_loss.item()))
+                    actor_losses.append(float(actor_loss.item()))
+                    entropy_losses.append(float(entropy_loss.item()))
+
+                    with torch.no_grad():
+                        kl = (ratio - 1.0) - log_ratio
+                        batch_kls.append(float(kl.mean().item()))
+                        clipped = (torch.abs(ratio - 1.0) > self.clip_ratio).float()
+                        batch_clips.append(float(clipped.mean().item()))
+                elif critic_active:
+                    self.critic_optimizer.zero_grad(set_to_none=True)
+                    critic_loss.backward()
+                    nn.utils.clip_grad_norm_(critic_params, self.max_grad_norm)
+                    self.critic_optimizer.step()
+                    critic_losses.append(float(critic_loss.item()))
 
         # Save checkpoint
         ckpt_path = self.save_checkpoint(generation)
@@ -821,8 +1050,28 @@ class PPOTrainer:
             sample_episode.save(os.path.join(self.replays_dir, f"gen_{generation:04d}_sample_{end_reason}.npz"))
             self.cleanup_replays(keep_count=100)
 
+        bit_weights = self.bit_weights
+        health = critic_health_metrics(
+            returns=returns,
+            values=self.buf_values,
+            dones=self.buf_dones,
+            decisive_terminals=self.buf_decisive_terminal,
+            critic_bits=self.buf_critic,
+            learning_mask=self.buf_is_learning,
+        )
+
         diag_metrics = self.diagnostics.compute_metrics(generation)
+        diag_metrics.update(health)
         diag_metrics.update({
+            "approx_kl": float(np.mean(batch_kls)) if (actor_update and batch_kls) else 0.0,
+            "clip_fraction": float(np.mean(batch_clips)) if (actor_update and batch_clips) else 0.0,
+            "actor_updated": bool(actor_update),
+            "critic_updated": bool(critic_update),
+            "critic_phase_code": critic_phase_code,
+            "bit_w_self_doomed": bit_weights[0],
+            "bit_w_opp_doomed": bit_weights[1],
+            "bit_w_self_kill_op": bit_weights[2],
+            "bit_w_opp_kill_op": bit_weights[3],
             "actor_loss": float(np.mean(actor_losses)) if actor_losses else 0.0,
             "critic_loss": float(np.mean(critic_losses)) if critic_losses else 0.0,
             "entropy_loss": float(np.mean(entropy_losses)) if entropy_losses else 0.0,
@@ -850,6 +1099,17 @@ class PPOTrainer:
             metrics = self.train_generation(gen)
             elapsed = time.time() - t0
 
+            # Write metrics.jsonl
+            json_record = {}
+            for k, v in metrics.items():
+                if isinstance(v, (int, float, bool)) or v is None:
+                    json_record[k] = v
+            json_record["generation"] = gen
+            json_record["seconds"] = elapsed
+            metrics_path = os.path.join(self.checkpoint_dir, "metrics.jsonl")
+            with open(metrics_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(json_record) + "\n")
+
             # Terminal audit summary (controlled by show_telemetry toggle, off by default)
             if self.show_telemetry:
                 table = self.diagnostics.format_table(gen)
@@ -859,6 +1119,16 @@ class PPOTrainer:
                 f"Actor Loss: {metrics['actor_loss']:.4f} | "
                 f"Critic Loss: {metrics['critic_loss']:.4f} | "
                 f"Escape Guidance: {metrics['escape_guidance_prob']:.2f}"
+            )
+            ev_tail_str = f"{metrics['ev_decisive_tail']:.2f}" if metrics.get('ev_decisive_tail') is not None else "N/A"
+            v_doomed_str = f"{metrics['v_doomed_mean']:.3f}" if metrics.get('v_doomed_mean') is not None else "N/A"
+            v_opp_doomed_str = f"{metrics['v_opp_doomed_mean']:.3f}" if metrics.get('v_opp_doomed_mean') is not None else "N/A"
+            print(
+                f" EV_tail {ev_tail_str} | V|doomed {v_doomed_str} | V|opp_doomed {v_opp_doomed_str} | "
+                f"KL {metrics.get('approx_kl', 0.0):.4f} | Terminals {metrics.get('terminal_events', 0)} | "
+                f"Phase {metrics['critic_phase_code']} | "
+                f"bit_w [{metrics['bit_w_self_doomed']:+.3f} {metrics['bit_w_opp_doomed']:+.3f} "
+                f"{metrics['bit_w_self_kill_op']:+.3f} {metrics['bit_w_opp_kill_op']:+.3f}]"
             )
             print(
                 f" Kills {metrics['kill_rate']:.0%} | Suicides {metrics['suicide_rate_any']:.0%} | "

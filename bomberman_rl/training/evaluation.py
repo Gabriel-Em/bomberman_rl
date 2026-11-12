@@ -13,8 +13,9 @@ from typing import Any
 import numpy as np
 import torch
 
-from bomberman_rl.engine.config import MAX_TICKS
+from bomberman_rl.engine.config import MAX_TICKS, BombAction
 from bomberman_rl.rl.observation import compute_danger_map
+from bomberman_rl.rl.threats import placement_dooms
 from bomberman_rl.training.diagnostics import (
     BehaviorDiagnostics,
     MatchStats,
@@ -129,6 +130,9 @@ def evaluate_policy(
     seen_bomb_ids: list[set[int]] = [set() for _ in range(num_matches)]
     never_safe_suicides = 0
     reentry_suicides = 0
+    p0_tile_distances: list[int] = []
+    p0_kill_ops = 0
+    p0_kill_ops_taken = 0
 
     def observe(i: int, state: Any) -> None:
         p0, p1 = state.players
@@ -166,6 +170,17 @@ def evaluate_policy(
                     a0 = (int(acts_0[pos, 0]), int(acts_0[pos, 1]))
                     a1 = HEURISTIC_SENTINEL if acts_1 is None else (int(acts_1[pos, 0]), int(acts_1[pos, 1]))
                     env = envs[i]
+
+                    # C8: P0 combat decision tracking
+                    p0 = env.env.state.players[0]
+                    p1 = env.env.state.players[1]
+                    dist = abs(p0.tile[0] - p1.tile[0]) + abs(p0.tile[1] - p1.tile[1])
+                    p0_tile_distances.append(dist)
+                    if placement_dooms(env.env.state, 0, env.action_filter, env.decision_interval, mask_0[i]):
+                        p0_kill_ops += 1
+                        if a0[1] == int(BombAction.PLACE_BOMB):
+                            p0_kill_ops_taken += 1
+
                     o0, _, terminated, truncated, info, m0, o1, m1 = env.step(a0, a1)
                     for frame in info["frames"]:
                         observe(i, frame[0])
@@ -217,6 +232,10 @@ def evaluate_policy(
         "doomed_decision_rate": doomed / decisions if decisions > 0 else 0.0,
         "unforced_death_rate": unforced_deaths / n,
         "forced_death_rate": forced_deaths / n,
+        "mean_tile_distance": float(np.mean(p0_tile_distances)) if p0_tile_distances else 0.0,
+        "close_share": float(sum(1 for d in p0_tile_distances if d <= 3) / len(p0_tile_distances)) if p0_tile_distances else 0.0,
+        "kill_op_per_match": p0_kill_ops / n,
+        "kill_op_taken": p0_kill_ops_taken / p0_kill_ops if p0_kill_ops > 0 else 0.0,
     }
     if isinstance(opponent, str) and opponent == "self":
         p0_suicides = sum(1 for m in stats if m.p0_suicide)

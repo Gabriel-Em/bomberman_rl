@@ -1840,3 +1840,162 @@ def test_inert_opponent_lookahead_matches_test_oracle() -> None:
         disagreements += int(got != survives)
     assert checked > 400 and fatal >= 20
     assert disagreements == 0
+
+
+def test_seat_doomed_and_kill_op_on_hand_built_states() -> None:
+    """Contract: seat_doomed identifies fatal trapped states and placement_dooms identifies whether
+    placing a bomb dooms the opponent on hand-built states.
+    (a) Corner trap: P1 at (0,0), brick at (1,0), P0 at (0,1). P0 placement_dooms is True (k=8 and k=1).
+        P1 is not doomed before placement.
+    (b) Open board: P1 at (4,4), P0 at (4,3): False.
+    (c) Doomed: P0 at (0,0), brick at (1,0), P1 bomb at (0,1) with r=1 and timer 4, P1 at (8,8).
+        seat_doomed is True for P0 and False for P1. placement_dooms is False for both."""
+    from bomberman_rl.rl.threats import seat_doomed, placement_dooms
+    action_filter = SafetyActionFilter()
+
+    # (a) Corner trap
+    s_a = _pillars_only_state()
+    s_a.grid[1, 0] = TileType.BRICK
+    s_a.players[0].r, s_a.players[0].c = 0.5, 1.5
+    s_a.players[1].r, s_a.players[1].c = 0.5, 0.5
+    danger_a = compute_danger_map(s_a)
+    m0_a = action_filter.get_action_mask(s_a, 0, ego_perspective=True, danger_map=danger_a)
+    m1_a = action_filter.get_action_mask(s_a, 1, ego_perspective=True, danger_map=danger_a)
+
+    assert not seat_doomed(s_a, 1, action_filter, danger_a, k=8)
+    assert not seat_doomed(s_a, 1, action_filter, danger_a, k=1)
+    assert placement_dooms(s_a, 0, action_filter, 8, m0_a) is True
+    assert placement_dooms(s_a, 0, action_filter, 1, m0_a) is True
+    assert placement_dooms(s_a, 1, action_filter, 8, m1_a) is False
+
+    # (b) Open board
+    s_b = _pillars_only_state()
+    s_b.players[0].r, s_b.players[0].c = 4.5, 3.5
+    s_b.players[1].r, s_b.players[1].c = 4.5, 4.5
+    danger_b = compute_danger_map(s_b)
+    m0_b = action_filter.get_action_mask(s_b, 0, ego_perspective=True, danger_map=danger_b)
+    assert placement_dooms(s_b, 0, action_filter, 8, m0_b) is False
+
+    # (c) Doomed
+    s_c = _pillars_only_state()
+    s_c.grid[1, 0] = TileType.BRICK
+    s_c.players[0].r, s_c.players[0].c = 0.5, 0.5
+    s_c.players[1].r, s_c.players[1].c = 8.5, 8.5
+    s_c.bombs.append(BombState(id=0, owner_id=1, r=0.5, c=1.5, timer=4, blast_radius=1))
+    s_c.next_bomb_id = 1
+    danger_c = compute_danger_map(s_c)
+    m0_c = action_filter.get_action_mask(s_c, 0, ego_perspective=True, danger_map=danger_c)
+    m1_c = action_filter.get_action_mask(s_c, 1, ego_perspective=True, danger_map=danger_c)
+
+    assert seat_doomed(s_c, 0, action_filter, danger_c, k=8) is True
+    assert seat_doomed(s_c, 1, action_filter, danger_c, k=8) is False
+    assert placement_dooms(s_c, 0, action_filter, 8, m0_c) is False
+    assert placement_dooms(s_c, 1, action_filter, 8, m1_c) is False
+
+
+def test_critic_bits_are_ego_and_per_seat() -> None:
+    """Contract: env._decision_masks populates env._critic_bits in ego order per seat, identical in
+    heuristic mode without incrementing heuristic doomed decisions."""
+    from bomberman_rl.training.vec_env import BombermanMatchEnv
+
+    # State (a): corner trap
+    s_a = _pillars_only_state()
+    s_a.grid[1, 0] = TileType.BRICK
+    s_a.players[0].r, s_a.players[0].c = 0.5, 1.5
+    s_a.players[1].r, s_a.players[1].c = 0.5, 0.5
+
+    env_sp = BombermanMatchEnv(seed=0, opponent_mix=(1.0, 0.0, 0.0))
+    env_sp.reset(seed=0)
+    env_sp.env.state = s_a.clone()
+    env_sp.reward_tracker.reset(env_sp.env.state)
+    danger_a = compute_danger_map(env_sp.env.state)
+    env_sp._decision_masks(danger_a)
+
+    np.testing.assert_array_equal(env_sp._critic_bits[0], np.array([0, 0, 1, 0], dtype=np.float32))
+    np.testing.assert_array_equal(env_sp._critic_bits[1], np.array([0, 0, 0, 1], dtype=np.float32))
+
+    # State (c): P0 doomed
+    s_c = _pillars_only_state()
+    s_c.grid[1, 0] = TileType.BRICK
+    s_c.players[0].r, s_c.players[0].c = 0.5, 0.5
+    s_c.players[1].r, s_c.players[1].c = 8.5, 8.5
+    s_c.bombs.append(BombState(id=0, owner_id=1, r=0.5, c=1.5, timer=4, blast_radius=1))
+    s_c.next_bomb_id = 1
+
+    env_sp.env.state = s_c.clone()
+    env_sp.reward_tracker.reset(env_sp.env.state)
+    danger_c = compute_danger_map(env_sp.env.state)
+    env_sp._decision_masks(danger_c)
+
+    np.testing.assert_array_equal(env_sp._critic_bits[0], np.array([1, 0, 0, 0], dtype=np.float32))
+    np.testing.assert_array_equal(env_sp._critic_bits[1], np.array([0, 1, 0, 0], dtype=np.float32))
+
+    # Repeat in heuristic mode
+    env_heur = BombermanMatchEnv(seed=0, opponent_mix=(0.0, 0.0, 1.0))
+    env_heur.reset(seed=0)
+    env_heur.env.state = s_a.clone()
+    env_heur.reward_tracker.reset(env_heur.env.state)
+    danger_h = compute_danger_map(env_heur.env.state)
+    m0, m1 = env_heur._decision_masks(danger_h)
+
+    np.testing.assert_array_equal(env_heur._critic_bits[0], np.array([0, 0, 1, 0], dtype=np.float32))
+    np.testing.assert_array_equal(env_heur._critic_bits[1], np.array([0, 0, 0, 1], dtype=np.float32))
+    base_1 = env_heur.action_filter.get_action_mask(env_heur.env.state, 1, ego_perspective=True, danger_map=danger_h)
+    np.testing.assert_array_equal(m1["move_mask"], base_1["move_mask"])
+    np.testing.assert_array_equal(m1["bomb_mask"], base_1["bomb_mask"])
+    assert env_heur._match_stats.p1_doomed_decisions == 0
+
+
+def test_kill_op_distance_filter_is_exact() -> None:
+    """Contract: on 2 000 seeded corpus states, filtered and unfiltered placement_dooms agree for both seats."""
+    from bomberman_rl.rl.threats import placement_dooms
+    action_filter = SafetyActionFilter()
+    corpus = _powered_up_corpus()
+    assert len(corpus) >= 1000
+
+    count = 0
+    disagreements = 0
+    for state, _ in corpus:
+        for placer in (0, 1):
+            mask = action_filter.get_action_mask(state, placer, ego_perspective=True)
+            res_opt = placement_dooms(state, placer, action_filter, 8, mask)
+            res_raw = placement_dooms(state, placer, action_filter, 8, mask, skip_distance_filter=True)
+            if res_opt != res_raw:
+                disagreements += 1
+            count += 1
+            if count >= 2000:
+                break
+        if count >= 2000:
+            break
+    assert count >= 2000
+    assert disagreements == 0
+
+
+def test_critic_bits_reach_vector_env_observations() -> None:
+    """Contract: SyncVectorEnv reset and step return obs with key 'critic' of shape (N, 4) with
+    values in {0, 1} matching each env's _critic_bits."""
+    from bomberman_rl.training.vec_env import SyncVectorEnv
+
+    s_env = SyncVectorEnv(num_envs=2, seed=42)
+    obs_0, mask_0, obs_1, mask_1, _ = s_env.reset(seed=42)
+    assert "critic" in obs_0 and "critic" in obs_1
+    assert obs_0["critic"].shape == (2, 4)
+    assert obs_1["critic"].shape == (2, 4)
+    assert set(np.unique(obs_0["critic"])).issubset({0.0, 1.0})
+    assert set(np.unique(obs_1["critic"])).issubset({0.0, 1.0})
+
+    for i in range(2):
+        np.testing.assert_array_equal(obs_0["critic"][i], s_env.envs[i]._critic_bits[0])
+        np.testing.assert_array_equal(obs_1["critic"][i], s_env.envs[i]._critic_bits[1])
+
+    actions_p0 = [(0, 0), (0, 0)]
+    actions_p1 = [(0, 0), (0, 0)]
+    obs_0, r, term, trunc, info, mask_0, obs_1, mask_1 = s_env.step(actions_p0, actions_p1)
+    assert "critic" in obs_0 and "critic" in obs_1
+    assert obs_0["critic"].shape == (2, 4)
+    assert obs_1["critic"].shape == (2, 4)
+    for i in range(2):
+        np.testing.assert_array_equal(obs_0["critic"][i], s_env.envs[i]._critic_bits[0])
+        np.testing.assert_array_equal(obs_1["critic"][i], s_env.envs[i]._critic_bits[1])
+    s_env.close()
+
