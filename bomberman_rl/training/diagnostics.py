@@ -47,6 +47,8 @@ class MatchStats:
     p1_died: bool = False
     p0_unforced_death: bool = False
     p1_unforced_death: bool = False
+    p0_fill_death: bool = False
+    p1_fill_death: bool = False
 
     @property
     def powerups_collected(self) -> int:
@@ -166,6 +168,9 @@ class BehaviorDiagnostics:
                 "suicide_rate_any": 0.0,
                 "timeout_rate": 0.0,
                 "double_ko_rate": 0.0,
+                "fill_death_rate": 0.0,
+                "p0_win_by_fill": 0.0,
+                "p0_loss_by_fill": 0.0,
                 "avg_match_length": 0.0,
                 "avg_bricks_destroyed": 0.0,
                 "buffs_collected": 0,
@@ -186,6 +191,9 @@ class BehaviorDiagnostics:
         suicides_any = sum(1 for m in self.matches if m.p0_suicide or m.p1_suicide)
         timeouts = sum(1 for m in self.matches if m.timeout)
         double_kos = sum(1 for m in self.matches if m.draw and not m.timeout)
+        fill_deaths = sum(1 for m in self.matches if m.p0_fill_death or m.p1_fill_death)
+        wins_by_fill = sum(1 for m in self.matches if m.winner == 0 and m.p1_fill_death)
+        losses_by_fill = sum(1 for m in self.matches if m.winner == 1 and m.p0_fill_death)
 
         total_ticks = sum(m.ticks for m in self.matches)
         total_bricks = sum(m.bricks_destroyed for m in self.matches)
@@ -216,6 +224,9 @@ class BehaviorDiagnostics:
             "suicide_rate_any": suicides_any / n,
             "timeout_rate": timeouts / n,
             "double_ko_rate": double_kos / n,
+            "fill_death_rate": fill_deaths / n,
+            "p0_win_by_fill": wins_by_fill / n,
+            "p0_loss_by_fill": losses_by_fill / n,
             "avg_match_length": total_ticks / n,
             "avg_bricks_destroyed": total_bricks / n,
             "buffs_collected": total_buffs,

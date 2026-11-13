@@ -16,6 +16,7 @@ import os
 import sys
 import torch
 
+from bomberman_rl.engine.config import SUDDEN_DEATH_START_TICK
 from bomberman_rl.training.evaluation import evaluate_policy
 from bomberman_rl.training.network import ActorCriticNetwork
 
@@ -51,6 +52,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Episode tick limit (default: the engine's MAX_TICKS)",
     )
     parser.add_argument("--device", type=str, default="cpu", help="Compute device (default: cpu)")
+    parser.add_argument(
+        "--sudden-death-start",
+        type=int,
+        default=SUDDEN_DEATH_START_TICK,
+        help="Tick of the first sudden-death fill event of every match; -1 disables sudden death "
+        f"(default: {SUDDEN_DEATH_START_TICK})",
+    )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
         "--greedy",
@@ -106,9 +114,10 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     kwargs = {} if args.max_ticks is None else {"max_episode_ticks": args.max_ticks}
+    sudden_death_start = None if args.sudden_death_start < 0 else args.sudden_death_start
     results = evaluate_policy(
         policy, opponent, num_matches=args.matches, seed=args.seed, device=args.device,
-        greedy=args.greedy, greedy_move=args.greedy_move, **kwargs
+        greedy=args.greedy, greedy_move=args.greedy_move, sudden_death_start=sudden_death_start, **kwargs
     )
     if args.greedy:
         actions_label = "greedy (argmax)"
@@ -120,6 +129,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Opponent: {opponent_label}")
     print(f"Matches:  {args.matches} (seed {args.seed})")
     print(f"Actions:  {actions_label}")
+    print(f"Sudden death: {'off' if sudden_death_start is None else f'from tick {sudden_death_start}'}")
     print(format_table(results))
     return 0
 

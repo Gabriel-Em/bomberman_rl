@@ -2,6 +2,8 @@
 
 from enum import IntEnum
 
+import numpy as np
+
 # Time & Tick Rate
 TICK_RATE: int = 20
 DT: float = 1.0 / TICK_RATE  # 0.05 seconds
@@ -43,6 +45,10 @@ SHIELD_DURATION: int = 100  # ticks (5.0 seconds)
 
 # Power-Up Drops
 POWERUP_DROP_PROB: float = 0.35
+
+# Sudden death: from ``start`` on, one point-symmetric pair of free tiles per interval turns into pillars.
+SUDDEN_DEATH_START_TICK: int = 2400
+SUDDEN_DEATH_INTERVAL: int = 30
 
 
 class TileType(IntEnum):
@@ -92,3 +98,45 @@ POWERUP_PROBABILITIES: dict[PowerUpType, float] = {
 
 POWERUP_TYPES_LIST: list[PowerUpType] = list(POWERUP_PROBABILITIES.keys())
 POWERUP_WEIGHTS_LIST: list[float] = [POWERUP_PROBABILITIES[p] for p in POWERUP_TYPES_LIST]
+
+
+def _fill_first_tiles() -> list[tuple[int, int]]:
+    """First tile of each fill event: the outer ring clockwise from the top-left corner, then each inner ring."""
+    ring_0 = [(0, c) for c in range(GRID_SIZE)] + [(r, GRID_SIZE - 1) for r in range(1, GRID_SIZE - 1)]
+    ring_1 = [(1, 2), (1, 4), (1, 6), (2, 7), (4, 7), (6, 7)]
+    ring_2 = [(2, c) for c in range(2, 7)] + [(3, 6), (4, 6), (5, 6)]
+    ring_3 = [(3, 4), (4, 5)]
+    return ring_0 + ring_1 + ring_2 + ring_3
+
+
+def _build_fill_events() -> tuple[tuple[tuple[int, int], ...], ...]:
+    last = GRID_SIZE - 1
+    events: list[tuple[tuple[int, int], ...]] = []
+    for r, c in _fill_first_tiles():
+        events.append(((r, c), (last - r, last - c)))
+    events.append(((last // 2, last // 2),))
+    return tuple(events)
+
+
+# Tiles filled by each event: 32 mirror pairs, then the centre. Event ``i`` happens ``i * SUDDEN_DEATH_INTERVAL``
+# ticks after the start.
+FILL_EVENTS: tuple[tuple[tuple[int, int], ...], ...] = _build_fill_events()
+
+# Offset of an unscheduled tile (a pillar), far beyond any tick.
+FILL_NEVER_OFFSET: int = 1 << 30
+
+
+def _build_fill_tick_offsets() -> np.ndarray:
+    offsets = np.full((GRID_SIZE, GRID_SIZE), FILL_NEVER_OFFSET, dtype=np.int32)
+    for index, event in enumerate(FILL_EVENTS):
+        for r, c in event:
+            offsets[r, c] = index * SUDDEN_DEATH_INTERVAL
+    offsets.setflags(write=False)
+    return offsets
+
+
+# Ticks after the start at which each tile is filled (``FILL_NEVER_OFFSET`` for the pillars).
+FILL_TICK_OFFSET: np.ndarray = _build_fill_tick_offsets()
+
+# Offset of the last event.
+FILL_LAST_OFFSET: int = (len(FILL_EVENTS) - 1) * SUDDEN_DEATH_INTERVAL

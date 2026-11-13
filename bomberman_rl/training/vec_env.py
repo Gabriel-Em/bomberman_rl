@@ -34,6 +34,7 @@ from bomberman_rl.rl.rewards import DEFAULT_GAMMA, RewardTracker
 from bomberman_rl.rl.action_filter import (
     SafetyActionFilter,
     commitment_rows,
+    has_pending_threat,
     is_bomb_placement_safe,
     move_enters_flame,
     prune_committed_fatal_actions,
@@ -212,11 +213,13 @@ class BombermanMatchEnv:
         opponent_mix: tuple[float, float, float] = DEFAULT_OPPONENT_MIX,
         decision_interval: int = DECISION_INTERVAL_TICKS,
         audit_deaths: bool = False,
+        sudden_death_start: int | None = None,
     ) -> None:
         """``audit_deaths`` keeps, per policy seat, a clone of the state and the executed action of its latest
         non-doomed decision, and classifies each policy-seat death as unforced when that action was already
         fatal against an inert opponent (``MatchStats.p{i}_unforced_death``). Evaluation-only: it costs one
-        state clone per policy-seat decision and one engine search per death."""
+        state clone per policy-seat decision and one engine search per death. ``sudden_death_start`` is the tick of
+        the first fill event of every match (``None`` = no sudden death)."""
         if isinstance(decision_interval, bool) or not isinstance(decision_interval, int) or decision_interval < 1:
             raise ValueError(f"decision_interval must be an int >= 1, got {decision_interval!r}")
         self.decision_interval = decision_interval
@@ -224,7 +227,8 @@ class BombermanMatchEnv:
         self.rng = np.random.RandomState(seed)
         self.opponent_mix = tuple(float(x) for x in opponent_mix)
         self.max_episode_ticks = max_episode_ticks
-        self.env = BombermanEnv(seed=seed, max_ticks=max_episode_ticks)
+        self.sudden_death_start = sudden_death_start
+        self.env = BombermanEnv(seed=seed, max_ticks=max_episode_ticks, sudden_death_start=sudden_death_start)
         self.obs_builder = ObservationBuilder()
         self._danger = np.zeros((GRID_SIZE, GRID_SIZE), dtype=np.float32)
         self.reward_tracker = RewardTracker(gamma=gamma)
@@ -318,7 +322,7 @@ class BombermanMatchEnv:
         masks: list[dict[str, np.ndarray]] = []
         for seat in (0, 1):
             base = self.action_filter.get_action_mask(state, seat, ego_perspective=True, danger_map=danger)
-            if rows is None and (state.bombs or (state.flame_timer > 0).any()):
+            if rows is None and has_pending_threat(state):
                 rows = commitment_rows(state, danger)
             pruned_masks, _, seat_doom = prune_committed_fatal_actions(
                 state, seat, base, danger, self.decision_interval, ego_perspective=True, rows=rows
@@ -358,7 +362,7 @@ class BombermanMatchEnv:
         rows = None
         for seat in (0, 1):
             base = self.action_filter.get_action_mask(state, seat, ego_perspective=True, danger_map=danger)
-            if rows is None and (state.bombs or (state.flame_timer > 0).any()):
+            if rows is None and has_pending_threat(state):
                 rows = commitment_rows(state, danger)
             pruned_masks, pruned, doomed = prune_committed_fatal_actions(
                 state, seat, base, danger, self.decision_interval, ego_perspective=True, rows=rows
@@ -512,8 +516,14 @@ class BombermanMatchEnv:
                     continue
                 tr, tc = player.tile
                 in_bounds = 0 <= tr < GRID_SIZE and 0 <= tc < GRID_SIZE
-                mask = int(state_after.flame_owner_mask[tr, tc]) if in_bounds else 0
-                if mask == 0 and in_bounds:
+                # A player on a tile that turned into a pillar this tick died to the fill: no flame credit
+                fill_death = bool(
+                    in_bounds
+                    and state_after.grid[tr, tc] == TileType.PILLAR
+                    and state_before.grid[tr, tc] != TileType.PILLAR
+                )
+                mask = int(state_after.flame_owner_mask[tr, tc]) if in_bounds and not fill_death else 0
+                if mask == 0 and in_bounds and not fill_death:
                     mask = int(state_before.flame_owner_mask[tr, tc])
                 killed_by_opponent = bool(mask & (1 << (1 - pid)))
                 suicide = bool(mask & (1 << pid)) and not killed_by_opponent
@@ -521,10 +531,12 @@ class BombermanMatchEnv:
                     stats.p0_died = True
                     stats.p0_killed_by_opponent = killed_by_opponent
                     stats.p0_suicide = suicide
+                    stats.p0_fill_death = fill_death
                 else:
                     stats.p1_died = True
                     stats.p1_killed_by_opponent = killed_by_opponent
                     stats.p1_suicide = suicide
+                    stats.p1_fill_death = fill_death
             stats.timeout = bool(truncated and state_after.players[0].alive and state_after.players[1].alive)
 
         return TickResult(
@@ -709,6 +721,7 @@ class SyncVectorEnv:
         gamma: float = DEFAULT_GAMMA,
         opponent_mix: tuple[float, float, float] = DEFAULT_OPPONENT_MIX,
         decision_interval: int = DECISION_INTERVAL_TICKS,
+        sudden_death_start: int | None = None,
     ) -> None:
         self.num_envs = num_envs
         self.envs = [
@@ -719,6 +732,7 @@ class SyncVectorEnv:
                 gamma=gamma,
                 opponent_mix=opponent_mix,
                 decision_interval=decision_interval,
+                sudden_death_start=sudden_death_start,
             )
             for i in range(num_envs)
         ]
@@ -870,6 +884,7 @@ def _worker_fn(
     gamma: float = DEFAULT_GAMMA,
     opponent_mix: tuple[float, float, float] = DEFAULT_OPPONENT_MIX,
     decision_interval: int = DECISION_INTERVAL_TICKS,
+    sudden_death_start: int | None = None,
 ) -> None:
     env = BombermanMatchEnv(
         seed=seed,
@@ -878,6 +893,7 @@ def _worker_fn(
         gamma=gamma,
         opponent_mix=opponent_mix,
         decision_interval=decision_interval,
+        sudden_death_start=sudden_death_start,
     )
     while True:
         try:
@@ -916,6 +932,7 @@ class AsyncVectorEnv:
         gamma: float = DEFAULT_GAMMA,
         opponent_mix: tuple[float, float, float] = DEFAULT_OPPONENT_MIX,
         decision_interval: int = DECISION_INTERVAL_TICKS,
+        sudden_death_start: int | None = None,
     ) -> None:
         self.num_envs = num_envs
         self.closed = False
@@ -929,7 +946,10 @@ class AsyncVectorEnv:
             w_seed = None if seed is None else seed + i
             proc = ctx.Process(
                 target=_worker_fn,
-                args=(child_pipe, w_seed, escape_guidance_prob, max_episode_ticks, gamma, opponent_mix, decision_interval),
+                args=(
+                    child_pipe, w_seed, escape_guidance_prob, max_episode_ticks, gamma, opponent_mix,
+                    decision_interval, sudden_death_start,
+                ),
                 daemon=True,
             )
             proc.start()

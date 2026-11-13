@@ -6,6 +6,7 @@ import argparse
 import sys
 import torch
 
+from bomberman_rl.engine.config import SUDDEN_DEATH_START_TICK
 from bomberman_rl.training import (
     PPOTrainer,
     ActorCriticNetwork,
@@ -135,6 +136,13 @@ def parse_args() -> argparse.Namespace:
         "(default: --num-epochs)",
     )
     parser.add_argument(
+        "--sudden-death-start",
+        type=int,
+        default=SUDDEN_DEATH_START_TICK,
+        help="Tick of the first sudden-death fill event of every match; -1 disables sudden death "
+        f"(default: {SUDDEN_DEATH_START_TICK})",
+    )
+    parser.add_argument(
         "--show-telemetry",
         action="store_true",
         default=False,
@@ -212,6 +220,7 @@ def main() -> int:
         critic_calibration_generations=args.critic_calibration_generations,
         critic_epochs=args.critic_epochs,
         show_telemetry=args.show_telemetry,
+        sudden_death_start=None if args.sudden_death_start < 0 else args.sudden_death_start,
     )
 
     if args.resume is not None:

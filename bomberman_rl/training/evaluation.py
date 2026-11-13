@@ -64,6 +64,7 @@ def evaluate_policy(
     device: str = "cpu",
     greedy: bool = False,
     greedy_move: bool = False,
+    sudden_death_start: int | None = None,
 ) -> dict[str, float]:
     """Play ``num_matches`` full matches with masks identical to training (escape guidance 0).
 
@@ -90,6 +91,11 @@ def evaluate_policy(
     decision was already fatal against an inert opponent (an engine rollout decides), that is, when the
     action filter kept an action that could not be survived; it is forced otherwise, when the opponent's
     bombs or kicks decided it. ``unforced_death_rate`` is the filter-integrity metric.
+
+    ``sudden_death_start`` is the tick of the first fill event of every match (``None`` = no sudden death;
+    with it set the last fill comes before the tick limit, so no match times out). ``fill_death_rate`` is
+    the share of matches in which a player died to the fill, ``p0_win_by_fill`` the share player 0 won
+    because player 1 died to it and ``p0_loss_by_fill`` the share player 0 lost by dying to it.
     """
     if num_matches <= 0:
         raise ValueError("num_matches must be positive")
@@ -117,6 +123,7 @@ def evaluate_policy(
             max_episode_ticks=max_episode_ticks,
             opponent_mix=opponent_mix,
             audit_deaths=True,
+            sudden_death_start=sudden_death_start,
         )
         for i in range(num_matches)
     ]
@@ -233,6 +240,9 @@ def evaluate_policy(
         "doomed_decision_rate": doomed / decisions if decisions > 0 else 0.0,
         "unforced_death_rate": unforced_deaths / n,
         "forced_death_rate": forced_deaths / n,
+        "fill_death_rate": float(motor["fill_death_rate"]),
+        "p0_win_by_fill": float(motor["p0_win_by_fill"]),
+        "p0_loss_by_fill": float(motor["p0_loss_by_fill"]),
         "mean_tile_distance": float(np.mean(p0_tile_distances)) if p0_tile_distances else 0.0,
         "close_share": float(sum(1 for d in p0_tile_distances if d <= 3) / len(p0_tile_distances)) if p0_tile_distances else 0.0,
         "kill_op_per_match": p0_kill_ops / n,

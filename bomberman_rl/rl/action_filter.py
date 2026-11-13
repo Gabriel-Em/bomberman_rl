@@ -242,6 +242,19 @@ def move_enters_flame(state: GameState, player_id: int, world_move: int) -> bool
 # Tick sentinel for tiles that no blast reaches.
 NO_EXPLOSION_TICK: int = 1_000_000
 
+# Ticks ahead within which scheduled fills enter the explosion rows. A tile is a refuge at a decision boundary
+# ``t`` when it is left alone for more than BOMB_TIMER ticks after ``t``, so the rows reach BOMB_TIMER ticks past
+# the escapes the searches follow. While a fill is pending, a tile filled later than that counts as filled at
+# FILL_HORIZON + 1 (a lower bound): it is a refuge only at the boundaries where that bound still leaves BOMB_TIMER
+# ticks, and no tile with a tick above FILL_HORIZON counts as a threat.
+FILL_HORIZON: int = 2 * BOMB_TIMER
+
+
+def has_pending_threat(state: GameState) -> bool:
+    """True if a bomb, a flame or a scheduled fill (within ``FILL_HORIZON`` ticks) can threaten a player."""
+    return bool(state.bombs) or bool((state.flame_timer > 0).any()) or state.fill_pending(FILL_HORIZON)
+
+
 # World move index of each ego move index (and back): the 180-degree flip of player one's frame.
 _FLIP_MOVE: tuple[int, ...] = (0, 2, 1, 4, 3)
 
@@ -298,12 +311,12 @@ def commitment_rows(state: GameState, danger_map: np.ndarray) -> list[list[int]]
     Without a moving bomb this is ``explosion_ticks_from_danger(danger_map).tolist()``. A rolling bomb
     explodes at an unknown tile of its path, so its blast is the union of the blasts it would have from
     every tile of the path (see ``_roll_path``, other moving bombs left where they are), and each tile
-    takes the earliest tick of the union.
+    takes the earliest tick of the union. While a fill is pending, a tile takes the tick of its fill when
+    that is earlier (``FILL_HORIZON + 1`` when the fill is further away): a filled tile is lethal from then
+    on, like a burnt one.
     """
     ticks = explosion_ticks_from_danger(danger_map)
     moving = [b for b in state.bombs if b.velocity_r != 0.0 or b.velocity_c != 0.0]
-    if not moving:
-        return ticks.tolist()
     for bomb in moving:
         for tr, tc in _roll_path(state, bomb)[1:]:
             relocated = BombState(
@@ -312,15 +325,18 @@ def commitment_rows(state: GameState, danger_map: np.ndarray) -> list[list[int]]
             shadow = copy.copy(state)
             shadow.bombs = [relocated if b is bomb else b for b in state.bombs]
             np.minimum(ticks, explosion_ticks_from_danger(compute_danger_map(shadow)), out=ticks)
+    fill = state.fill_countdown(FILL_HORIZON)
+    if fill is not None:
+        np.minimum(ticks, np.where(fill > 0, fill, FILL_HORIZON + 1), out=ticks)
     return ticks.tolist()
 
 
 def _latest_tick(rows: list[list[int]]) -> int:
-    """Largest finite explosion tick in ``rows`` (``-1`` when no tile is threatened)."""
+    """Largest explosion tick within ``FILL_HORIZON`` in ``rows`` (``-1`` when no tile is threatened)."""
     latest = -1
     for row in rows:
         for t in row:
-            if latest < t < NO_EXPLOSION_TICK:
+            if latest < t <= FILL_HORIZON:
                 latest = t
     return latest
 
@@ -351,7 +367,7 @@ def _timed_escape(
     if not (0 <= pr < GRID_SIZE and 0 <= pc < GRID_SIZE):
         return False
     start_tick = rows[pr][pc]
-    if start_tick >= NO_EXPLOSION_TICK:
+    if start_tick - t0 > BOMB_TIMER:
         return True
     if start_tick <= t0:
         return False
@@ -384,7 +400,7 @@ def _timed_escape(
         if travel > best[(r, c)]:
             continue
         tick = rows[r][c]
-        if tick >= NO_EXPLOSION_TICK:
+        if tick - (t0 + int(travel) + 1) > BOMB_TIMER:
             return True
         leave_travel = travel + per_tile
         for dr, dc in _CARDINAL_DIRS:
@@ -405,8 +421,9 @@ def has_timed_escape(
     """True if ``player`` can reach a blast-free tile before the tiles on the way burn.
 
     ``explosion_ticks`` is the result of ``explosion_ticks_from_danger`` (ticks from the start of the
-    decision) and ``t0`` is the tick at which the player stands at its current position. A blast-free
-    tile has no pending blast, no flame and no bomb. The path is 4-connected over empty tiles, through
+    decision) or ``commitment_rows`` and ``t0`` is the tick at which the player stands at its current
+    position. A blast-free tile has no pending blast, no flame, no bomb and no fill within ``BOMB_TIMER``
+    ticks of the tick the player gets there. The path is 4-connected over empty tiles, through
     bomb tiles only with bomb-pass, and each tile on it, the start tile included, must be left no later
     than the tick it starts burning (a tie counts as left in time). A tile takes
     ``1 / (speed * DT)`` ticks to cross; leaving the start tile takes the exact distance from the
@@ -421,7 +438,7 @@ def has_timed_escape(
 
 
 def _scope_has_danger(rows: list[list[int]], pr: int, pc: int, reach: int) -> bool:
-    """True if any tile within ``reach`` rows and columns of ``(pr, pc)`` has danger > 0."""
+    """True if any tile within ``reach`` rows and columns of ``(pr, pc)`` has danger > 0 (a tick within ``FILL_HORIZON``)."""
     r0 = 0 if pr - reach < 0 else pr - reach
     r1 = 8 if pr + reach > 8 else pr + reach
     c0 = 0 if pc - reach < 0 else pc - reach
@@ -429,7 +446,7 @@ def _scope_has_danger(rows: list[list[int]], pr: int, pc: int, reach: int) -> bo
     for r in range(r0, r1 + 1):
         row = rows[r]
         for c in range(c0, c1 + 1):
-            if row[c] < NO_EXPLOSION_TICK:
+            if row[c] <= FILL_HORIZON:
                 return True
     return False
 
@@ -455,7 +472,7 @@ def _path_has_danger(rows: list[list[int]], pr: int, pc: int, world_move: int, r
     for r in range(r0, r1 + 1):
         row = rows[r]
         for c in range(c0, c1 + 1):
-            if row[c] < NO_EXPLOSION_TICK:
+            if row[c] <= FILL_HORIZON:
                 return True
     return False
 
@@ -465,9 +482,22 @@ _MOVEMENT_POWERUPS: np.ndarray = np.zeros(len(PowerUpType), dtype=bool)
 _MOVEMENT_POWERUPS[[PowerUpType.SPEED_UP, PowerUpType.KICK, PowerUpType.BOMB_PASS, PowerUpType.SHIELD]] = True
 
 
+_FILL_MOVEMENT_POWERUPS: np.ndarray = _MOVEMENT_POWERUPS.copy()
+_FILL_MOVEMENT_POWERUPS[PowerUpType.SHIELD] = False
+
+
+def _search_shield(state: GameState, player: PlayerState) -> int:
+    """Ticks of shield the escape searches may rely on: none while a fill is pending (a shield does not protect
+    against it), the player's own shield otherwise."""
+    return 0 if state.fill_pending(FILL_HORIZON) else player.shield_timer
+
+
 def _movement_pickups(state: GameState) -> dict[tuple[int, int], PowerUpType]:
-    """Tile -> power-up for every exposed power-up that changes a player's movement or shield."""
-    mask = _MOVEMENT_POWERUPS[state.powerups]
+    """Tile -> power-up for every exposed power-up that changes a player's movement or shield.
+
+    While a fill is pending a shield power-up is left out: the searches do not count on shields then.
+    """
+    mask = (_FILL_MOVEMENT_POWERUPS if state.fill_pending(FILL_HORIZON) else _MOVEMENT_POWERUPS)[state.powerups]
     if not mask.any():
         return {}
     return {(int(r), int(c)): PowerUpType(int(state.powerups[r, c])) for r, c in zip(*np.nonzero(mask))}
@@ -647,7 +677,7 @@ def _decision_escape(
     to the result and may be shared by every search over the same ``rows``, ``walkable``, ``bomb_tiles``
     and ``pickups``.
     """
-    if rows[int(r)][int(c)] >= NO_EXPLOSION_TICK:
+    if rows[int(r)][int(c)] - t > BOMB_TIMER:
         return True
     key = (round(r, 3), round(c, 3), t, player.speed, player.can_kick, player.bomb_pass, shield_until, consumed)
     cached = memo.get(key)
@@ -727,13 +757,13 @@ def _kick_rollout_survives(state: GameState, player_id: int, world_move: int, k:
             return False
     player = rolled.players[player_id]
     rows = commitment_rows(rolled, compute_danger_map(rolled))
-    if rows[int(player.r)][int(player.c)] >= NO_EXPLOSION_TICK:
+    if rows[int(player.r)][int(player.c)] > BOMB_TIMER:
         return True
     resting = _relocate_rolling_bombs(rolled)
     walkable = (resting.grid == TileType.EMPTY).tolist()
     bomb_tiles = {b.tile for b in resting.bombs}
     return _decision_escape(
-        resting, rows, walkable, bomb_tiles, player, player.r, player.c, 0, k, {}, player.shield_timer,
+        resting, rows, walkable, bomb_tiles, player, player.r, player.c, 0, k, {}, _search_shield(rolled, player),
         _movement_pickups(resting),
     )
 
@@ -772,7 +802,7 @@ def _move_survives(
             alive, r, c = moved
         if not alive:
             return False
-    if rows[int(r)][int(c)] >= NO_EXPLOSION_TICK:
+    if rows[int(r)][int(c)] - ticks > BOMB_TIMER:
         return True
     return _decision_escape(
         state, rows, walkable, bomb_tiles, player, r, c, ticks, ticks, memo, shield_until, pickups, consumed
@@ -791,14 +821,14 @@ def prune_committed_fatal_actions(
 ) -> tuple[dict[str, np.ndarray], bool, bool]:
     """Remove from ``masks`` every legal action that is fatal once committed for a whole decision.
 
-    An action is fatal when, with bombs exploding at the ticks of ``commitment_rows`` (chain-aware, a
-    rolling bomb detonating anywhere on its path), an inert opponent and the action held for
+    An action is fatal when, with bombs exploding and tiles being filled at the ticks of ``commitment_rows``
+    (chain-aware, a rolling bomb detonating anywhere on its path), an inert opponent and the action held for
     ``decision_interval`` ticks, the player either dies during those ticks or is left with no
     decision-consistent escape (see ``_decision_escape``). A move that pushes a bomb is simulated with the
     engine. ``PLACE_BOMB`` adds the placer's new bomb with a full fuse and holds position. A shield
-    protects the player only for its own ticks; a player whose shield outlasts every known threat (the
-    latest explosion tick plus the flame duration), a dead player, and a decision with no danger within
-    reach and no legal placement are returned unchanged.
+    protects the player only for its own ticks, and not at all while a fill is pending; a player whose shield
+    outlasts every known threat (the latest explosion tick plus the flame duration), a dead player, and a
+    decision with no danger within reach and no legal placement are returned unchanged.
 
     ``rows`` are the explosion ticks (``commitment_rows``), computed when ``None``. With ``share_memo``
     the escape searches of all moves of the decision share one memo.
@@ -820,7 +850,7 @@ def prune_committed_fatal_actions(
     move_mask = masks["move_mask"]
     bomb_mask = masks["bomb_mask"]
     place_legal = bool(bomb_mask[BombAction.PLACE_BOMB])
-    has_threat = bool(state.bombs) or bool((state.flame_timer > 0).any())
+    has_threat = has_pending_threat(state)
     if not (has_threat or place_legal):
         return masks, False, False
 
@@ -830,7 +860,7 @@ def prune_committed_fatal_actions(
 
     if rows is None:
         rows = commitment_rows(state, danger_map)
-    shield_until = player.shield_timer
+    shield_until = _search_shield(state, player)
     shield_covers_moves = shield_until > 0 and shield_until >= _latest_tick(rows) + FLAME_DURATION
     if shield_covers_moves and shield_until >= BOMB_TIMER + FLAME_DURATION:
         return masks, False, False

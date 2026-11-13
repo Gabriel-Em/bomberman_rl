@@ -160,6 +160,7 @@ class PPOTrainer:
         max_episode_ticks: int = MAX_TICKS,
         opponent_mix: tuple[float, float, float] = DEFAULT_OPPONENT_MIX,
         decision_interval: int = DECISION_INTERVAL_TICKS,
+        sudden_death_start: int | None = None,
     ) -> None:
         self.device = torch.device(device)
         self.num_envs = num_envs
@@ -193,6 +194,7 @@ class PPOTrainer:
         self.seed = seed
         self.show_telemetry = show_telemetry
         self.max_episode_ticks = max_episode_ticks
+        self.sudden_death_start = sudden_death_start
         self.opponent_mix = tuple(float(x) for x in opponent_mix)
         # Private generator for unbiased replay sampling; never touches global NumPy state
         self._replay_rng = np.random.default_rng(seed)
@@ -299,6 +301,7 @@ class PPOTrainer:
             gamma=self.gamma,
             opponent_mix=self.opponent_mix,
             decision_interval=self.decision_interval,
+            sudden_death_start=self.sudden_death_start,
         )
 
     def toggle_telemetry(self, show: bool | None = None) -> bool:
@@ -489,6 +492,7 @@ class PPOTrainer:
             opponent_mix=(1.0, 0.0, 0.0),
             gamma=self.gamma,
             decision_interval=self.decision_interval,
+            sudden_death_start=self.sudden_death_start,
         )
         obs_0, mask_0, obs_1, mask_1, _ = env.reset(seed=showcase_seed)
 

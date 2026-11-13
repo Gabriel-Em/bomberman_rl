@@ -17,6 +17,7 @@ from bomberman_rl.rl.observation import compute_danger_map
 from bomberman_rl.rl.action_filter import (
     SafetyActionFilter,
     commitment_rows,
+    has_pending_threat,
     prune_committed_fatal_actions,
 )
 
@@ -40,7 +41,7 @@ def seat_doomed(
         danger = compute_danger_map(state)
     if base_masks is None:
         base_masks = action_filter.get_action_mask(state, seat, ego_perspective=True, danger_map=danger)
-    if rows is None and (state.bombs or (state.flame_timer > 0).any()):
+    if rows is None and has_pending_threat(state):
         rows = commitment_rows(state, danger)
     _, _, doomed = prune_committed_fatal_actions(
         state, seat, base_masks, danger, k, ego_perspective=True, rows=rows

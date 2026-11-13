@@ -5,6 +5,8 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from bomberman_rl.engine.config import (
+    FILL_LAST_OFFSET,
+    FILL_TICK_OFFSET,
     GRID_SIZE,
     SAFE_ZONE_P0,
     SAFE_ZONE_P1,
@@ -93,9 +95,10 @@ class GameState:
     tick: int = 0
     next_bomb_id: int = 0
     rng: np.random.Generator = field(default_factory=np.random.default_rng)
+    sudden_death_start: int | None = None  # tick of the first fill event; None = sudden death off
 
     @classmethod
-    def create_initial(cls, seed: int | None = None) -> GameState:
+    def create_initial(cls, seed: int | None = None, sudden_death_start: int | None = None) -> GameState:
         rng = np.random.default_rng(seed)
         grid = np.zeros((GRID_SIZE, GRID_SIZE), dtype=np.int8)
 
@@ -139,7 +142,24 @@ class GameState:
             tick=0,
             next_bomb_id=0,
             rng=rng,
+            sudden_death_start=sudden_death_start,
         )
+
+    def fill_pending(self, horizon: int) -> bool:
+        """True if some tile is filled within the next ``horizon`` ticks (never True when sudden death is off)."""
+        start = self.sudden_death_start
+        return start is not None and start - horizon <= self.tick < start + FILL_LAST_OFFSET
+
+    def fill_countdown(self, horizon: int) -> np.ndarray | None:
+        """Ticks until each tile is filled, for the tiles filled within ``horizon`` ticks (0 elsewhere).
+
+        A tile with count ``n`` is a pillar in the state ``n`` ticks later. Returns ``None`` when no fill is
+        pending within ``horizon`` (sudden death off, not started yet, or finished).
+        """
+        if not self.fill_pending(horizon):
+            return None
+        remaining = FILL_TICK_OFFSET + np.int32(self.sudden_death_start - self.tick)
+        return np.where((remaining > 0) & (remaining <= horizon), remaining, 0).astype(np.int32, copy=False)
 
     def clone(self) -> GameState:
         bg = type(self.rng.bit_generator)()
@@ -156,4 +176,5 @@ class GameState:
             tick=self.tick,
             next_bomb_id=self.next_bomb_id,
             rng=rng,
+            sudden_death_start=self.sudden_death_start,
         )

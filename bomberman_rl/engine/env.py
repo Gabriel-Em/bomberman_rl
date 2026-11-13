@@ -25,10 +25,16 @@ class BombermanEnv(gym.Env):
 
     metadata = {"render_modes": ["headless"], "render_fps": 20}
 
-    def __init__(self, seed: int | None = None, max_ticks: int = MAX_TICKS) -> None:
+    def __init__(
+        self,
+        seed: int | None = None,
+        max_ticks: int = MAX_TICKS,
+        sudden_death_start: int | None = None,
+    ) -> None:
         super().__init__()
         self.max_ticks = max_ticks
-        self.state: GameState = GameState.create_initial(seed)
+        self.sudden_death_start = sudden_death_start
+        self.state: GameState = GameState.create_initial(seed, sudden_death_start)
 
         # MultiDiscrete([5, 2]): 5 move actions (0: NOOP, 1: UP, 2: DOWN, 3: LEFT, 4: RIGHT),
         # 2 bomb actions (0: NOOP, 1: PLACE_BOMB) per player
@@ -120,7 +126,7 @@ class BombermanEnv(gym.Env):
         options: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         super().reset(seed=seed)
-        self.state = GameState.create_initial(seed)
+        self.state = GameState.create_initial(seed, self.sudden_death_start)
         obs = self._get_obs()
         info = self._get_info(winner=None, draw=False)
         return obs, info

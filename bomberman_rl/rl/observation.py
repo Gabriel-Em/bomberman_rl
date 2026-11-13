@@ -109,6 +109,10 @@ def compute_danger_map(state: GameState, out: np.ndarray | None = None) -> np.nd
     max(1.0 - effective_ticks_to_explosion / BOMB_TIMER, 1.0 / BOMB_TIMER), so a tile is in a
     blast path if and only if its danger is strictly positive.
     If an active flame is already present on the tile, sets the value to 1.0.
+
+    With sudden death on, a tile that is filled within BOMB_TIMER ticks has the same encoding for the ticks
+    left before the fill, combined with the bomb danger by maximum, and a bomb standing on such a tile
+    explodes when the tile is filled if that comes before its fuse ends. A filled tile is a pillar (danger 0).
     """
     if out is None:
         danger_map = np.zeros((GRID_SIZE, GRID_SIZE), dtype=np.float32)
@@ -119,6 +123,12 @@ def compute_danger_map(state: GameState, out: np.ndarray | None = None) -> np.nd
     # Active flame tiles are immediately lethal (0 ticks to impact)
     danger_map[state.flame_timer > 0] = 1.0
 
+    fill = state.fill_countdown(BOMB_TIMER)
+    if fill is not None:
+        fill_danger = np.maximum(1.0 - fill * (1.0 / BOMB_TIMER), 1.0 / BOMB_TIMER).astype(np.float32)
+        fill_danger[fill == 0] = 0.0
+        np.maximum(danger_map, fill_danger, out=danger_map)
+
     if not state.bombs:
         return danger_map
 
@@ -126,6 +136,14 @@ def compute_danger_map(state: GameState, out: np.ndarray | None = None) -> np.nd
     # Track the earliest explosion tick each tile experiences
     curr_grid = state.grid.copy()
     bomb_timers = {b.id: int(b.timer) for b in state.bombs}
+    if fill is not None:
+        # A bomb on a tile that is filled before its fuse ends explodes at the fill
+        for b in state.bombs:
+            tr, tc = b.tile
+            if 0 <= tr < GRID_SIZE and 0 <= tc < GRID_SIZE:
+                left = int(fill[tr, tc])
+                if 0 < left < bomb_timers[b.id]:
+                    bomb_timers[b.id] = left
     detonated_ids: set[int] = set()
     tile_earliest_tick: dict[tuple[int, int], int] = {}
 

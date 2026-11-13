@@ -16,6 +16,8 @@ from bomberman_rl.engine.config import (
     KICK_SPEED,
     MAX_BOMBS_LIMIT,
     MIN_BOMBS_LIMIT,
+    FILL_EVENTS,
+    SUDDEN_DEATH_INTERVAL,
     MAX_BLAST_RADIUS,
     MIN_BLAST_RADIUS,
     SHIELD_DURATION,
@@ -158,6 +160,10 @@ class BombermanPhysics:
                     BombermanPhysics.apply_powerup(player, PowerUpType(ptype))
                     state.powerups[pr, pc] = PowerUpType.NONE
 
+        # 6b. Sudden death: the tile scheduled for the tick this step ends on turns into a pillar
+        if state.sudden_death_start is not None and state.tick + 1 >= state.sudden_death_start:
+            BombermanPhysics.apply_sudden_death_fill(state)
+
         # 7. Bomb detonations & recursive chain reactions
         BombermanPhysics.resolve_explosions(state)
 
@@ -166,6 +172,32 @@ class BombermanPhysics:
 
         # 9. Increment tick counter
         state.tick += 1
+
+    @staticmethod
+    def apply_sudden_death_fill(state: GameState) -> None:
+        """Fill the tiles scheduled for the tick this step ends on (``state.tick + 1``), if any.
+
+        A filled tile becomes a pillar: a brick or power-up on it disappears (no power-up drop), its flame is
+        cleared, a bomb on or overlapping it detonates in this step's explosions with its owner's bit, and a
+        player whose centre is on it dies whatever its shield. A player that only overlaps it stays alive.
+        """
+        elapsed = state.tick + 1 - state.sudden_death_start
+        if elapsed % SUDDEN_DEATH_INTERVAL != 0:
+            return
+        index = elapsed // SUDDEN_DEATH_INTERVAL
+        if index >= len(FILL_EVENTS):
+            return
+        for r, c in FILL_EVENTS[index]:
+            state.grid[r, c] = TileType.PILLAR
+            state.powerups[r, c] = PowerUpType.NONE
+            state.flame_timer[r, c] = 0
+            state.flame_owner_mask[r, c] = 0
+            for bomb in state.bombs:
+                if bomb.timer > 1 and BombermanPhysics.bomb_overlaps_tile(bomb, r, c):
+                    bomb.timer = 1
+            for player in state.players:
+                if player.alive and player.tile == (r, c):
+                    player.alive = False
 
     @staticmethod
     def player_overlaps_tile(player: PlayerState, tr: int, tc: int) -> bool:
@@ -801,8 +833,10 @@ class BombermanPhysics:
 
             # Flame on bomb center tile
             if 0 <= br < GRID_SIZE and 0 <= bc < GRID_SIZE:
-                state.flame_timer[br, bc] = FLAME_DURATION
-                state.flame_owner_mask[br, bc] |= bits
+                # A bomb on a tile that has just been filled leaves no flame on the pillar
+                if state.grid[br, bc] != TileType.PILLAR:
+                    state.flame_timer[br, bc] = FLAME_DURATION
+                    state.flame_owner_mask[br, bc] |= bits
 
                 # Destroy existing exposed power-up on bomb tile if not newly spawned
                 if state.powerups[br, bc] != PowerUpType.NONE:
