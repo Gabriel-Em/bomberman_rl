@@ -50,6 +50,7 @@ def _policy_actions(
         np.stack([m["bomb_mask"] for m in sel_masks], axis=0),
         deterministic=deterministic,
         deterministic_move=deterministic_move,
+        bits=_stack_obs(sel_obs, "critic"),
     )
     return actions.cpu().numpy()
 

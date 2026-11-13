@@ -5,6 +5,7 @@ into MultiDiscrete action distributions (movement: 5, bomb: 2) and scalar value 
 """
 
 from __future__ import annotations
+from collections import OrderedDict
 from typing import Any
 import numpy as np
 import torch
@@ -82,6 +83,10 @@ class ActorCriticNetwork(nn.Module):
     Processes SPATIAL_CHANNELS-channel 9x9 spatial grid features through 3x3 residual blocks
     and SCALAR_DIM-dim normalized scalar stats, fused into movement and bomb action heads
     and a state-value critic head.
+
+    The four privileged bits (CRITIC_PRIVILEGED_DIM) enter through ``bit_proj``, a bias-free linear map added
+    to the scalar branch's activations before fusion. ``bit_proj`` is zero-initialised, and ``bits=None`` is
+    equivalent to all-zero bits, so a network with untouched ``bit_proj`` ignores the bits entirely.
     """
 
     def __init__(
@@ -121,6 +126,25 @@ class ActorCriticNetwork(nn.Module):
 
         self._init_weights()
 
+        # Privileged-bit input to the scalar branch, created after weight initialisation so it stays at zero
+        self.bit_proj = nn.Linear(CRITIC_PRIVILEGED_DIM, self.scalar_mlp[0].out_features, bias=False)
+        nn.init.zeros_(self.bit_proj.weight)
+
+    def load_state_dict(self, state_dict: Any, strict: bool = True, assign: bool = False) -> Any:
+        """Load a state dict; a dict without ``bit_proj.weight`` leaves that weight at zero.
+
+        Only the bit-input key may be absent; every other missing or unexpected key is handled as usual.
+        """
+        key = "bit_proj.weight"
+        if key not in state_dict:
+            patched = OrderedDict(state_dict)
+            patched[key] = torch.zeros_like(self.bit_proj.weight)
+            metadata = getattr(state_dict, "_metadata", None)
+            if metadata is not None:
+                patched._metadata = metadata
+            state_dict = patched
+        return super().load_state_dict(state_dict, strict=strict, assign=assign)
+
     def _init_weights(self) -> None:
         for m in self.modules():
             if isinstance(m, nn.Conv2d):
@@ -141,14 +165,18 @@ class ActorCriticNetwork(nn.Module):
         with torch.no_grad():
             self.bomb_head.bias.copy_(torch.tensor([1.0, -1.0]))
 
-    def extract_features(self, spatial: torch.Tensor, scalars: torch.Tensor) -> torch.Tensor:
-        """Fuse spatial convolutional representation and scalar embedding."""
+    def extract_features(
+        self, spatial: torch.Tensor, scalars: torch.Tensor, bits: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        """Fuse spatial convolutional representation and scalar embedding (plus the bit input, if given)."""
         x_spatial = F.relu(self.conv_in(spatial))
         x_spatial = self.res_blocks(x_spatial)
         x_spatial = F.relu(self.conv_1x1(x_spatial))
         flat_spatial = self.spatial_flatten(x_spatial)
 
         flat_scalar = self.scalar_mlp(scalars)
+        if bits is not None:
+            flat_scalar = flat_scalar + self.bit_proj(bits)
 
         fused = torch.cat([flat_spatial, flat_scalar], dim=-1)
         h = F.relu(self.fusion_fc1(fused))
@@ -159,13 +187,28 @@ class ActorCriticNetwork(nn.Module):
         self,
         spatial: torch.Tensor,
         scalars: torch.Tensor,
+        bits: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Compute unmasked movement logits, bomb logits, and critic state value."""
-        h = self.extract_features(spatial, scalars)
+        """Compute unmasked movement logits, bomb logits, and critic state value.
+
+        ``bits`` is the optional ``[B, CRITIC_PRIVILEGED_DIM]`` privileged-bit input; ``None`` equals zeros.
+        """
+        h = self.extract_features(spatial, scalars, bits)
         move_logits = self.movement_head(h)
         bomb_logits = self.bomb_head(h)
         values = self.critic_head(h).squeeze(-1)
         return move_logits, bomb_logits, values
+
+    @staticmethod
+    def _as_bits(bits: torch.Tensor | np.ndarray | None, device: torch.device) -> torch.Tensor | None:
+        """Coerce an optional bit input to a float32 ``[B, CRITIC_PRIVILEGED_DIM]`` tensor on ``device``."""
+        if bits is None:
+            return None
+        if not isinstance(bits, torch.Tensor):
+            bits = torch.as_tensor(bits, dtype=torch.float32, device=device)
+        else:
+            bits = bits.to(device=device, dtype=torch.float32)
+        return bits.unsqueeze(0) if bits.dim() == 1 else bits
 
     def _masked_head_logits(
         self,
@@ -218,6 +261,7 @@ class ActorCriticNetwork(nn.Module):
         bomb_mask: torch.Tensor | np.ndarray | None = None,
         deterministic: bool = False,
         deterministic_move: bool | None = None,
+        bits: torch.Tensor | np.ndarray | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
         """Sample actions under optional action masks and return probabilities and values.
 
@@ -226,7 +270,8 @@ class ActorCriticNetwork(nn.Module):
         The returned log-probability is ``log P(bomb) + log P(move | bomb)``. ``deterministic`` takes the
         argmax of both heads; ``deterministic_move`` overrides that for the move head only (``None``
         follows ``deterministic``). ``action_probs["move"]`` is the unconditional masked move
-        distribution and ``action_probs["bomb"]`` is the coupled bomb distribution.
+        distribution and ``action_probs["bomb"]`` is the coupled bomb distribution. ``bits`` is the optional
+        privileged-bit input of the acting seat (``None`` equals zeros).
         """
         device = self.movement_head.weight.device
 
@@ -245,7 +290,7 @@ class ActorCriticNetwork(nn.Module):
         if scalars.dim() == 1:
             scalars = scalars.unsqueeze(0)
 
-        move_logits, bomb_logits, values = self.forward(spatial, scalars)
+        move_logits, bomb_logits, values = self.forward(spatial, scalars, self._as_bits(bits, device))
         move_logits, bomb_logits = self._masked_head_logits(move_logits, bomb_logits, move_mask, bomb_mask)
 
         move_dist = Categorical(logits=move_logits)
@@ -275,20 +320,21 @@ class ActorCriticNetwork(nn.Module):
         actions: torch.Tensor,
         move_mask: torch.Tensor | None = None,
         bomb_mask: torch.Tensor | None = None,
+        bits: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Compute action log probabilities, entropy, and state values for PPO updates.
 
         The log-probability is that of the stored bomb action plus that of the stored move under the move
         distribution conditioned on the stored bomb action, matching ``get_action``. The move entropy is
         that of the unconditional masked move distribution; the bomb entropy is that of the coupled bomb
-        distribution.
+        distribution. ``bits`` is the optional privileged-bit input (``None`` equals zeros).
         """
         device = self.movement_head.weight.device
         spatial = spatial.to(device=device, dtype=torch.float32)
         scalars = scalars.to(device=device, dtype=torch.float32)
         actions = actions.to(device=device)
 
-        move_logits, bomb_logits, values = self.forward(spatial, scalars)
+        move_logits, bomb_logits, values = self.forward(spatial, scalars, self._as_bits(bits, device))
         move_logits, bomb_logits = self._masked_head_logits(move_logits, bomb_logits, move_mask, bomb_mask)
 
         move_dist = Categorical(logits=move_logits)
@@ -307,8 +353,9 @@ class ActorCriticNetwork(nn.Module):
         self,
         spatial: torch.Tensor | np.ndarray,
         scalars: torch.Tensor | np.ndarray,
+        bits: torch.Tensor | np.ndarray | None = None,
     ) -> torch.Tensor:
-        """Compute scalar state values."""
+        """Compute scalar state values (``bits`` is the optional privileged-bit input; ``None`` equals zeros)."""
         device = self.critic_head.weight.device
         if not isinstance(spatial, torch.Tensor):
             spatial = torch.as_tensor(spatial, dtype=torch.float32, device=device)
@@ -325,7 +372,7 @@ class ActorCriticNetwork(nn.Module):
         if scalars.dim() == 1:
             scalars = scalars.unsqueeze(0)
 
-        h = self.extract_features(spatial, scalars)
+        h = self.extract_features(spatial, scalars, self._as_bits(bits, device))
         return self.critic_head(h).squeeze(-1)
 
 

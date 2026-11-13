@@ -57,6 +57,12 @@ def parse_args() -> argparse.Namespace:
         help="Minibatch size for PPO gradient updates (default: 64)",
     )
     parser.add_argument(
+        "--gae-lambda",
+        type=float,
+        default=0.95,
+        help="GAE lambda of the advantage estimator (default: 0.95)",
+    )
+    parser.add_argument(
         "--checkpoint-dir",
         type=str,
         default="./checkpoints",
@@ -193,6 +199,7 @@ def main() -> int:
         rollout_steps=args.rollout_steps,
         total_generations=args.total_generations,
         learning_rate=args.lr,
+        gae_lambda=args.gae_lambda,
         num_epochs=args.num_epochs,
         minibatch_size=args.minibatch_size,
         checkpoint_dir=args.checkpoint_dir,

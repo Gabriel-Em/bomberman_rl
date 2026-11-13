@@ -3183,3 +3183,373 @@ def test_critic_checkpoint_round_trip_includes_bit_head(tmp_path: Path, capsys) 
         assert torch.equal(v, stripped.critic.state_dict()[k])
     for t in (trainer, loaded, stripped):
         t.close()
+
+
+# ---------------------------------------------------------------------------
+# Actor bit input, optimizer resume, kill-op placement metrics, critic-head resume
+# ---------------------------------------------------------------------------
+
+def _reference_logits_without_bits(net: ActorCriticNetwork, spatial: torch.Tensor, scalars: torch.Tensor):
+    """Independent oracle for the bit-free actor: the trunk and heads run module by module."""
+    import torch.nn.functional as F
+
+    x = F.relu(net.conv_in(spatial))
+    x = net.res_blocks(x)
+    x = F.relu(net.conv_1x1(x)).flatten(1)
+    h = F.relu(net.fusion_fc1(torch.cat([x, net.scalar_mlp(scalars)], dim=-1)))
+    h = F.relu(net.fusion_fc2(h))
+    return net.movement_head(h), net.bomb_head(h), net.critic_head(h).squeeze(-1)
+
+
+def _random_actor_inputs(seed: int, batch: int = 16):
+    g = torch.Generator().manual_seed(seed)
+    spatial = torch.rand(batch, SPATIAL_CHANNELS, 9, 9, generator=g)
+    scalars = torch.rand(batch, SCALAR_DIM, generator=g)
+    bits = (torch.rand(batch, 4, generator=g) > 0.5).float()
+    return spatial, scalars, bits
+
+
+def test_actor_bit_input_zero_init_is_function_preserving() -> None:
+    """Contract: with the bit-input weights at their zero initialisation, logits and values equal those of the
+    bit-free actor (atol 1e-6) for bits None, all zeros and random bit rows."""
+    torch.manual_seed(3)
+    net = ActorCriticNetwork().eval()
+    assert net.bit_proj.weight.shape == (64, 4)
+    assert torch.count_nonzero(net.bit_proj.weight).item() == 0
+    spatial, scalars, rand_bits = _random_actor_inputs(seed=11)
+    with torch.no_grad():
+        ref_m, ref_b, ref_v = _reference_logits_without_bits(net, spatial, scalars)
+        for bits in (None, torch.zeros(16, 4), rand_bits):
+            m, b, v = net(spatial, scalars, bits)
+            torch.testing.assert_close(m, ref_m, atol=1e-6, rtol=0.0)
+            torch.testing.assert_close(b, ref_b, atol=1e-6, rtol=0.0)
+            torch.testing.assert_close(v, ref_v, atol=1e-6, rtol=0.0)
+
+
+def test_actor_bit_input_changes_logits_only_for_set_bits() -> None:
+    """Contract: with bit_proj.weight[j, k] = (j % 5 + 1) * [0.1, -0.2, 0.3, 0.4][k], the scalar-branch activation
+    rises by column 2 for bits [0,0,1,0] and by columns 2 + 3 for [0,0,1,1]; bits [0,0,0,0] leave the logits
+    unchanged; the gradient on the weights is non-zero in set-bit columns and exactly zero elsewhere."""
+    torch.manual_seed(5)
+    net = ActorCriticNetwork().eval()
+    col_scale = [0.1, -0.2, 0.3, 0.4]
+    with torch.no_grad():
+        for j in range(64):
+            for k in range(4):
+                net.bit_proj.weight[j, k] = (j % 5 + 1) * col_scale[k]
+    spatial, scalars, _ = _random_actor_inputs(seed=21, batch=4)
+
+    captured: list[torch.Tensor] = []
+    handle = net.fusion_fc1.register_forward_pre_hook(lambda mod, args: captured.append(args[0][:, 1296:].detach().clone()))
+
+    def branch(bits_row):
+        captured.clear()
+        bits = None if bits_row is None else torch.tensor([bits_row] * 4, dtype=torch.float32)
+        with torch.no_grad():
+            logits = net(spatial, scalars, bits)
+        return captured[0], logits
+
+    base, base_logits = branch(None)
+    zero_act, zero_logits = branch([0, 0, 0, 0])
+    one_act, one_logits = branch([0, 0, 1, 0])
+    two_act, _ = branch([0, 0, 1, 1])
+    handle.remove()
+
+    unit = torch.tensor([(j % 5 + 1) for j in range(64)], dtype=torch.float32)
+    torch.testing.assert_close(zero_act, base, atol=0.0, rtol=0.0)
+    for got, want in zip(zero_logits, base_logits):
+        torch.testing.assert_close(got, want, atol=0.0, rtol=0.0)
+    torch.testing.assert_close(one_act - base, (unit * 0.3).expand(4, 64), atol=1e-5, rtol=0.0)
+    torch.testing.assert_close(two_act - base, (unit * 0.7).expand(4, 64), atol=1e-5, rtol=0.0)
+    assert not torch.equal(one_logits[0], base_logits[0])
+
+    bits = torch.tensor([[0, 0, 1, 0], [0, 0, 1, 1], [0, 0, 0, 1], [0, 0, 1, 0]], dtype=torch.float32)
+    net.zero_grad()
+    move_logits, bomb_logits, values = net(spatial, scalars, bits)
+    (move_logits.pow(2).sum() + bomb_logits.pow(2).sum() + values.pow(2).sum()).backward()
+    grad = net.bit_proj.weight.grad
+    assert grad[:, 2].abs().sum() > 0 and grad[:, 3].abs().sum() > 0
+    assert torch.count_nonzero(grad[:, 0]).item() == 0 and torch.count_nonzero(grad[:, 1]).item() == 0
+
+
+def test_old_layout_checkpoint_loads_with_zero_bit_weights() -> None:
+    """Contract: a state dict lacking only the bit-input key loads with that weight at zero and every other tensor
+    copied; a complete state dict round-trips bit-identically; an unexpected extra key still raises."""
+    torch.manual_seed(8)
+    src = ActorCriticNetwork()
+    with torch.no_grad():
+        src.bit_proj.weight.fill_(0.25)
+    full = src.state_dict()
+    old = {k: v for k, v in full.items() if not k.startswith("bit_proj")}
+    assert len(old) == len(full) - 1
+
+    dst = ActorCriticNetwork()
+    with torch.no_grad():
+        dst.bit_proj.weight.fill_(7.0)
+    dst.load_state_dict(old)
+    assert torch.count_nonzero(dst.bit_proj.weight).item() == 0
+    for k, v in old.items():
+        assert torch.equal(dst.state_dict()[k], v), k
+
+    rt = ActorCriticNetwork()
+    rt.load_state_dict(full)
+    for k, v in full.items():
+        assert torch.equal(rt.state_dict()[k], v), k
+    assert torch.equal(rt.bit_proj.weight, torch.full((64, 4), 0.25))
+
+    with pytest.raises(RuntimeError):
+        ActorCriticNetwork().load_state_dict({**old, "bogus.weight": torch.zeros(1)})
+
+
+def _corner_trap_state() -> GameState:
+    """P0 at (0,1) and P1 at (0,0) with a brick at (1,0): a bomb placed by P0 dooms P1 (self kill-op bit)."""
+    s = _pillars_only_state()
+    s.grid[1, 0] = TileType.BRICK
+    s.players[0].r, s.players[0].c = 0.5, 1.5
+    s.players[1].r, s.players[1].c = 0.5, 0.5
+    return s
+
+
+def _place_on_bit_two_actor() -> ActorCriticNetwork:
+    """Actor preferring NO_BOMB by 20 logits, except where bit 2 (self kill-op) adds 40 to PLACE_BOMB."""
+    torch.manual_seed(0)
+    net = ActorCriticNetwork()
+    with torch.no_grad():
+        net.bomb_head.weight.zero_()
+        net.bomb_head.bias.copy_(torch.tensor([10.0, -10.0]))
+        net.movement_head.weight.zero_()
+        net.bit_proj.weight.zero_()
+        net.bit_proj.weight[:, 2] = 1.0
+        # bomb logits read the bit-carrying scalar branch through fusion: wire a 1-unit path
+        net.fusion_fc1.weight.zero_()
+        net.fusion_fc1.bias.zero_()
+        net.fusion_fc1.weight[0, 1296] = 1.0            # unit 0 = scalar-branch feature 0 (= bit 2 contribution)
+        net.fusion_fc2.weight.zero_()
+        net.fusion_fc2.bias.zero_()
+        net.fusion_fc2.weight[0, 0] = 1.0
+        net.scalar_mlp[0].weight.zero_()
+        net.scalar_mlp[0].bias.zero_()
+        net.bomb_head.weight[0, 0] = -20.0
+        net.bomb_head.weight[1, 0] = 20.0
+    return net
+
+
+def test_evaluation_and_trainer_pass_bits_to_the_actor(tmp_path: Path) -> None:
+    """Contract: in the corner trap the self kill-op bit is set, and both the evaluation action path and the
+    trainer's rollout choose PLACE_BOMB with the bit and NO_BOMB for the same state with the bit forced to zero;
+    the PPO update scores the stored actions under the same bits (approx_kl of the first step is ~0)."""
+    from bomberman_rl.rl.observation import compute_danger_map
+    from bomberman_rl.training.evaluation import _policy_actions
+
+    env = _env_with(_corner_trap_state())
+    danger = compute_danger_map(env.env.state)
+    masks = env._decision_masks(danger)
+    o0, _ = env.obs_builder.build_both(env.env.state, copy=False, danger_map=danger)
+    o0 = {"spatial": o0["spatial"].copy(), "scalars": o0["scalars"].copy(), "critic": env._critic_bits[0].copy()}
+    np.testing.assert_array_equal(o0["critic"], np.array([0, 0, 1, 0], dtype=np.float32))
+    assert bool(masks[0]["bomb_mask"][1])
+
+    net = _place_on_bit_two_actor().eval()
+    o0_zero = {**o0, "critic": np.zeros(4, dtype=np.float32)}
+    with torch.no_grad():
+        with_bit = _policy_actions(net, [o0], [masks[0]], [0], deterministic=True)
+        without = _policy_actions(net, [o0_zero], [masks[0]], [0], deterministic=True)
+    assert with_bit[0, 1] == int(BombAction.PLACE_BOMB)
+    assert without[0, 1] == int(BombAction.NOOP)
+
+    # Trainer rollout: seat 0 of env 0 sees the bit, seat 0 of env 1 sees the same state with the bit forced to zero
+    trainer = PPOTrainer(
+        policy=_place_on_bit_two_actor(), num_envs=2, rollout_steps=1, use_async=False, seed=1,
+        opponent_mix=(1.0, 0.0, 0.0), num_epochs=1, minibatch_size=64,
+        checkpoint_dir=str(tmp_path / "ckpts"), replays_dir=str(tmp_path / "replays"),
+    )
+    obs_0, mask_0, obs_1, mask_1, infos = trainer.vec_env.reset(past_checkpoint_paths=None)
+    for i, e in enumerate(trainer.vec_env.envs):
+        e.env.state = _corner_trap_state()
+        e.reward_tracker.reset(e.env.state)
+        d = compute_danger_map(e.env.state)
+        m0, m1 = e._decision_masks(d)
+        e0, e1 = e.obs_builder.build_both(e.env.state, copy=False, danger_map=d)
+        for obs, built, bits_row in ((obs_0, e0, e._critic_bits[0]), (obs_1, e1, e._critic_bits[1])):
+            obs["spatial"][i] = built["spatial"]
+            obs["scalars"][i] = built["scalars"]
+            obs["critic"][i] = bits_row
+        for mask, built in ((mask_0, m0), (mask_1, m1)):
+            mask["move_mask"][i] = built["move_mask"]
+            mask["bomb_mask"][i] = built["bomb_mask"]
+    obs_0["critic"][1] = 0.0
+    obs_1["critic"][1] = 0.0
+    trainer._last_obs_0, trainer._last_mask_0, trainer._last_obs_1, trainer._last_mask_1 = obs_0, mask_0, obs_1, mask_1
+    trainer._last_infos = infos
+    metrics = trainer.train_generation(0)
+    trainer.close()
+    assert metrics["actor_updated"] and metrics["approx_kl"] < 1e-4
+    assert int(trainer.buf_actions[0, 0, 1]) == int(BombAction.PLACE_BOMB)
+    assert int(trainer.buf_actions[0, 1, 1]) == int(BombAction.NOOP)
+    assert float(trainer.buf_log_probs[0, 0]) > -1e-3
+
+
+def _seeded_tiny(tmp_path: Path, **kwargs) -> PPOTrainer:
+    return _tiny_trainer(tmp_path, num_epochs=2, minibatch_size=16, **kwargs)
+
+
+def _capture_critic_heads_after_sync(trainer: PPOTrainer) -> dict:
+    """Record the critic's head tensors the moment the generation reaches the rollout (after the sync block)."""
+    seen: dict = {}
+    original = trainer.vec_env.set_escape_guidance
+
+    def spy(prob):
+        seen["critic_head"] = {k: v.detach().clone() for k, v in trainer.critic.critic_head.state_dict().items()}
+        seen["bit_head"] = trainer.critic.bit_head.weight.detach().clone()
+        return original(prob)
+
+    trainer.vec_env.set_escape_guidance = spy
+    return seen
+
+
+def test_resume_with_loaded_critic_keeps_critic_head_and_bit_head(tmp_path: Path) -> None:
+    """Contract: a resume that loads critic_latest.pt leaves critic_head and bit_head exactly as saved (they differ
+    from the actor's dead head); without a loaded critic, an actor critic_head altered after construction is
+    still copied into the critic."""
+    first = _seeded_tiny(tmp_path)
+    first.train_generation(0)
+    with torch.no_grad():
+        first.critic.bit_head.weight.copy_(torch.tensor([[-0.8, 0.7, 0.3, -0.2]]))
+    first.save_checkpoint(0)
+    first.close()
+    saved = torch.load(os.path.join(first.checkpoint_dir, "critic_latest.pt"), weights_only=True)["critic"]
+    assert not torch.equal(saved["critic_head.weight"], first.policy.critic_head.weight)
+    assert torch.count_nonzero(saved["bit_head.weight"]).item() > 0
+
+    resumed = _seeded_tiny(tmp_path, seed=9)
+    assert resumed.load_checkpoint("latest") == 1
+    seen = _capture_critic_heads_after_sync(resumed)
+    resumed.train_generation(1)
+    resumed.close()
+    assert torch.equal(seen["critic_head"]["weight"], saved["critic_head.weight"])
+    assert torch.equal(seen["critic_head"]["bias"], saved["critic_head.bias"])
+    assert torch.equal(seen["bit_head"], saved["bit_head.weight"])
+    assert not torch.equal(seen["critic_head"]["weight"], resumed.policy.critic_head.weight)
+
+    altered = _seeded_tiny(tmp_path / "altered")
+    with torch.no_grad():
+        altered.policy.critic_head.weight.add_(1.0)
+        altered.policy.critic_head.bias.fill_(0.5)
+    expected_w = altered.policy.critic_head.weight.detach().clone()
+    seen_alt = _capture_critic_heads_after_sync(altered)
+    altered.train_generation(0)
+    altered.close()
+    assert torch.equal(seen_alt["critic_head"]["weight"], expected_w)
+    assert torch.equal(seen_alt["critic_head"]["bias"], torch.tensor([0.5]))
+
+
+def test_optimizer_resume_with_old_layout_starts_empty_and_second_resume_loads(tmp_path: Path, capsys) -> None:
+    """Contract: an optimizer_latest.pt over the bit-free parameter list is not loaded (empty actor Adam state and
+    one printed line); the optimizer written afterwards loads on the next resume and equals what was saved."""
+    first = _seeded_tiny(tmp_path)
+    first.train_generation(0)
+    first.close()
+    ckpt_dir = first.checkpoint_dir
+
+    old_state = {k: v for k, v in first.policy.state_dict().items() if not k.startswith("bit_proj")}
+    torch.save(old_state, os.path.join(ckpt_dir, "checkpoint_gen_0000.pt"))
+    old_params = [p for n, p in first.policy.named_parameters() if not n.startswith("bit_proj")]
+    old_opt = torch.optim.Adam(old_params, lr=3e-4, eps=1e-5)
+    for p in old_params:
+        p.grad = torch.ones_like(p)
+    old_opt.step()
+    torch.save({"generation": 0, "optimizer": old_opt.state_dict()}, os.path.join(ckpt_dir, "optimizer_latest.pt"))
+
+    capsys.readouterr()
+    second = _seeded_tiny(tmp_path, seed=3)
+    assert second.load_checkpoint("latest") == 1
+    out = capsys.readouterr().out
+    assert len(second.optimizer.state) == 0
+    assert len([ln for ln in out.splitlines() if "optimizer" in ln.lower()]) == 1
+    second.train_generation(1)
+    second.close()
+    saved_state = {i: {k: v.clone() for k, v in s.items()} for i, s in enumerate(second.optimizer.state.values())}
+    assert len(saved_state) > 0
+
+    third = _seeded_tiny(tmp_path, seed=4)
+    assert third.load_checkpoint("latest") == 2
+    loaded = list(third.optimizer.state.values())
+    assert len(loaded) == len(saved_state)
+    for i, s in enumerate(loaded):
+        for k, v in s.items():
+            assert torch.equal(v, saved_state[i][k]), (i, k)
+    third.close()
+
+
+def test_metrics_report_place_given_self_kill_op() -> None:
+    """Contract: over the learning samples, n_self_kill_op counts samples with bit 2 set, place_given_self_kill_op is
+    the share of those whose bomb action is PLACE_BOMB (None without any) and place_base_rate the share of all
+    learning samples that place. Non-learning slots are ignored."""
+    from bomberman_rl.training.ppo_trainer import place_metrics
+
+    T, B = 5, 6
+    critic = torch.zeros(T, B, 4)
+    actions = torch.zeros(T, B, 2, dtype=torch.int64)
+    learning = torch.zeros(T, B, dtype=torch.bool)
+    flat_c, flat_a, flat_l = critic.view(-1, 4), actions.view(-1, 2), learning.view(-1)
+    # 5 learning samples with the bit, 2 placing
+    for n, place in enumerate([1, 1, 0, 0, 0]):
+        flat_l[n] = True
+        flat_c[n, 2] = 1.0
+        flat_a[n, 1] = place
+    # 10 learning samples without it, 3 placing
+    for n, place in enumerate([1, 1, 1, 0, 0, 0, 0, 0, 0, 0]):
+        flat_l[5 + n] = True
+        flat_a[5 + n, 1] = place
+    # non-learning slots carry the bit and place; they must not count
+    for n in range(15, 20):
+        flat_c[n, 2] = 1.0
+        flat_a[n, 1] = 1
+
+    m = place_metrics(critic, actions, learning)
+    assert m["n_self_kill_op"] == 5
+    assert m["place_given_self_kill_op"] == pytest.approx(0.4, abs=1e-12)
+    assert m["place_base_rate"] == pytest.approx(5 / 15, abs=1e-12)
+
+    none = place_metrics(torch.zeros(2, 3, 4), torch.ones(2, 3, 2, dtype=torch.int64), torch.ones(2, 3, dtype=torch.bool))
+    assert none["n_self_kill_op"] == 0 and none["place_given_self_kill_op"] is None
+    assert none["place_base_rate"] == pytest.approx(1.0)
+    assert place_metrics(critic, actions, torch.zeros(T, B, dtype=torch.bool))["place_base_rate"] is None
+
+
+def test_metrics_jsonl_carries_place_metrics(tmp_path: Path) -> None:
+    """Contract: every metrics.jsonl line carries the three placement metrics; the rate is null exactly when
+    n_self_kill_op is 0."""
+    import json
+
+    trainer = _seeded_tiny(tmp_path)
+    trainer.train(generations=2)
+    with open(os.path.join(trainer.checkpoint_dir, "metrics.jsonl")) as f:
+        rows = [json.loads(line) for line in f if line.strip()]
+    assert len(rows) == 2
+    for r in rows:
+        assert {"n_self_kill_op", "place_given_self_kill_op", "place_base_rate"} <= set(r)
+        assert (r["place_given_self_kill_op"] is None) == (r["n_self_kill_op"] == 0)
+        assert 0.0 <= r["place_base_rate"] <= 1.0
+
+
+def test_train_cli_gae_lambda_reaches_trainer(tmp_path: Path, monkeypatch) -> None:
+    """Contract: --gae-lambda defaults to 0.95 and reaches PPOTrainer.gae_lambda."""
+    import train
+
+    built: list[PPOTrainer] = []
+
+    class Capturing(PPOTrainer):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            built.append(self)
+
+    monkeypatch.setattr(train, "PPOTrainer", Capturing)
+    base = ["train.py", "--sync", "--device", "cpu", "--num-envs", "1", "--rollout-steps", "2",
+            "--total-generations", "0", "--checkpoint-dir", str(tmp_path / "c"), "--replays-dir", str(tmp_path / "r")]
+    monkeypatch.setattr(sys, "argv", base)
+    assert train.main() == 0
+    assert built[-1].gae_lambda == 0.95
+    monkeypatch.setattr(sys, "argv", base + ["--gae-lambda", "0.8"])
+    assert train.main() == 0
+    assert built[-1].gae_lambda == 0.8

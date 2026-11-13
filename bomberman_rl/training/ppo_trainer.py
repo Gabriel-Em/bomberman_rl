@@ -33,6 +33,7 @@ from bomberman_rl.rl.rewards import DEFAULT_GAMMA
 from bomberman_rl.replays.recorder import ReplayRecorder, ReplayEpisode, cleanup_replays
 from bomberman_rl.training.network import (
     ActorCriticNetwork,
+    BOMB_PLACE,
     CriticNetwork,
     critic_from_actor,
     CRITIC_PRIVILEGED_DIM,
@@ -57,11 +58,42 @@ from bomberman_rl.training.archive import clean_training_data
 ESCAPE_GUIDANCE_INITIAL_PROB: float = 0.5
 ESCAPE_GUIDANCE_ANNEAL_GENERATIONS: int = 100
 
+# Index of the "self kill-op" bit (the seat's own bomb would doom the opponent) in the privileged bits
+SELF_KILL_OP_BIT: int = 2
+
 
 def escape_guidance_prob_for_generation(generation: int) -> float:
     """Linearly anneal escape-guidance masking from 0.5 at gen 0 to 0.0 at gen 100."""
     progress = min(1.0, max(0.0, generation / ESCAPE_GUIDANCE_ANNEAL_GENERATIONS))
     return ESCAPE_GUIDANCE_INITIAL_PROB * (1.0 - progress)
+
+
+def place_metrics(
+    critic_bits: torch.Tensor, actions: torch.Tensor, learning_mask: torch.Tensor
+) -> dict[str, int | float | None]:
+    """Bomb-placement statistics over the learning samples of a rollout.
+
+    ``critic_bits`` is ``[..., CRITIC_PRIVILEGED_DIM]``, ``actions`` ``[..., 2]`` (move, bomb) and
+    ``learning_mask`` ``[...]``. Returns ``n_self_kill_op`` (learning samples with the self kill-op bit set),
+    ``place_given_self_kill_op`` (share of those whose bomb action is PLACE_BOMB, ``None`` without any) and
+    ``place_base_rate`` (share of all learning samples that place, ``None`` without any).
+    """
+    mask = learning_mask.reshape(-1)
+    placed = actions.reshape(-1, 2)[mask][:, 1] == BOMB_PLACE
+    kill_op = critic_bits.reshape(-1, CRITIC_PRIVILEGED_DIM)[mask][:, SELF_KILL_OP_BIT] > 0.5
+    n_learning, n_placed, n_kill_op, n_kill_op_placed = torch.stack(
+        [
+            torch.tensor(placed.numel()),
+            placed.sum().cpu(),
+            kill_op.sum().cpu(),
+            (placed & kill_op).sum().cpu(),
+        ]
+    ).tolist()
+    return {
+        "n_self_kill_op": int(n_kill_op),
+        "place_given_self_kill_op": n_kill_op_placed / n_kill_op if n_kill_op > 0 else None,
+        "place_base_rate": n_placed / n_learning if n_learning > 0 else None,
+    }
 
 
 def compute_gae_advantages(
@@ -183,6 +215,8 @@ class PPOTrainer:
 
         self.optimizer = optim.Adam(self.policy.parameters(), lr=self.learning_rate, eps=1e-5, foreach=True)
         self.critic_optimizer = optim.Adam(self.critic.parameters(), lr=self.learning_rate, eps=1e-5, foreach=True)
+        # True once critic_latest.pt has been loaded; the critic's heads are then never overwritten from the actor
+        self._critic_loaded_from_checkpoint = False
         self.diagnostics = BehaviorDiagnostics()
 
         # Checkpoint cache for historical opponent pool
@@ -324,6 +358,23 @@ class PPOTrainer:
         """Keep only the most recent keep_count .npz files in replays_dir, purging older ones."""
         return cleanup_replays(self.replays_dir, max_replays=keep_count)
 
+    @staticmethod
+    def _optimizer_state_matches(optimizer: optim.Optimizer, saved: dict[str, Any]) -> bool:
+        """Whether a saved optimizer state dict has the optimizer's parameter-group layout and tensor shapes."""
+        saved_groups = saved.get("param_groups", [])
+        groups = optimizer.param_groups
+        if len(saved_groups) != len(groups):
+            return False
+        if any(len(sg["params"]) != len(g["params"]) for sg, g in zip(saved_groups, groups)):
+            return False
+        saved_ids = [pid for sg in saved_groups for pid in sg["params"]]
+        params = [p for g in groups for p in g["params"]]
+        for pid, param in zip(saved_ids, params):
+            for value in saved.get("state", {}).get(pid, {}).values():
+                if isinstance(value, torch.Tensor) and value.dim() > 0 and value.shape != param.shape:
+                    return False
+        return True
+
     def load_checkpoint(self, checkpoint_path_or_latest: str) -> int:
         """Load policy weights from a checkpoint file or the latest checkpoint in checkpoint_dir.
 
@@ -356,7 +407,13 @@ class PPOTrainer:
         if os.path.isfile(optimizer_path):
             payload = torch.load(optimizer_path, map_location=self.device)
             if loaded_generation is not None and int(payload["generation"]) == loaded_generation:
-                self.optimizer.load_state_dict(payload["optimizer"])
+                if self._optimizer_state_matches(self.optimizer, payload["optimizer"]):
+                    self.optimizer.load_state_dict(payload["optimizer"])
+                else:
+                    print(
+                        "Actor optimizer state in optimizer_latest.pt does not match the current parameters; "
+                        "starting with empty Adam state."
+                    )
 
         critic_latest_path = os.path.join(self.checkpoint_dir, "critic_latest.pt")
         loaded_critic = False
@@ -370,6 +427,7 @@ class PPOTrainer:
                 self.critic.load_state_dict(c_payload["critic"])
                 self.critic_optimizer.load_state_dict(c_payload["optimizer"])
                 loaded_critic = True
+        self._critic_loaded_from_checkpoint = loaded_critic
 
         if not loaded_critic:
             self.critic = critic_from_actor(self.policy).to(self.device)
@@ -444,10 +502,12 @@ class PPOTrainer:
         while not done and env.env.state.tick < max_ticks:
             with torch.no_grad():
                 act_0, _, _, probs_0 = self.policy.get_action(
-                    obs_0["spatial"], obs_0["scalars"], mask_0["move_mask"], mask_0["bomb_mask"]
+                    obs_0["spatial"], obs_0["scalars"], mask_0["move_mask"], mask_0["bomb_mask"],
+                    bits=obs_0["critic"],
                 )
                 act_1, _, _, probs_1 = self.policy.get_action(
-                    obs_1["spatial"], obs_1["scalars"], mask_1["move_mask"], mask_1["bomb_mask"]
+                    obs_1["spatial"], obs_1["scalars"], mask_1["move_mask"], mask_1["bomb_mask"],
+                    bits=obs_1["critic"],
                 )
                 v_0 = self.critic(obs_0["spatial"], obs_0["scalars"], obs_0["critic"])
                 v_1 = self.critic(obs_1["spatial"], obs_1["scalars"], obs_1["critic"])
@@ -522,7 +582,7 @@ class PPOTrainer:
         self.critic.train()
         self.diagnostics.reset()
 
-        if generation == self.start_generation:
+        if generation == self.start_generation and not self._critic_loaded_from_checkpoint:
             # Sync critic_head if caller or test fixture explicitly altered policy.critic_head after init
             if not torch.equal(self.policy.critic_head.weight, self.critic.critic_head.weight):
                 with torch.no_grad():
@@ -599,8 +659,9 @@ class PPOTrainer:
                     t_sc_all = torch.cat([t_scalars_0, t_scalars_1[latest_indices]], dim=0)
                     t_mm_all = torch.cat([t_mask_move_0, t_mask_move_1[latest_indices]], dim=0)
                     t_mb_all = torch.cat([t_mask_bomb_0, t_mask_bomb_1[latest_indices]], dim=0)
+                    t_bits_all = torch.cat([t_critic_0, t_critic_1[latest_indices]], dim=0)
                     all_acts, all_lps, _, all_probs = self.policy.get_action(
-                        t_sp_all, t_sc_all, t_mm_all, t_mb_all
+                        t_sp_all, t_sc_all, t_mm_all, t_mb_all, bits=t_bits_all
                     )
                     actions_0 = all_acts[:self.num_envs]
                     log_probs_0 = all_lps[:self.num_envs]
@@ -623,7 +684,7 @@ class PPOTrainer:
                         probs_1_list[env_idx] = {"move": p1_m_np[idx_pos], "bomb": p1_b_np[idx_pos]}
                 else:
                     actions_0, log_probs_0, _, probs_0 = self.policy.get_action(
-                        t_spatial_0, t_scalars_0, t_mask_move_0, t_mask_bomb_0
+                        t_spatial_0, t_scalars_0, t_mask_move_0, t_mask_bomb_0, bits=t_critic_0
                     )
 
                 # 2. Checkpoint policy environments (grouped by assigned match checkpoint)
@@ -643,6 +704,7 @@ class PPOTrainer:
                                 t_scalars_1[i : i + 1],
                                 t_mask_move_1[i : i + 1],
                                 t_mask_bomb_1[i : i + 1],
+                                bits=t_critic_1[i : i + 1],
                             )
                             actions_1_tensor[i : i + 1] = act_fb
                             log_probs_1_tensor[i] = lps_fb[0]
@@ -660,6 +722,7 @@ class PPOTrainer:
                         t_scalars_1[env_indices],
                         t_mask_move_1[env_indices],
                         t_mask_bomb_1[env_indices],
+                        bits=t_critic_1[env_indices],
                     )
                     actions_1_tensor[env_indices] = acts_c
                     values_1_tensor[env_indices] = v_c
@@ -984,6 +1047,7 @@ class PPOTrainer:
                         b_actions[mb_idx],
                         b_mask_move[mb_idx],
                         b_mask_bomb[mb_idx],
+                        bits=b_critic[mb_idx],
                     )
 
                     log_ratio = new_log_probs - b_log_probs[mb_idx]
@@ -1062,6 +1126,7 @@ class PPOTrainer:
 
         diag_metrics = self.diagnostics.compute_metrics(generation)
         diag_metrics.update(health)
+        diag_metrics.update(place_metrics(self.buf_critic, self.buf_actions, self.buf_is_learning))
         diag_metrics.update({
             "approx_kl": float(np.mean(batch_kls)) if (actor_update and batch_kls) else 0.0,
             "clip_fraction": float(np.mean(batch_clips)) if (actor_update and batch_clips) else 0.0,
@@ -1123,12 +1188,18 @@ class PPOTrainer:
             ev_tail_str = f"{metrics['ev_decisive_tail']:.2f}" if metrics.get('ev_decisive_tail') is not None else "N/A"
             v_doomed_str = f"{metrics['v_doomed_mean']:.3f}" if metrics.get('v_doomed_mean') is not None else "N/A"
             v_opp_doomed_str = f"{metrics['v_opp_doomed_mean']:.3f}" if metrics.get('v_opp_doomed_mean') is not None else "N/A"
+            place_kill = metrics.get("place_given_self_kill_op")
+            place_base = metrics.get("place_base_rate")
+            place_kill_str = f"{place_kill:.3f}" if place_kill is not None else "N/A"
+            place_base_str = f"{place_base:.3f}" if place_base is not None else "N/A"
             print(
                 f" EV_tail {ev_tail_str} | V|doomed {v_doomed_str} | V|opp_doomed {v_opp_doomed_str} | "
                 f"KL {metrics.get('approx_kl', 0.0):.4f} | Terminals {metrics.get('terminal_events', 0)} | "
                 f"Phase {metrics['critic_phase_code']} | "
                 f"bit_w [{metrics['bit_w_self_doomed']:+.3f} {metrics['bit_w_opp_doomed']:+.3f} "
-                f"{metrics['bit_w_self_kill_op']:+.3f} {metrics['bit_w_opp_kill_op']:+.3f}]"
+                f"{metrics['bit_w_self_kill_op']:+.3f} {metrics['bit_w_opp_kill_op']:+.3f}] | "
+                f"n_self_kill_op {metrics['n_self_kill_op']} | "
+                f"place|kill_op {place_kill_str} | place_base {place_base_str}"
             )
             print(
                 f" Kills {metrics['kill_rate']:.0%} | Suicides {metrics['suicide_rate_any']:.0%} | "
