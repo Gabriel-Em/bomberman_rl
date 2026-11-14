@@ -522,6 +522,100 @@ def test_filter_never_keeps_fatal_action_under_fill() -> None:
     assert leaks == [], leaks[:10]
 
 
+def test_filter_never_keeps_fatal_action_through_expiring_flames() -> None:
+    """Contract: on _fill_corpus states plus injected expiring-flame configurations (own bomb timer 44-59 on seat
+    tile, adjacent empty tile with flame timer 1-7, half sudden death on and half off), every non-doomed kept
+    action is survived according to inert_opponent_survives (zero leaks)."""
+    from bomberman_rl.rl.lookahead import inert_opponent_survives
+
+    base_corpus = _fill_corpus(1000)
+    assert len(base_corpus) >= 500
+    rng = np.random.default_rng(1605)
+    filt = SafetyActionFilter()
+    leaks: list[tuple[int, int, int, bool, int]] = []
+    checked_injected = 0
+
+    def check_state(st: GameState, pid: int, f_timer: int) -> bool:
+        danger = compute_danger_map(st)
+        base = filt.get_action_mask(st, pid, ego_perspective=True, danger_map=danger)
+        masks, _, doomed = prune_committed_fatal_actions(st, pid, base, danger, K, ego_perspective=True)
+        if doomed:
+            return False
+        actions = [
+            (m, flip_action_to_world((m, 0), pid)[0], False, bool(masks["move_mask"][m]))
+            for m in range(5)
+        ]
+        actions.append((0, int(MoveAction.NOOP), True, bool(masks["bomb_mask"][1])))
+        for ego_move, world_move, place, kept in actions:
+            if kept and not inert_opponent_survives(st, pid, world_move, place, K):
+                leaks.append((st.tick, pid, ego_move, place, f_timer))
+        return True
+
+    for state, pid, _ in base_corpus:
+        check_state(state, pid, 0)
+
+    # Injected configurations: own bomb (timer 44-59) on seat tile + adjacent empty tile with flame timer 1-7
+    case_idx = 0
+    for state, pid, _ in base_corpus:
+        for _ in range(3):
+            st = state.clone()
+            st.bombs = []
+            st.flame_timer[:, :] = 0
+            st.flame_owner_mask[:, :] = 0
+            p = st.players[pid]
+            pr, pc = p.tile
+            if not (0 <= pr < GRID_SIZE and 0 <= pc < GRID_SIZE):
+                continue
+            adj = [
+                (pr + dr, pc + dc, dr, dc)
+                for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1))
+                if 0 <= pr + dr < GRID_SIZE
+                and 0 <= pc + dc < GRID_SIZE
+                and st.grid[pr + dr, pc + dc] == TileType.EMPTY
+            ]
+            if not adj:
+                continue
+            # Prefer an adjacent tile with fewest exits so dead-end corridors are well represented
+            def exit_count(rc: tuple[int, int, int, int]) -> int:
+                r, c, _, _ = rc
+                return sum(
+                    1 for ddr, ddc in ((-1, 0), (1, 0), (0, -1), (0, 1))
+                    if 0 <= r + ddr < GRID_SIZE and 0 <= c + ddc < GRID_SIZE and st.grid[r + ddr, c + ddc] == TileType.EMPTY
+                )
+            adj.sort(key=exit_count)
+            nr, nc, dr, dc = adj[0] if rng.random() < 0.7 else adj[int(rng.integers(0, len(adj)))]
+            # Position player within tile (sometimes near the edge facing the flame, as in §1.3)
+            if dr != 0:
+                p.r = pr + (0.15 if dr < 0 else 0.85) if rng.random() < 0.5 else pr + 0.5
+                p.c = pc + 0.5
+            else:
+                p.r = pr + 0.5
+                p.c = pc + (0.15 if dc < 0 else 0.85) if rng.random() < 0.5 else pc + 0.5
+            st.bombs.append(
+                BombState(
+                    id=st.next_bomb_id,
+                    owner_id=pid,
+                    r=pr + 0.5,
+                    c=pc + 0.5,
+                    timer=int(rng.integers(44, 60)),
+                    blast_radius=p.blast_radius,
+                    overlapping_players={pid},
+                )
+            )
+            st.next_bomb_id += 1
+            f_timer = int(rng.integers(1, 8))
+            st.flame_timer[nr, nc] = f_timer
+            st.flame_owner_mask[nr, nc] = 1 << pid
+            if case_idx % 2 == 1:
+                st.sudden_death_start = None
+            case_idx += 1
+            if check_state(st, pid, f_timer):
+                checked_injected += 1
+
+    assert leaks == [], f"leaks={len(leaks)} checked_injected={checked_injected} sample={leaks[:10]}"
+    assert checked_injected >= 400, checked_injected
+
+
 # ---------------------------------------------------------------------------
 # Death attribution and the audit
 # ---------------------------------------------------------------------------

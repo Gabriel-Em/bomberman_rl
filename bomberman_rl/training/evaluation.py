@@ -21,6 +21,7 @@ from bomberman_rl.training.diagnostics import (
     MatchStats,
     SuicideModeTracker,
     policy_seat_death_counts,
+    policy_seat_unforced_breakdown,
 )
 from bomberman_rl.training.network import ActorCriticNetwork
 from bomberman_rl.training.vec_env import BombermanMatchEnv
@@ -100,6 +101,8 @@ def summarize_evaluation_metrics(
             "doomed_decision_rate": 0.0,
             "unforced_death_rate": 0.0,
             "forced_death_rate": 0.0,
+            "unforced_divergent_rate": 0.0,
+            "unforced_fill_deaths": 0,
             "fill_death_rate": 0.0,
             "p0_win_by_fill": 0.0,
             "p0_loss_by_fill": 0.0,
@@ -126,6 +129,7 @@ def summarize_evaluation_metrics(
     pruned = sum(m.p0_pruned_decisions + m.p1_pruned_decisions for m in stats)
     doomed = sum(m.p0_doomed_decisions + m.p1_doomed_decisions for m in stats)
     unforced_deaths, forced_deaths = policy_seat_death_counts(stats, heuristic_opponent)
+    unforced_divergent, unforced_fill = policy_seat_unforced_breakdown(stats, heuristic_opponent)
     total_kick_spawned = sum(m.kick_spawned for m in stats)
     total_p0_kick = sum(m.p0_kick_collected for m in stats)
     total_powerups_spawned = sum(m.buffs_spawned + m.debuffs_spawned for m in stats)
@@ -159,6 +163,8 @@ def summarize_evaluation_metrics(
         "doomed_decision_rate": doomed / decisions if decisions > 0 else 0.0,
         "unforced_death_rate": unforced_deaths / n,
         "forced_death_rate": forced_deaths / n,
+        "unforced_divergent_rate": unforced_divergent / n,
+        "unforced_fill_deaths": int(unforced_fill),
         "fill_death_rate": float(motor["fill_death_rate"]),
         "p0_win_by_fill": float(motor["p0_win_by_fill"]),
         "p0_loss_by_fill": float(motor["p0_loss_by_fill"]),

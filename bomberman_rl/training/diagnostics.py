@@ -47,8 +47,11 @@ class MatchStats:
     p1_died: bool = False
     p0_unforced_death: bool = False
     p1_unforced_death: bool = False
+    p0_unforced_divergent: bool = False
+    p1_unforced_divergent: bool = False
     p0_fill_death: bool = False
     p1_fill_death: bool = False
+    both_alive_late: bool = False
     double_ko: bool = False
     tiebreak: int = 0
     buffs_spawned: int = 0
@@ -69,6 +72,18 @@ class MatchStats:
         )
 
 
+def _iter_policy_seat_deaths(matches: list[MatchStats], heuristic_opponent: bool):
+    """Yield ``(is_unforced, is_divergent, is_fill_death)`` for every dead policy seat in ``matches``."""
+    for m in matches:
+        seats = ((m.p0_died, m.p0_unforced_death, m.p0_unforced_divergent, m.p0_fill_death),) if heuristic_opponent else (
+            (m.p0_died, m.p0_unforced_death, m.p0_unforced_divergent, m.p0_fill_death),
+            (m.p1_died, m.p1_unforced_death, m.p1_unforced_divergent, m.p1_fill_death),
+        )
+        for died, is_unforced, is_divergent, is_fill in seats:
+            if died:
+                yield is_unforced, is_divergent, is_fill
+
+
 def policy_seat_death_counts(matches: list[MatchStats], heuristic_opponent: bool) -> tuple[int, int]:
     """``(unforced, forced)`` policy-seat deaths over ``matches``.
 
@@ -77,18 +92,24 @@ def policy_seat_death_counts(matches: list[MatchStats], heuristic_opponent: bool
     in which case only player 0 does.
     """
     unforced = forced = 0
-    for m in matches:
-        seats = ((m.p0_died, m.p0_unforced_death),) if heuristic_opponent else (
-            (m.p0_died, m.p0_unforced_death),
-            (m.p1_died, m.p1_unforced_death),
-        )
-        for died, is_unforced in seats:
-            if died:
-                if is_unforced:
-                    unforced += 1
-                else:
-                    forced += 1
+    for is_unforced, _, _ in _iter_policy_seat_deaths(matches, heuristic_opponent):
+        if is_unforced:
+            unforced += 1
+        else:
+            forced += 1
     return unforced, forced
+
+
+def policy_seat_unforced_breakdown(matches: list[MatchStats], heuristic_opponent: bool) -> tuple[int, int]:
+    """``(unforced_divergent, unforced_fill)`` policy-seat counts over ``matches``."""
+    divergent = fill = 0
+    for is_unforced, is_divergent, is_fill in _iter_policy_seat_deaths(matches, heuristic_opponent):
+        if is_unforced:
+            if is_divergent:
+                divergent += 1
+            if is_fill:
+                fill += 1
+    return divergent, fill
 
 
 class SuicideModeTracker:
@@ -193,6 +214,7 @@ class BehaviorDiagnostics:
                 "avg_chain_detonations": 0.0,
                 "own_bomb_escape_rate": 0.0,
                 "move_reversal_rate": 0.0,
+                "both_alive_late": 0.0,
             }
 
         wins = sum(1 for m in self.matches if m.winner == 0)
@@ -260,6 +282,7 @@ class BehaviorDiagnostics:
             "avg_chain_detonations": total_chains / n,
             "own_bomb_escape_rate": 1.0 - total_self_kills / total_bombs if total_bombs > 0 else 0.0,
             "move_reversal_rate": total_reversals / total_moves if total_moves > 0 else 0.0,
+            "both_alive_late": sum(1 for m in self.matches if m.both_alive_late) / n,
         }
 
     def format_table(self, generation: int = 0) -> str:
@@ -381,11 +404,17 @@ def critic_health_metrics(
 
     self_doomed = (critic_bits[..., 0] == 1.0) & learning_mask
     opp_doomed = (critic_bits[..., 1] == 1.0) & learning_mask
+    doomed_solo = self_doomed & ~opp_doomed
 
     if np.count_nonzero(self_doomed) > 0:
         v_doomed_mean: float | None = float(np.mean(values[self_doomed]))
     else:
         v_doomed_mean = None
+
+    if np.count_nonzero(doomed_solo) > 0:
+        v_doomed_solo_mean: float | None = float(np.mean(values[doomed_solo]))
+    else:
+        v_doomed_solo_mean = None
 
     if np.count_nonzero(opp_doomed) > 0:
         v_opp_doomed_mean: float | None = float(np.mean(values[opp_doomed]))
@@ -397,6 +426,7 @@ def critic_health_metrics(
         "explained_variance": ev,
         "ev_decisive_tail": ev_tail,
         "v_doomed_mean": v_doomed_mean,
+        "v_doomed_solo_mean": v_doomed_solo_mean,
         "v_opp_doomed_mean": v_opp_doomed_mean,
     }
 

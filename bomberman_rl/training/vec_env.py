@@ -14,6 +14,7 @@ import numpy as np
 import torch
 
 from bomberman_rl.engine.config import (
+    FILL_LAST_OFFSET,
     GRID_SIZE,
     MAX_TICKS,
     TileType,
@@ -34,10 +35,12 @@ from bomberman_rl.rl.observation import (
 from bomberman_rl.rl.rewards import DEFAULT_GAMMA, RewardTracker
 from bomberman_rl.rl.action_filter import (
     SafetyActionFilter,
+    _flame_lifetime_tables,
     commitment_rows,
     has_pending_threat,
     is_bomb_placement_safe,
     move_enters_flame,
+    movement_model_diverges,
     prune_committed_fatal_actions,
 )
 from bomberman_rl.rl.lookahead import inert_opponent_survives
@@ -236,6 +239,7 @@ class BombermanMatchEnv:
         self.opponent_mix = tuple(float(x) for x in opponent_mix)
         self.max_episode_ticks = max_episode_ticks
         self.sudden_death_start = sudden_death_start
+        self._late_tick = None if sudden_death_start is None else sudden_death_start + FILL_LAST_OFFSET - 60
         self.double_ko_tiebreak = bool(double_ko_tiebreak)
         self.env = BombermanEnv(
             seed=seed,
@@ -313,6 +317,7 @@ class BombermanMatchEnv:
         self.reward_tracker.reset(self.env.state)
         self.sample_opponent(self.past_checkpoint_paths)
         self._match_stats = MatchStats()
+        self._observe_late_tick(self.env.state)
         self._prev_move = [int(MoveAction.NOOP), int(MoveAction.NOOP)]
         self._audit_decision = [None, None]
 
@@ -329,17 +334,25 @@ class BombermanMatchEnv:
         }
         return obs_0, mask_0, obs_1, mask_1, info
 
+    def _observe_late_tick(self, state: GameState) -> None:
+        if self._late_tick is not None and state.tick == self._late_tick:
+            if state.players[0].alive and state.players[1].alive:
+                self._match_stats.both_alive_late = True
+
     def _compute_critic_bits_only(self, state: GameState, danger: np.ndarray) -> np.ndarray:
         """Compute the (2, 4) ego-frame critic bits without modifying match statistics."""
         rows = None
+        flame_end = next_threat = None
         doomed = [False, False]
         masks: list[dict[str, np.ndarray]] = []
         for seat in (0, 1):
             base = self.action_filter.get_action_mask(state, seat, ego_perspective=True, danger_map=danger)
             if rows is None and has_pending_threat(state):
                 rows = commitment_rows(state, danger)
+                flame_end, next_threat = _flame_lifetime_tables(state)
             pruned_masks, _, seat_doom = prune_committed_fatal_actions(
-                state, seat, base, danger, self.decision_interval, ego_perspective=True, rows=rows
+                state, seat, base, danger, self.decision_interval, ego_perspective=True, rows=rows,
+                flame_end=flame_end, next_threat=next_threat,
             )
             doomed[seat] = seat_doom
             if seat == 1 and self.opponent_type == "heuristic":
@@ -374,12 +387,15 @@ class BombermanMatchEnv:
         stats = self._match_stats
         masks: list[dict[str, np.ndarray]] = []
         rows = None
+        flame_end = next_threat = None
         for seat in (0, 1):
             base = self.action_filter.get_action_mask(state, seat, ego_perspective=True, danger_map=danger)
             if rows is None and has_pending_threat(state):
                 rows = commitment_rows(state, danger)
+                flame_end, next_threat = _flame_lifetime_tables(state)
             pruned_masks, pruned, doomed = prune_committed_fatal_actions(
-                state, seat, base, danger, self.decision_interval, ego_perspective=True, rows=rows
+                state, seat, base, danger, self.decision_interval, ego_perspective=True, rows=rows,
+                flame_end=flame_end, next_threat=next_threat,
             )
             self._doomed[seat] = doomed
             if seat == 1 and self.opponent_type == "heuristic":
@@ -434,10 +450,17 @@ class BombermanMatchEnv:
             unforced = saved is None or not inert_opponent_survives(
                 saved[0], seat, saved[1], saved[2], self.decision_interval
             )
+            divergent = (
+                saved is not None
+                and unforced
+                and movement_model_diverges(saved[0], seat, saved[1], saved[2], self.decision_interval)
+            )
             if seat == 0:
                 stats.p0_unforced_death = unforced
+                stats.p0_unforced_divergent = divergent
             else:
                 stats.p1_unforced_death = unforced
+                stats.p1_unforced_divergent = divergent
 
     def _heuristic_ego_action(self) -> tuple[int, int]:
         move, bomb = self.heuristic.act(self.env.state, 1)
@@ -471,6 +494,7 @@ class BombermanMatchEnv:
 
         stats = self._match_stats
         stats.ticks = state_after.tick
+        self._observe_late_tick(state_after)
 
         # Track newly destroyed bricks and power-up spawns
         new_bricks = int(np.count_nonzero((state_before.grid == TileType.BRICK) & (state_after.grid == TileType.EMPTY)))
@@ -723,6 +747,7 @@ class BombermanMatchEnv:
             self.reward_tracker.reset(self.env.state)
             self.sample_opponent(self.past_checkpoint_paths)
             self._match_stats = MatchStats()
+            self._observe_late_tick(self.env.state)
             self._prev_move = [noop, noop]
             self._audit_decision = [None, None]
 

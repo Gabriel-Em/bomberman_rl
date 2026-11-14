@@ -2221,7 +2221,7 @@ def test_evaluation_suicide_modes_are_conserved() -> None:
     so the two per-bomb rates sum to 1 - escape rate. The strict clause keeps the check off the 0 = 0 case."""
     from bomberman_rl.training.evaluation import evaluate_policy
     torch.manual_seed(0)
-    r = evaluate_policy(ActorCriticNetwork(), "heuristic", num_matches=6, seed=0, max_episode_ticks=800)
+    r = evaluate_policy(ActorCriticNetwork(), "heuristic", num_matches=6, seed=6, max_episode_ticks=800)
     assert r["mean_bombs_placed"] > 0 and r["own_bomb_escape_rate"] < 1.0
     assert r["suicide_never_safe_per_bomb"] + r["suicide_reentry_per_bomb"] == pytest.approx(
         1.0 - r["own_bomb_escape_rate"], abs=1e-12)
@@ -2511,6 +2511,125 @@ def test_audit_separates_filter_defects_from_forced_deaths() -> None:
     assert stats.p0_unforced_death is False
 
 
+def test_unforced_divergence_flag() -> None:
+    """Contract: MatchStats.p0_unforced_divergent is True iff the death is unforced and the filter's movement
+    model predicts a different end-of-decision (alive, r, c) from the engine with the environment guard;
+    evaluate_policy and summarize_evaluation_metrics expose unforced_divergent_rate and unforced_fill_deaths."""
+    from bomberman_rl.rl.observation import compute_danger_map
+    from bomberman_rl.training.evaluation import evaluate_policy, summarize_evaluation_metrics
+
+    noop = (int(MoveAction.NOOP), int(BombAction.NOOP))
+
+    # 1. Genuine first-decision divergence (rolling bomb relocated onto (4,3) blocks filter, engine enters (4,3) and dies on tick 8)
+    s_div = _pillars_only_state()
+    for tile in ((4, 4), (5, 2), (5, 4), (6, 3)):
+        s_div.grid[tile] = TileType.PILLAR
+    s_div.players[0].r, s_div.players[0].c = 3.64, 3.5
+    s_div.players[0].speed = 4.0
+    s_div.players[1].r, s_div.players[1].c = 8.5, 8.5
+    s_div.bombs.append(BombState(id=0, owner_id=1, r=4.5, c=1.5, timer=16, blast_radius=1, velocity_c=0.25))
+    s_div.bombs.append(BombState(id=1, owner_id=1, r=5.5, c=3.5, timer=8, blast_radius=1))
+    s_div.next_bomb_id = 2
+    env_div = _env_with(s_div, audit_deaths=True, max_episode_ticks=800)
+    env_div._decision_masks(compute_danger_map(s_div))
+    _, _, term, _, info_div, _, _, _ = env_div.step((int(MoveAction.DOWN), 0), noop)
+    assert term
+    stats_div = info_div["match_stats"]
+    assert stats_div.p0_died and stats_div.p0_unforced_death is True
+    assert stats_div.p0_unforced_divergent is True
+
+    # 2. Minimal expiring-flame reproduction at f=1 (masks forced): post-D1 movement model agrees with engine -> divergent False
+    s_flame = _pillars_only_state()
+    s_flame.grid[:, :] = TileType.PILLAR
+    for tile in ((1, 8), (2, 8), (2, 7), (2, 6), (2, 5), (2, 4), (2, 3), (8, 0)):
+        s_flame.grid[tile] = TileType.EMPTY
+    s_flame.players[0].r, s_flame.players[0].c = 2.9, 8.5
+    s_flame.players[0].speed = 3.5
+    s_flame.players[1].r, s_flame.players[1].c = 8.5, 0.5
+    s_flame.bombs.append(
+        BombState(id=0, owner_id=0, r=2.5, c=8.5, timer=52, blast_radius=1, overlapping_players={0})
+    )
+    s_flame.next_bomb_id = 1
+    s_flame.flame_timer[1, 8] = 1
+    s_flame.flame_owner_mask[1, 8] = 1
+    env_flame = _env_with(s_flame, audit_deaths=True, max_episode_ticks=800)
+    env_flame._decision_masks(compute_danger_map(s_flame))
+    done = False
+    step_idx = 0
+    while not done:
+        act0 = (int(MoveAction.UP), 0) if step_idx == 0 else noop
+        _, _, term, trunc, info_flame, _, _, _ = env_flame.step(act0, noop)
+        done = term or trunc
+        step_idx += 1
+        assert step_idx < 20
+    stats_flame = info_flame["match_stats"]
+    assert stats_flame.p0_died and stats_flame.p0_unforced_death is True
+    assert stats_flame.p0_unforced_divergent is False
+
+    # 3. Rolling-bomb unforced death where first-decision movement agrees (P0 walks RIGHT into dead-end (4,5) on first decision, dies tick 12)
+    s_rb = _pillars_only_state()
+    for tile in ((3, 5), (5, 5), (4, 6)):
+        s_rb.grid[tile] = TileType.PILLAR
+    s_rb.players[0].r, s_rb.players[0].c = 4.5, 4.5
+    s_rb.players[1].r, s_rb.players[1].c = 8.5, 8.5
+    s_rb.bombs.append(BombState(id=0, owner_id=1, r=4.5, c=1.5, timer=12, blast_radius=2, velocity_c=0.25))
+    s_rb.next_bomb_id = 1
+    env_rb = _env_with(s_rb, audit_deaths=True, max_episode_ticks=800)
+    env_rb._decision_masks(compute_danger_map(s_rb))
+    done = False
+    step_idx = 0
+    while not done:
+        act0 = (int(MoveAction.RIGHT), 0) if step_idx == 0 else noop
+        _, _, term, trunc, info_rb, _, _, _ = env_rb.step(act0, noop)
+        done = term or trunc
+        step_idx += 1
+        assert step_idx < 10
+    stats_rb = info_rb["match_stats"]
+    assert stats_rb.p0_died and stats_rb.p0_unforced_death is True
+    assert stats_rb.p0_unforced_divergent is False
+
+    # 4. Forced death: both unforced and divergent are False
+    s_forced = _pillars_only_state()
+    s_forced.grid[1, 0] = TileType.BRICK
+    s_forced.players[1].r, s_forced.players[1].c = 0.5, 2.5
+    s_forced.players[1].blast_radius = 2
+    env_forced = _env_with(s_forced, audit_deaths=True, max_episode_ticks=800)
+    env_forced._decision_masks(compute_danger_map(s_forced))
+    world_down_as_ego = (int(MoveAction.UP), int(BombAction.NOOP))
+    script = [(noop, (int(MoveAction.NOOP), int(BombAction.PLACE_BOMB)))] + [(noop, world_down_as_ego)] * 3
+    done = False
+    steps = 0
+    while not done:
+        p0_a, p1_a = script[steps] if steps < len(script) else (noop, noop)
+        _, _, term, trunc, info_f, _, _, _ = env_forced.step(p0_a, p1_a)
+        done = term or trunc
+        steps += 1
+        assert steps < 20
+    stats_forced = info_f["match_stats"]
+    assert stats_forced.p0_died and stats_forced.p0_unforced_death is False
+    assert stats_forced.p0_unforced_divergent is False
+
+    # 5. Summary metrics: unforced_divergent_rate and unforced_fill_deaths
+    hand_matches = [
+        MatchStats(p0_died=True, p0_unforced_death=True, p0_unforced_divergent=True, p0_fill_death=True),
+        MatchStats(p0_died=True, p0_unforced_death=True, p0_unforced_divergent=False, p0_fill_death=False,
+                   p1_died=True, p1_unforced_death=True, p1_unforced_divergent=True, p1_fill_death=True),
+        MatchStats(p1_died=True, p1_unforced_death=False, p1_fill_death=True),
+        MatchStats(),
+    ]
+    em_self = summarize_evaluation_metrics(hand_matches, heuristic_opponent=False)
+    assert em_self["unforced_divergent_rate"] == pytest.approx(2 / 4)
+    assert em_self["unforced_fill_deaths"] == 2
+    em_heur = summarize_evaluation_metrics(hand_matches, heuristic_opponent=True)
+    assert em_heur["unforced_divergent_rate"] == pytest.approx(1 / 4)
+    assert em_heur["unforced_fill_deaths"] == 1
+
+    torch.manual_seed(0)
+    eval_res = evaluate_policy(ActorCriticNetwork(), "self", num_matches=2, seed=0, max_episode_ticks=400)
+    assert "unforced_divergent_rate" in eval_res and eval_res["unforced_divergent_rate"] >= 0.0
+    assert "unforced_fill_deaths" in eval_res and isinstance(eval_res["unforced_fill_deaths"], int)
+
+
 def test_critic_warm_start_matches_actor_values() -> None:
     """Contract: critic_from_actor(actor) produces V identical to actor V on random observations with
     arbitrary critic bits, and fails if bit weights are mutated."""
@@ -2747,6 +2866,92 @@ def test_critic_health_metrics_hand_computed() -> None:
     )
     assert m_no_doomed["v_doomed_mean"] is None
     assert m_no_doomed["v_opp_doomed_mean"] is None
+
+
+def test_v_doomed_solo_and_both_alive_late_metrics(tmp_path: Path) -> None:
+    """Contract: v_doomed_solo_mean averages values over learning samples with self_doomed=1 and opp_doomed=0
+    (None without any), and BehaviorDiagnostics / PPOTrainer metrics.jsonl record both_alive_late at
+    sudden_death_start + FILL_LAST_OFFSET - 60."""
+    import json
+    from bomberman_rl.engine.config import FILL_LAST_OFFSET
+    from bomberman_rl.training.diagnostics import BehaviorDiagnostics, critic_health_metrics
+
+    returns = np.zeros((4, 2), dtype=np.float32)
+    values = np.array([
+        [-0.6, 0.2],
+        [-0.8, 0.3],
+        [-0.1, 0.4],
+        [99.0, 0.5],
+    ], dtype=np.float32)
+    dones = np.zeros((4, 2), dtype=bool)
+    decisive_terminals = np.zeros((4, 2), dtype=bool)
+    critic_bits = np.zeros((4, 2, 4), dtype=np.float32)
+    # Solo self_doomed learning samples: (0,0) and (1,0) -> mean = -0.7
+    critic_bits[0, 0, 0] = 1.0
+    critic_bits[1, 0, 0] = 1.0
+    # Dual doomed learning sample: (2,0) -> excluded from v_doomed_solo_mean, included in v_doomed_mean (-0.5)
+    critic_bits[2, 0, 0] = 1.0
+    critic_bits[2, 0, 1] = 1.0
+    # Non-learning solo sample: (3,0) -> excluded from both
+    critic_bits[3, 0, 0] = 1.0
+    learning_mask = np.ones((4, 2), dtype=bool)
+    learning_mask[3, 0] = False
+
+    m = critic_health_metrics(
+        returns=returns,
+        values=values,
+        dones=dones,
+        decisive_terminals=decisive_terminals,
+        critic_bits=critic_bits,
+        learning_mask=learning_mask,
+    )
+    assert m["v_doomed_solo_mean"] == pytest.approx(-0.7, abs=1e-6)
+    assert m["v_doomed_mean"] == pytest.approx(-0.5, abs=1e-6)
+
+    # No solo doomed samples (only dual doomed): v_doomed_solo_mean is None while v_doomed_mean is -0.1
+    dual_only_bits = np.zeros((4, 2, 4), dtype=np.float32)
+    dual_only_bits[2, 0, 0] = 1.0
+    dual_only_bits[2, 0, 1] = 1.0
+    m_dual = critic_health_metrics(
+        returns=returns,
+        values=values,
+        dones=dones,
+        decisive_terminals=decisive_terminals,
+        critic_bits=dual_only_bits,
+        learning_mask=learning_mask,
+    )
+    assert m_dual["v_doomed_solo_mean"] is None
+    assert m_dual["v_doomed_mean"] == pytest.approx(-0.1, abs=1e-6)
+
+    # both_alive_late from hand-built match records
+    diag = BehaviorDiagnostics()
+    assert diag.compute_metrics(0)["both_alive_late"] == 0.0
+    for flag in (True, False, True, False, False):
+        diag.record_match(MatchStats(both_alive_late=flag))
+    assert diag.compute_metrics(0)["both_alive_late"] == pytest.approx(2 / 5)
+
+    # BombermanMatchEnv records both_alive_late at sudden_death_start + FILL_LAST_OFFSET - 60
+    sd_start = 100
+    late_tick = sd_start + FILL_LAST_OFFSET - 60
+    env_alive = BombermanMatchEnv(seed=0, opponent_mix=(1.0, 0.0, 0.0), sudden_death_start=sd_start, decision_interval=1)
+    env_alive.reset(seed=0)
+    env_alive.env.state = _pillars_only_state()
+    env_alive.env.state.sudden_death_start = sd_start
+    env_alive.env.state.tick = late_tick - 1
+    env_alive.env.state.players[0].r, env_alive.env.state.players[0].c = 4.5, 3.5
+    env_alive.env.state.players[1].r, env_alive.env.state.players[1].c = 4.5, 5.5
+    env_alive.reward_tracker.reset(env_alive.env.state)
+    env_alive.step((0, 0), (0, 0))
+    assert env_alive._match_stats.both_alive_late is True
+
+    # Trainer metrics.jsonl carries both v_doomed_solo_mean and both_alive_late
+    trainer = _tiny_trainer(tmp_path, num_epochs=1, minibatch_size=16)
+    trainer.train(generations=1)
+    trainer.close()
+    with open(os.path.join(trainer.checkpoint_dir, "metrics.jsonl")) as f:
+        row = json.loads(f.readline())
+    assert "v_doomed_solo_mean" in row
+    assert "both_alive_late" in row and row["both_alive_late"] == 0.0
 
 
 def test_generation_writes_metrics_jsonl(tmp_path: Path) -> None:

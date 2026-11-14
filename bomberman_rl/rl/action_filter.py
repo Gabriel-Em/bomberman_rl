@@ -331,14 +331,48 @@ def commitment_rows(state: GameState, danger_map: np.ndarray) -> list[list[int]]
     return ticks.tolist()
 
 
-def _latest_tick(rows: list[list[int]]) -> int:
-    """Largest explosion tick within ``FILL_HORIZON`` in ``rows`` (``-1`` when no tile is threatened)."""
+# Read-only zero flame grid used when computing post-flame explosion ticks.
+_ZERO_FLAMES: np.ndarray = np.zeros((GRID_SIZE, GRID_SIZE), dtype=np.int32)
+_ZERO_FLAMES.flags.writeable = False
+
+
+def _flame_lifetime_tables(
+    state: GameState,
+) -> tuple[list[list[int]] | None, list[list[int]] | None]:
+    """Return ``(flame_end, next_threat)`` per-tile tick tables, or ``(None, None)`` when no tile burns."""
+    if not (state.flame_timer > 0).any():
+        return None, None
+    no_flame = copy.copy(state)
+    no_flame.flame_timer = _ZERO_FLAMES
+    return state.flame_timer.tolist(), commitment_rows(no_flame, compute_danger_map(no_flame))
+
+
+def _latest_tick(
+    rows: list[list[int]],
+    flame_end: list[list[int]] | None = None,
+    next_threat: list[list[int]] | None = None,
+) -> int:
+    """Largest explosion tick within ``FILL_HORIZON`` in ``rows`` (``-1`` when no tile is threatened).
+
+    For tiles currently burning (``flame_end[r][c] > 0``), accounts for the active flame persisting
+    through ``flame_end[r][c]`` as well as the next threat tick in ``next_threat[r][c]``.
+    """
     latest = -1
-    for row in rows:
-        for t in row:
-            if latest < t <= FILL_HORIZON:
+    any_threat = False
+    for r, row in enumerate(rows):
+        fe_row = flame_end[r] if flame_end is not None else None
+        nt_row = next_threat[r] if next_threat is not None else None
+        for c, t in enumerate(row):
+            if fe_row is not None and fe_row[c] > 0:
+                end_tick = fe_row[c] - FLAME_DURATION
+                if end_tick <= FILL_HORIZON and (not any_threat or end_tick > latest):
+                    latest = end_tick
+                    any_threat = True
+                t = nt_row[c]  # type: ignore[index]
+            if t <= FILL_HORIZON and (not any_threat or t > latest):
                 latest = t
-    return latest
+                any_threat = True
+    return latest if any_threat else -1
 
 
 def _leave_tick(ticks_of_travel: float, negative: bool) -> int:
@@ -361,12 +395,18 @@ def _timed_escape(
     speed: float,
     bomb_pass: bool,
     t0: int,
+    flame_end: list[list[int]] | None = None,
+    next_threat: list[list[int]] | None = None,
 ) -> bool:
     """Timed-escape search over tile rows (see ``has_timed_escape``)."""
     pr, pc = int(math.floor(pos_r)), int(math.floor(pos_c))
     if not (0 <= pr < GRID_SIZE and 0 <= pc < GRID_SIZE):
         return False
-    start_tick = rows[pr][pc]
+    if flame_end is not None and flame_end[pr][pc] > 0:
+        nt = next_threat[pr][pc]  # type: ignore[index]
+        start_tick = nt if t0 >= flame_end[pr][pc] else (nt if nt <= t0 else t0 + 1)
+    else:
+        start_tick = rows[pr][pc]
     if start_tick - t0 > BOMB_TIMER:
         return True
     if start_tick <= t0:
@@ -387,28 +427,46 @@ def _timed_escape(
         (0, 1, pc + 1 - pos_c),
     ):
         travel = dist / step
-        if t0 + _leave_tick(travel, dr + dc < 0) > start_tick:
-            continue
         nr, nc = pr + dr, pc + dc
-        if 0 <= nr < GRID_SIZE and 0 <= nc < GRID_SIZE and walkable[nr][nc] and (bomb_pass or (nr, nc) not in bomb_tiles):
-            if travel < best.get((nr, nc), float("inf")):
-                best[(nr, nc)] = travel
-                heapq.heappush(heap, (travel, nr, nc))
+        if not (0 <= nr < GRID_SIZE and 0 <= nc < GRID_SIZE and walkable[nr][nc] and (bomb_pass or (nr, nc) not in bomb_tiles)):
+            continue
+        exit_tick = t0 + _leave_tick(travel, dr + dc < 0)
+        if flame_end is not None and flame_end[nr][nc] > 0 and exit_tick <= flame_end[nr][nc]:
+            f_n = flame_end[nr][nc]
+            if f_n + 1 > start_tick:
+                continue
+            travel = float(f_n - t0)
+        elif exit_tick > start_tick:
+            continue
+        if travel < best.get((nr, nc), float("inf")):
+            best[(nr, nc)] = travel
+            heapq.heappush(heap, (travel, nr, nc))
 
     while heap:
         travel, r, c = heapq.heappop(heap)
         if travel > best[(r, c)]:
             continue
-        tick = rows[r][c]
+        tick = next_threat[r][c] if (flame_end is not None and flame_end[r][c] > 0) else rows[r][c]  # type: ignore[index]
         if tick - (t0 + int(travel) + 1) > BOMB_TIMER:
             return True
         leave_travel = travel + per_tile
         for dr, dc in _CARDINAL_DIRS:
             nr, nc = r + dr, c + dc
-            if 0 <= nr < GRID_SIZE and 0 <= nc < GRID_SIZE and walkable[nr][nc] and (bomb_pass or (nr, nc) not in bomb_tiles):
-                if leave_travel < best.get((nr, nc), float("inf")) and t0 + _leave_tick(leave_travel, dr + dc < 0) <= tick:
-                    best[(nr, nc)] = leave_travel
-                    heapq.heappush(heap, (leave_travel, nr, nc))
+            if not (0 <= nr < GRID_SIZE and 0 <= nc < GRID_SIZE and walkable[nr][nc] and (bomb_pass or (nr, nc) not in bomb_tiles)):
+                continue
+            exit_tick = t0 + _leave_tick(leave_travel, dr + dc < 0)
+            if flame_end is not None and flame_end[nr][nc] > 0 and exit_tick <= flame_end[nr][nc]:
+                f_n = flame_end[nr][nc]
+                if f_n + 1 > tick:
+                    continue
+                next_travel = float(f_n - t0)
+            else:
+                if exit_tick > tick:
+                    continue
+                next_travel = leave_travel
+            if next_travel < best.get((nr, nc), float("inf")):
+                best[(nr, nc)] = next_travel
+                heapq.heappush(heap, (next_travel, nr, nc))
     return False
 
 
@@ -492,6 +550,23 @@ def _search_shield(state: GameState, player: PlayerState) -> int:
     return 0 if state.fill_pending(FILL_HORIZON) else player.shield_timer
 
 
+def _shield_and_fill_rows(
+    state: GameState,
+    player: PlayerState,
+    flame_end: list[list[int]] | None,
+) -> tuple[int, list[list[int]] | None]:
+    """Return ``(shield_until, fill_rows)`` separating fill lethality from flame shield protection.
+
+    When burning tiles, a pending fill, and an active shield coexist, the shield still protects against
+    flames and bomb blasts while ``fill_rows`` enforces unconditional lethality on fill ticks.
+    """
+    if flame_end is not None and player.shield_timer > 0:
+        fill = state.fill_countdown(FILL_HORIZON)
+        if fill is not None:
+            return player.shield_timer, np.where(fill > 0, fill, FILL_HORIZON + 1).tolist()
+    return _search_shield(state, player), None
+
+
 def _movement_pickups(state: GameState) -> dict[tuple[int, int], PowerUpType]:
     """Tile -> power-up for every exposed power-up that changes a player's movement or shield.
 
@@ -515,17 +590,21 @@ def _move_engine(
     c: float | None = None,
     pickups: dict[tuple[int, int], PowerUpType] | None = None,
     consumed: frozenset[tuple[int, int]] = frozenset(),
+    flame_end: list[list[int]] | None = None,
+    next_threat: list[list[int]] | None = None,
+    fill_rows: list[list[int]] | None = None,
 ) -> tuple[bool, float, float, bool, PlayerState, int, frozenset[tuple[int, int]]]:
     """Execute ``world_move`` for ``ticks`` ticks with the engine's movement on a player clone.
 
     The clone starts at ``(r, c)`` (default: the player's position) at absolute tick ``t0``. Applies the
-    per-tick flame guard and the death rule against ``rows``; both are suppressed on the ticks a shield
-    covers (the shield protects the absolute ticks ``1..shield_until``). A bomb the player's box overlaps
-    is passable until the box has left its tile. A power-up of ``pickups`` (not in ``consumed``) is
-    collected when the player's tile holds it before its blast starts; it changes the clone's stats from
-    then on. Returns ``(alive, r, c, kicked, player, shield_until, consumed)``: the position at the end
-    (meaningful only when alive), whether the move pushed a bomb, the clone with its final stats, and the
-    shield and collected power-ups after the move.
+    per-tick flame guard and the death rule against ``rows`` (or ``flame_end`` and ``next_threat`` for
+    tiles burning at tick 0); both are suppressed on the ticks a shield covers (the shield protects the
+    absolute ticks ``1..shield_until``). A bomb the player's box overlaps is passable until the box has
+    left its tile. A power-up of ``pickups`` (not in ``consumed``) is collected when the player's tile holds
+    it before its blast starts; it changes the clone's stats from then on. Returns
+    ``(alive, r, c, kicked, player, shield_until, consumed)``: the position at the end (meaningful only
+    when alive), whether the move pushed a bomb, the clone with its final stats, and the shield and
+    collected power-ups after the move.
     """
     p = player.clone()
     if r is not None:
@@ -549,22 +628,32 @@ def _move_engine(
         raw_c = p.c + sign_c * step_dist
         target_r = min_bound if raw_r < min_bound else (max_bound if raw_r > max_bound else raw_r)
         target_c = min_bound if raw_c < min_bound else (max_bound if raw_c > max_bound else raw_c)
+        tgt_r, tgt_c = int(target_r), int(target_c)
         # The decision's per-tick flame guard: a move onto a tile already burning is held instead.
-        if tick <= shield_until or rows[int(target_r)][int(target_c)] > tick - 1:
+        if tick <= shield_until or (
+            (tick > flame_end[tgt_r][tgt_c] and next_threat[tgt_r][tgt_c] > tick - 1)  # type: ignore[index]
+            if (flame_end is not None and flame_end[tgt_r][tgt_c] > 0)
+            else rows[tgt_r][tgt_c] > tick - 1
+        ):
             BombermanPhysics.move_player(p, move, walk_state, kick_impulses=kicks)
             if walk_state is not state:
                 for b in walk_state.bombs:
                     if p.id in b.overlapping_players and not BombermanPhysics.player_overlaps_tile(p, *b.tile):
                         b.overlapping_players.discard(p.id)
         tr, tc = p.tile
-        if pickups and (tr, tc) in pickups and (tr, tc) not in consumed and tick <= rows[tr][tc]:
+        burning = flame_end is not None and flame_end[tr][tc] > 0
+        threat_t = next_threat[tr][tc] if burning else rows[tr][tc]  # type: ignore[index]
+        if pickups and (tr, tc) in pickups and (tr, tc) not in consumed and tick <= threat_t:
             powerup = pickups[(tr, tc)]
             BombermanPhysics.apply_powerup(p, powerup)
             consumed = consumed | {(tr, tc)}
             step_dist = p.speed * DT
             if powerup == PowerUpType.SHIELD:
                 shield_until = tick + SHIELD_DURATION - 1
-        if rows[tr][tc] <= tick and tick > shield_until:
+        if (fill_rows is not None and fill_rows[tr][tc] <= tick) or (
+            tick > shield_until
+            and ((tick <= flame_end[tr][tc] or threat_t <= tick) if burning else threat_t <= tick)  # type: ignore[index]
+        ):
             return False, p.r, p.c, bool(kicks), p, shield_until, consumed
     return True, p.r, p.c, bool(kicks), p, shield_until, consumed
 
@@ -581,6 +670,9 @@ def _move_aligned(
     r0: float | None = None,
     c0: float | None = None,
     pickups: dict[tuple[int, int], PowerUpType] | None = None,
+    flame_end: list[list[int]] | None = None,
+    next_threat: list[list[int]] | None = None,
+    fill_rows: list[list[int]] | None = None,
 ) -> tuple[bool, float, float] | None:
     """Closed-form equivalent of ``_move_engine`` for a player whose across-axis coordinate is a tile centre.
 
@@ -633,15 +725,25 @@ def _move_aligned(
         raw = x + sign * step_dist
         target = min_bound if raw < min_bound else (max_bound if raw > max_bound else raw)
         tgt_r, tgt_c = (int(target), tc) if sign_r else (tr, int(target))
-        if tick <= shield_until or rows[tgt_r][tgt_c] > tick - 1:
+        if tick <= shield_until or (
+            (tick > flame_end[tgt_r][tgt_c] and next_threat[tgt_r][tgt_c] > tick - 1)  # type: ignore[index]
+            if (flame_end is not None and flame_end[tgt_r][tgt_c] > 0)
+            else rows[tgt_r][tgt_c] > tick - 1
+        ):
             if sign > 0:
                 if x < limit:
                     x = min(raw, limit)
             elif x > limit:
                 x = max(raw, limit)
         cur_r, cur_c = (int(x), tc) if sign_r else (tr, int(x))
-        if rows[cur_r][cur_c] <= tick and tick > shield_until:
+        if fill_rows is not None and fill_rows[cur_r][cur_c] <= tick:
             return False, (x if sign_r else r0), (c0 if sign_r else x)
+        if tick > shield_until:
+            if flame_end is not None and flame_end[cur_r][cur_c] > 0:
+                if tick <= flame_end[cur_r][cur_c] or next_threat[cur_r][cur_c] <= tick:  # type: ignore[index]
+                    return False, (x if sign_r else r0), (c0 if sign_r else x)
+            elif rows[cur_r][cur_c] <= tick:
+                return False, (x if sign_r else r0), (c0 if sign_r else x)
     return True, (x if sign_r else r0), (c0 if sign_r else x)
 
 
@@ -663,6 +765,9 @@ def _decision_escape(
     shield_until: int,
     pickups: dict[tuple[int, int], PowerUpType] | None = None,
     consumed: frozenset[tuple[int, int]] = frozenset(),
+    flame_end: list[list[int]] | None = None,
+    next_threat: list[list[int]] | None = None,
+    fill_rows: list[list[int]] | None = None,
 ) -> bool:
     """True if a decision-consistent escape exists for ``player`` standing alive at ``(r, c)`` at tick ``t``.
 
@@ -677,7 +782,11 @@ def _decision_escape(
     to the result and may be shared by every search over the same ``rows``, ``walkable``, ``bomb_tiles``
     and ``pickups``.
     """
-    if rows[int(r)][int(c)] - t > BOMB_TIMER:
+    tr, tc = int(r), int(c)
+    if flame_end is not None and flame_end[tr][tc] > 0:
+        if t >= flame_end[tr][tc] and next_threat[tr][tc] - t > BOMB_TIMER:  # type: ignore[index]
+            return True
+    elif rows[tr][tc] - t > BOMB_TIMER:
         return True
     key = (round(r, 3), round(c, 3), t, player.speed, player.can_kick, player.bomb_pass, shield_until, consumed)
     cached = memo.get(key)
@@ -685,19 +794,32 @@ def _decision_escape(
         return cached
     result = False
     # The continuous-time search is a necessary condition once the shield has expired.
-    if t < shield_until or _timed_escape(rows, walkable, bomb_tiles, r, c, player.speed, player.bomb_pass, t):
+    if t < shield_until or _timed_escape(
+        rows, walkable, bomb_tiles, r, c, player.speed, player.bomb_pass, t, flame_end, next_threat
+    ):
         arrival = t + k
         for move in _ESCAPE_MOVE_ORDER:
             if move == int(MoveAction.NOOP):
-                if rows[int(r)][int(c)] <= arrival and arrival > shield_until:
+                if (fill_rows is not None and fill_rows[tr][tc] <= arrival) or (
+                    arrival > shield_until
+                    and (
+                        (next_threat[tr][tc] <= arrival or (flame_end[tr][tc] > t and flame_end[tr][tc] > shield_until))  # type: ignore[index]
+                        if (flame_end is not None and flame_end[tr][tc] > 0)
+                        else rows[tr][tc] <= arrival
+                    )
+                ):
                     continue
                 nr, nc = r, c
                 next_player, next_shield, next_consumed = player, shield_until, consumed
             else:
-                moved = _move_aligned(player, move, rows, walkable, bomb_tiles, k, t, shield_until, r, c, pickups)
+                moved = _move_aligned(
+                    player, move, rows, walkable, bomb_tiles, k, t, shield_until, r, c, pickups,
+                    flame_end, next_threat, fill_rows,
+                )
                 if moved is None:
                     alive, nr, nc, kicked, next_player, next_shield, next_consumed = _move_engine(
-                        state, player, move, rows, k, t, shield_until, r, c, pickups, consumed
+                        state, player, move, rows, k, t, shield_until, r, c, pickups, consumed,
+                        flame_end, next_threat, fill_rows,
                     )
                     if kicked:
                         continue
@@ -707,7 +829,8 @@ def _decision_escape(
                 if not alive:
                     continue
             if _decision_escape(
-                state, rows, walkable, bomb_tiles, next_player, nr, nc, arrival, k, memo, next_shield, pickups, next_consumed
+                state, rows, walkable, bomb_tiles, next_player, nr, nc, arrival, k, memo, next_shield,
+                pickups, next_consumed, flame_end, next_threat, fill_rows,
             ):
                 result = True
                 break
@@ -757,14 +880,18 @@ def _kick_rollout_survives(state: GameState, player_id: int, world_move: int, k:
             return False
     player = rolled.players[player_id]
     rows = commitment_rows(rolled, compute_danger_map(rolled))
-    if rows[int(player.r)][int(player.c)] > BOMB_TIMER:
-        return True
+    fe_rolled, nt_rolled = _flame_lifetime_tables(rolled)
+    pr, pc = int(player.r), int(player.c)
+    if fe_rolled is None or fe_rolled[pr][pc] == 0:
+        if rows[pr][pc] > BOMB_TIMER:
+            return True
     resting = _relocate_rolling_bombs(rolled)
     walkable = (resting.grid == TileType.EMPTY).tolist()
     bomb_tiles = {b.tile for b in resting.bombs}
+    shield_rolled, fill_rolled = _shield_and_fill_rows(rolled, player, fe_rolled)
     return _decision_escape(
-        resting, rows, walkable, bomb_tiles, player, player.r, player.c, 0, k, {}, _search_shield(rolled, player),
-        _movement_pickups(resting),
+        resting, rows, walkable, bomb_tiles, player, player.r, player.c, 0, k, {}, shield_rolled,
+        _movement_pickups(resting), frozenset(), fe_rolled, nt_rolled, fill_rolled,
     )
 
 
@@ -779,6 +906,9 @@ def _move_survives(
     memo: dict[tuple, bool],
     shield_until: int,
     pickups: dict[tuple[int, int], PowerUpType] | None = None,
+    flame_end: list[list[int]] | None = None,
+    next_threat: list[list[int]] | None = None,
+    fill_rows: list[list[int]] | None = None,
 ) -> bool:
     """Execute ``world_move`` for ``ticks`` ticks, then require a decision-consistent escape from where the player stands.
 
@@ -787,14 +917,25 @@ def _move_survives(
     consumed: frozenset[tuple[int, int]] = frozenset()
     if world_move == int(MoveAction.NOOP):
         tr, tc = player.tile
-        if rows[tr][tc] <= ticks and ticks > shield_until:
+        if (fill_rows is not None and fill_rows[tr][tc] <= ticks) or (
+            ticks > shield_until
+            and (
+                (next_threat[tr][tc] <= ticks or flame_end[tr][tc] > shield_until)  # type: ignore[index]
+                if (flame_end is not None and flame_end[tr][tc] > 0)
+                else rows[tr][tc] <= ticks
+            )
+        ):
             return False
         r, c = player.r, player.c
     else:
-        moved = _move_aligned(player, world_move, rows, walkable, bomb_tiles, ticks, 0, shield_until, None, None, pickups)
+        moved = _move_aligned(
+            player, world_move, rows, walkable, bomb_tiles, ticks, 0, shield_until, None, None, pickups,
+            flame_end, next_threat, fill_rows,
+        )
         if moved is None:
             alive, r, c, kicked, player, shield_until, consumed = _move_engine(
-                state, player, world_move, rows, ticks, 0, shield_until, None, None, pickups
+                state, player, world_move, rows, ticks, 0, shield_until, None, None, pickups,
+                frozenset(), flame_end, next_threat, fill_rows,
             )
             if kicked:
                 return _kick_rollout_survives(state, player.id, world_move, ticks)
@@ -802,10 +943,15 @@ def _move_survives(
             alive, r, c = moved
         if not alive:
             return False
-    if rows[int(r)][int(c)] - ticks > BOMB_TIMER:
+    tr, tc = int(r), int(c)
+    if flame_end is not None and flame_end[tr][tc] > 0:
+        if ticks >= flame_end[tr][tc] and next_threat[tr][tc] - ticks > BOMB_TIMER:  # type: ignore[index]
+            return True
+    elif rows[tr][tc] - ticks > BOMB_TIMER:
         return True
     return _decision_escape(
-        state, rows, walkable, bomb_tiles, player, r, c, ticks, ticks, memo, shield_until, pickups, consumed
+        state, rows, walkable, bomb_tiles, player, r, c, ticks, ticks, memo, shield_until, pickups, consumed,
+        flame_end, next_threat, fill_rows,
     )
 
 
@@ -818,11 +964,14 @@ def prune_committed_fatal_actions(
     ego_perspective: bool = True,
     rows: list[list[int]] | None = None,
     share_memo: bool = True,
+    flame_end: list[list[int]] | None = None,
+    next_threat: list[list[int]] | None = None,
 ) -> tuple[dict[str, np.ndarray], bool, bool]:
     """Remove from ``masks`` every legal action that is fatal once committed for a whole decision.
 
     An action is fatal when, with bombs exploding and tiles being filled at the ticks of ``commitment_rows``
-    (chain-aware, a rolling bomb detonating anywhere on its path), an inert opponent and the action held for
+    (chain-aware, a rolling bomb detonating anywhere on its path) and active flames lasting through
+    ``flame_end`` before consulting ``next_threat``, an inert opponent and the action held for
     ``decision_interval`` ticks, the player either dies during those ticks or is left with no
     decision-consistent escape (see ``_decision_escape``). A move that pushes a bomb is simulated with the
     engine. ``PLACE_BOMB`` adds the placer's new bomb with a full fuse and holds position. A shield
@@ -830,8 +979,9 @@ def prune_committed_fatal_actions(
     outlasts every known threat (the latest explosion tick plus the flame duration), a dead player, and a
     decision with no danger within reach and no legal placement are returned unchanged.
 
-    ``rows`` are the explosion ticks (``commitment_rows``), computed when ``None``. With ``share_memo``
-    the escape searches of all moves of the decision share one memo.
+    ``rows`` are the explosion ticks (``commitment_rows``), computed when ``None``; ``flame_end`` and
+    ``next_threat`` are computed when ``None`` and burning tiles exist. With ``share_memo`` the escape
+    searches of all moves of the decision share one memo.
 
     When every legal move is fatal the masks are returned unchanged (a doomed decision).
 
@@ -860,8 +1010,12 @@ def prune_committed_fatal_actions(
 
     if rows is None:
         rows = commitment_rows(state, danger_map)
-    shield_until = _search_shield(state, player)
-    shield_covers_moves = shield_until > 0 and shield_until >= _latest_tick(rows) + FLAME_DURATION
+    if flame_end is None:
+        flame_end, next_threat = _flame_lifetime_tables(state)
+    shield_until, fill_rows = _shield_and_fill_rows(state, player, flame_end)
+    shield_covers_moves = (
+        fill_rows is None and shield_until > 0 and shield_until >= _latest_tick(rows, flame_end, next_threat) + FLAME_DURATION
+    )
     if shield_covers_moves and shield_until >= BOMB_TIMER + FLAME_DURATION:
         return masks, False, False
 
@@ -888,7 +1042,10 @@ def prune_committed_fatal_actions(
                 continue
             if not share_memo:
                 memo = {}
-            if not _move_survives(search_state, player, world_move, rows, walkable, bomb_tiles, k, memo, shield_until, pickups):
+            if not _move_survives(
+                search_state, player, world_move, rows, walkable, bomb_tiles, k, memo, shield_until, pickups,
+                flame_end, next_threat, fill_rows,
+            ):
                 fatal_moves.append(ego_move)
                 noop_fatal = noop_fatal or world_move == int(MoveAction.NOOP)
         if len(fatal_moves) == n_legal and n_legal > 0:
@@ -914,14 +1071,24 @@ def prune_committed_fatal_actions(
             hypothetical = copy.copy(state)
             hypothetical.bombs = state.bombs + [placed]
             rows_place = commitment_rows(hypothetical, compute_danger_map(hypothetical))
-            if shield_until > 0 and shield_until >= _latest_tick(rows_place) + FLAME_DURATION:
+            next_threat_place: list[list[int]] | None = None
+            if flame_end is not None:
+                hyp_no_flame = copy.copy(hypothetical)
+                hyp_no_flame.flame_timer = _ZERO_FLAMES
+                next_threat_place = commitment_rows(hyp_no_flame, compute_danger_map(hyp_no_flame))
+            if (
+                fill_rows is None
+                and shield_until > 0
+                and shield_until >= _latest_tick(rows_place, flame_end, next_threat_place) + FLAME_DURATION
+            ):
                 place_fatal = False
             else:
                 hypothetical = copy.copy(search_state)
                 hypothetical.bombs = search_state.bombs + [placed]
                 place_fatal = not _move_survives(
                     hypothetical, player, int(MoveAction.NOOP), rows_place, walkable,
-                    bomb_tiles | {(pr, pc)}, k, {}, shield_until, pickups,
+                    bomb_tiles | {(pr, pc)}, k, {}, shield_until, pickups, flame_end, next_threat_place,
+                    fill_rows,
                 )
 
     if not fatal_moves and not place_fatal:
@@ -933,6 +1100,99 @@ def prune_committed_fatal_actions(
     if place_fatal:
         new_bomb[BombAction.PLACE_BOMB] = False
     return {"move_mask": new_move, "bomb_mask": new_bomb}, True, False
+
+
+def movement_model_diverges(
+    state: GameState,
+    player_id: int,
+    world_move: int,
+    place: bool,
+    decision_interval: int,
+) -> bool:
+    """True if the filter's first-decision movement model disagrees with the guarded inert-opponent rollout.
+
+    Compares ``(alive, r, c)`` predicted by the filter's movement model against the engine's first
+    ``decision_interval`` ticks with the per-tick flame guard and an inert opponent.
+    """
+    noop = int(MoveAction.NOOP)
+    move = noop if place else int(world_move)
+
+    rolled = state.clone()
+    for tick_idx in range(decision_interval):
+        act = noop if (move != noop and move_enters_flame(rolled, player_id, move)) else move
+        actions = [(noop, 0), (noop, 0)]
+        actions[player_id] = (act, int(place and tick_idx == 0))
+        BombermanPhysics.step(rolled, actions)
+    ep = rolled.players[player_id]
+
+    player = state.players[player_id]
+    if not player.alive:
+        return bool(ep.alive)
+
+    k = decision_interval
+    flame_end, next_threat = _flame_lifetime_tables(state)
+    shield_until, fill_rows = _shield_and_fill_rows(state, player, flame_end)
+
+    if place:
+        pr, pc = player.tile
+        overlapping = {
+            p.id for p in state.players if p.alive and BombermanPhysics.player_overlaps_tile(p, pr, pc)
+        }
+        placed = BombState(
+            id=state.next_bomb_id,
+            owner_id=player.id,
+            r=pr + 0.5,
+            c=pc + 0.5,
+            timer=BOMB_TIMER,
+            blast_radius=player.blast_radius,
+            overlapping_players=overlapping,
+        )
+        hypothetical = copy.copy(state)
+        hypothetical.bombs = state.bombs + [placed]
+        rows = commitment_rows(hypothetical, compute_danger_map(hypothetical))
+        if flame_end is not None:
+            hyp_no_flame = copy.copy(hypothetical)
+            hyp_no_flame.flame_timer = _ZERO_FLAMES
+            next_threat = commitment_rows(hyp_no_flame, compute_danger_map(hyp_no_flame))
+    else:
+        rows = commitment_rows(state, compute_danger_map(state))
+
+    if move == noop:
+        tr, tc = player.tile
+        f_alive = not (
+            (fill_rows is not None and fill_rows[tr][tc] <= k)
+            or (
+                k > shield_until
+                and (
+                    (next_threat[tr][tc] <= k or flame_end[tr][tc] > shield_until)  # type: ignore[index]
+                    if (flame_end is not None and flame_end[tr][tc] > 0)
+                    else rows[tr][tc] <= k
+                )
+            )
+        )
+        f_r, f_c = player.r, player.c
+    else:
+        walkable = (state.grid == TileType.EMPTY).tolist()
+        search_state = _relocate_rolling_bombs(state)
+        bomb_tiles = {b.tile for b in search_state.bombs}
+        pickups = _movement_pickups(state)
+        moved = _move_aligned(
+            player, move, rows, walkable, bomb_tiles, k, 0, shield_until, None, None, pickups,
+            flame_end, next_threat, fill_rows,
+        )
+        if moved is None:
+            f_alive, f_r, f_c, kicked, *_ = _move_engine(
+                search_state, player, move, rows, k, 0, shield_until, None, None, pickups,
+                frozenset(), flame_end, next_threat, fill_rows,
+            )
+            if kicked:
+                return False
+        else:
+            f_alive, f_r, f_c = moved
+
+    if f_alive != ep.alive:
+        return True
+    return f_alive and (abs(f_r - ep.r) > 1e-9 or abs(f_c - ep.c) > 1e-9)
 
 
 class SafetyActionFilter:
@@ -995,25 +1255,20 @@ class SafetyActionFilter:
             # Check lethal flame risk for each move action
             step_dist = player.speed * 0.05
             pr, pc = player.r, player.c
-            curr_is_burning = (
-                0 <= cur_tr < GRID_SIZE
-                and 0 <= cur_tc < GRID_SIZE
-                and state.flame_timer[cur_tr, cur_tc] > 0
-            )
 
             min_bound = PLAYER_HALF_SIZE
             max_bound = GRID_SIZE - PLAYER_HALF_SIZE
 
             move_deltas = (
-                (MoveAction.NOOP, 0.0, 0.0, 0, 0),
-                (MoveAction.UP, -step_dist, 0.0, -1, 0),
-                (MoveAction.DOWN, step_dist, 0.0, 1, 0),
-                (MoveAction.LEFT, 0.0, -step_dist, 0, -1),
-                (MoveAction.RIGHT, 0.0, step_dist, 0, 1),
+                (MoveAction.NOOP, 0.0, 0.0),
+                (MoveAction.UP, -step_dist, 0.0),
+                (MoveAction.DOWN, step_dist, 0.0),
+                (MoveAction.LEFT, 0.0, -step_dist),
+                (MoveAction.RIGHT, 0.0, step_dist),
             )
 
             world_move_safe = {}
-            for m_act, dr, dc, tile_dr, tile_dc in move_deltas:
+            for m_act, dr, dc in move_deltas:
                 raw_r = pr + dr
                 raw_c = pc + dc
                 target_r = min_bound if raw_r < min_bound else (max_bound if raw_r > max_bound else raw_r)
@@ -1026,16 +1281,7 @@ class SafetyActionFilter:
                     world_move_safe[m_act] = False
                     continue
 
-                # 2. Moving towards an active flame on an adjacent tile from a safe tile
-                if not curr_is_burning and (tile_dr != 0 or tile_dc != 0):
-                    adj_r = cur_tr + tile_dr
-                    adj_c = cur_tc + tile_dc
-                    if 0 <= adj_r < GRID_SIZE and 0 <= adj_c < GRID_SIZE:
-                        if state.flame_timer[adj_r, adj_c] > 1:
-                            world_move_safe[m_act] = False
-                            continue
-
-                # 3. Wall/Obstacle Flush Bump Check
+                # 2. Wall/Obstacle Flush Bump Check
                 if m_act != MoveAction.NOOP:
                     p_clone = player.clone()
                     kick_impulses: list[Any] = []

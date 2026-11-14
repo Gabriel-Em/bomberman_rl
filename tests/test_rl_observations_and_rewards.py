@@ -479,10 +479,11 @@ def test_terminal_win_loss_draw_are_zero_sum() -> None:
 def test_safety_action_filter_lethal_flame() -> None:
     """Verify that action filter masks stepping directly into lethal active flame."""
     state = create_clean_game_state()
-    # Place flame at (1, 0)
+    # Place flame at (1, 0) and player at the tile boundary so 1 tick DOWN enters (1, 0)
     state.flame_timer[1, 0] = 5
+    state.players[0].r = 0.95
+    state.players[0].c = 0.5
 
-    # Player 0 at (0.5, 0.5)
     saf = SafetyActionFilter(enabled=True)
     masks = saf.get_action_mask(state, player_id=0, ego_perspective=False)
 
@@ -658,8 +659,9 @@ def test_action_filter_all_directions_blocked_safe_fallback() -> None:
 def test_action_filter_p1_ego_perspective() -> None:
     """Verify action filter correctly inverts directional masks for Player 1 ego perspective."""
     state = create_clean_game_state()
-    # Player 1 is at (8.5, 8.5)
-    # Place flame at (7, 8) -> world UP from P1
+    # Player 1 at boundary of (7, 8) where 1 tick UP enters active flame at (7, 8)
+    state.players[1].r = 8.05
+    state.players[1].c = 8.5
     state.flame_timer[7, 8] = 5
 
     saf = SafetyActionFilter(enabled=True)
@@ -1998,4 +2000,250 @@ def test_critic_bits_reach_vector_env_observations() -> None:
         np.testing.assert_array_equal(obs_0["critic"][i], s_env.envs[i]._critic_bits[0])
         np.testing.assert_array_equal(obs_1["critic"][i], s_env.envs[i]._critic_bits[1])
     s_env.close()
+
+
+def _expiring_flame_corridor_state(flame_timer: int) -> GameState:
+    """Pillars-only corridor with P0 at (2.9, 8.5) speed 3.5, own bomb at (2,8) timer 52, flame at (1,8)."""
+    s = _pillars_only_state()
+    s.grid[:, :] = TileType.PILLAR
+    for tile in ((1, 8), (2, 8), (2, 7), (2, 6), (2, 5), (2, 4), (2, 3), (8, 0)):
+        s.grid[tile] = TileType.EMPTY
+    s.players[0].r, s.players[0].c = 2.9, 8.5
+    s.players[0].speed = 3.5
+    s.players[1].r, s.players[1].c = 8.5, 0.5
+    s.bombs.append(
+        BombState(
+            id=0,
+            owner_id=0,
+            r=2.5,
+            c=8.5,
+            timer=52,
+            blast_radius=1,
+            overlapping_players={0},
+        )
+    )
+    s.next_bomb_id = 1
+    if flame_timer > 0:
+        s.flame_timer[1, 8] = flame_timer
+        s.flame_owner_mask[1, 8] = 1
+    s.sudden_death_start = None
+    return s
+
+
+def test_flame_lifetime_engine_semantics() -> None:
+    """Contract: a tile with flame_timer = f kills a player centred on it on tick 1, and move_enters_flame
+    holds a player moving onto it on ticks 1..f then allows entry on tick f + 1 with the player alive."""
+    from bomberman_rl.rl.action_filter import move_enters_flame
+
+    for f in (1, 5, 10):
+        # Centred on burning tile: dies on step ending at tick 1
+        s_dead = _pillars_only_state()
+        _place(s_dead, 0, (2, 2))
+        s_dead.flame_timer[2, 2] = f
+        s_dead.flame_owner_mask[2, 2] = 2
+        BombermanPhysics.step(s_dead, [(0, 0), (0, 0)])
+        assert s_dead.tick == 1
+        assert s_dead.players[0].alive is False
+
+        # One tile away at edge of (2,2), moving UP into (2,2)
+        s_walk = _pillars_only_state()
+        s_walk.players[0].r, s_walk.players[0].c = 3.05, 2.5
+        s_walk.flame_timer[2, 2] = f
+        s_walk.flame_owner_mask[2, 2] = 2
+        held_ticks = []
+        entered_tick = None
+        for step_tick in range(1, f + 3):
+            if move_enters_flame(s_walk, 0, int(MoveAction.UP)):
+                held_ticks.append(step_tick)
+                BombermanPhysics.step(s_walk, [(int(MoveAction.NOOP), 0), (0, 0)])
+            else:
+                if entered_tick is None:
+                    entered_tick = step_tick
+                BombermanPhysics.step(s_walk, [(int(MoveAction.UP), 0), (0, 0)])
+        assert held_ticks == list(range(1, f + 1))
+        assert entered_tick == f + 1
+        assert s_walk.players[0].alive is True
+        assert s_walk.players[0].tile == (2, 2)
+        if f == 1:
+            assert held_ticks == [1]
+            assert entered_tick == 2
+
+
+def test_expiring_flame_dead_end_is_pruned() -> None:
+    """Contract: in the expiring-flame dead-end state with f in {0, 1, 5}, UP is pruned and LEFT is kept."""
+    for f in (0, 1, 5):
+        s = _expiring_flame_corridor_state(f)
+        assert _oracle_action_survives(s, 0, int(MoveAction.UP), False) is False
+        assert _oracle_action_survives(s, 0, int(MoveAction.LEFT), False) is True
+        _, masks, pruned, doomed = _base_and_pruned(s, 0)
+        assert not bool(masks["move_mask"][int(MoveAction.UP)]), f"f={f} leaked UP"
+        assert bool(masks["move_mask"][int(MoveAction.LEFT)])
+        assert pruned is True and doomed is False
+
+
+def test_long_flame_hold_is_kept() -> None:
+    """Contract: in the long-flame dead-end state with f in {9, 10}, UP is kept and inert_opponent_survives agrees."""
+    from bomberman_rl.rl.lookahead import inert_opponent_survives
+
+    for f in (9, 10):
+        s = _expiring_flame_corridor_state(f)
+        assert inert_opponent_survives(s, 0, int(MoveAction.UP), False, K_TICKS) is True
+        _, masks, _, doomed = _base_and_pruned(s, 0)
+        assert bool(masks["move_mask"][int(MoveAction.UP)]), f"f={f} over-pruned UP"
+        assert bool(masks["move_mask"][int(MoveAction.LEFT)])
+        assert doomed is False
+
+
+def test_movement_model_matches_engine_through_flames() -> None:
+    """Property: over >= 1000 seeded states with a player next to an active flame (timer 1..10), random bombs,
+    and sudden death on in half, every non-kicking move's filter end-of-decision (alive, r, c) matches the
+    engine rollout with the environment's flame guard to 1e-9."""
+    import inspect
+    import bomberman_rl.rl.action_filter as af
+
+    rng = np.random.default_rng(1604)
+    has_flame_tables = "flame_end" in inspect.signature(af._move_engine).parameters
+    disagreements = 0
+    entered_after_out = 0
+    checked_moves = 0
+    cases = 0
+    seed = 0
+    dirs = ((-1, 0, int(MoveAction.UP)), (1, 0, int(MoveAction.DOWN)), (0, -1, int(MoveAction.LEFT)), (0, 1, int(MoveAction.RIGHT)))
+
+    while cases < 1100:
+        s = _pillars_only_state(seed=seed)
+        seed += 1
+        # Sprinkle random bricks away from the centre test pair if needed
+        for r in range(GRID_SIZE):
+            for c in range(GRID_SIZE):
+                if s.grid[r, c] == TileType.EMPTY and rng.random() < 0.15:
+                    s.grid[r, c] = TileType.BRICK
+        empties = [
+            (r, c)
+            for r in range(GRID_SIZE)
+            for c in range(GRID_SIZE)
+            if s.grid[r, c] == TileType.EMPTY
+        ]
+        # Pick a tile with at least one empty cardinal neighbour
+        rng.shuffle(empties)
+        pair = None
+        for pr, pc in empties:
+            nbrs = [(pr + dr, pc + dc, mv) for dr, dc, mv in dirs if 0 <= pr + dr < GRID_SIZE and 0 <= pc + dc < GRID_SIZE and s.grid[pr + dr, pc + dc] == TileType.EMPTY]
+            if nbrs:
+                nr, nc, flame_mv = nbrs[int(rng.integers(0, len(nbrs)))]
+                pair = (pr, pc, nr, nc, flame_mv)
+                break
+        if pair is None:
+            continue
+        pr, pc, nr, nc, flame_mv = pair
+        cases += 1
+
+        p = s.players[0]
+        p.speed = float(rng.choice(_POWERED_SPEEDS))
+        p.can_kick = bool(rng.random() < 0.25)
+        p.bomb_pass = bool(rng.random() < 0.2)
+        if rng.random() < 0.5:
+            p.r, p.c = pr + 0.5, pc + 0.5
+        else:
+            p.r = pr + float(rng.uniform(0.35, 0.65))
+            p.c = pc + float(rng.uniform(0.35, 0.65))
+
+        f_timer = int(rng.integers(1, 11))
+        s.flame_timer[nr, nc] = f_timer
+        s.flame_owner_mask[nr, nc] = 2
+
+        # Place opponent safely away
+        opp_cands = [(r, c) for r in range(GRID_SIZE) for c in range(GRID_SIZE) if s.grid[r, c] == TileType.EMPTY and (r, c) not in ((pr, pc), (nr, nc))]
+        if opp_cands:
+            orow, ocol = opp_cands[int(rng.integers(0, len(opp_cands)))]
+            s.players[1].r, s.players[1].c = orow + 0.5, ocol + 0.5
+
+        # Random stationary bombs (timers chosen outside immediate fill ambiguities)
+        n_bombs = int(rng.integers(0, 4))
+        for _ in range(n_bombs):
+            bcands = [(r, c) for r in range(GRID_SIZE) for c in range(GRID_SIZE) if s.grid[r, c] == TileType.EMPTY and not any(b.tile == (r, c) for b in s.bombs)]
+            if not bcands:
+                break
+            br, bc = bcands[int(rng.integers(0, len(bcands)))]
+            bt = int(rng.integers(9, 60)) if rng.random() < 0.7 else int(rng.integers(1, 9))
+            overlapping = {0} if (br, bc) == (pr, pc) and BombermanPhysics.player_overlaps_tile(p, br, bc) else set()
+            s.bombs.append(BombState(id=s.next_bomb_id, owner_id=int(rng.integers(0, 2)), r=br + 0.5, c=bc + 0.5, timer=bt, blast_radius=int(rng.integers(1, 4)), overlapping_players=overlapping))
+            s.next_bomb_id += 1
+
+        if cases % 2 == 0:
+            s.sudden_death_start = 2400
+            # Keep fills after the 8-tick window so sudden-death fills populate next_threat without pillar corner-sliding
+            s.tick = int(rng.integers(2300, 2391))
+
+        danger = compute_danger_map(s)
+        rows = af.commitment_rows(s, danger)
+        walkable = (s.grid == TileType.EMPTY).tolist()
+        search_state = af._relocate_rolling_bombs(s)
+        bomb_tiles = {b.tile for b in search_state.bombs}
+        shield_until = af._search_shield(s, p)
+        pickups = af._movement_pickups(s)
+        extra = {}
+        if has_flame_tables:
+            flame_end, next_threat = af._flame_lifetime_tables(s)
+            extra = {"flame_end": flame_end, "next_threat": next_threat}
+
+        for world_move in range(5):
+            # Engine rollout with environment guard and inert opponent
+            sim = s.clone()
+            sim_kicked = False
+            for _ in range(K_TICKS):
+                mv = int(MoveAction.NOOP) if (world_move != 0 and af.move_enters_flame(sim, 0, world_move)) else world_move
+                before_vels = [(b.velocity_r, b.velocity_c) for b in sim.bombs]
+                BombermanPhysics.step(sim, [(mv, 0), (0, 0)])
+                if [(b.velocity_r, b.velocity_c) for b in sim.bombs] != before_vels:
+                    sim_kicked = True
+            if sim_kicked:
+                continue
+
+            if world_move == 0:
+                if has_flame_tables and flame_end is not None and flame_end[pr][pc] > 0:
+                    f_val, nt_val = flame_end[pr][pc], next_threat[pr][pc]
+                    f_alive = not (K_TICKS > shield_until and (nt_val <= K_TICKS or f_val > shield_until))
+                else:
+                    f_alive = not (rows[pr][pc] <= K_TICKS and K_TICKS > shield_until)
+                f_r, f_c = p.r, p.c
+            else:
+                moved = af._move_aligned(p, world_move, rows, walkable, bomb_tiles, K_TICKS, 0, shield_until, None, None, pickups, **extra)
+                if moved is None:
+                    f_alive, f_r, f_c, kicked, *_ = af._move_engine(search_state, p, world_move, rows, K_TICKS, 0, shield_until, None, None, pickups, frozenset(), **extra)
+                    if kicked:
+                        continue
+                else:
+                    f_alive, f_r, f_c = moved
+
+            checked_moves += 1
+            ep = sim.players[0]
+            if world_move == flame_mv and f_timer < K_TICKS and ep.alive and ep.tile == (nr, nc):
+                entered_after_out += 1
+            if f_alive != ep.alive or (f_alive and (abs(f_r - ep.r) > 1e-9 or abs(f_c - ep.c) > 1e-9)):
+                disagreements += 1
+
+    assert cases >= 1000
+    assert entered_after_out >= 200, entered_after_out
+    assert checked_moves >= 3000, checked_moves
+    assert disagreements == 0, f"disagreements={disagreements} / {checked_moves}"
+
+
+def test_no_flame_masks_unchanged() -> None:
+    """Contract: on >= 500 seeded decision states with no burning tile, pruned masks, pruned and doomed
+    equal HEAD's recorded golden values bit-for-bit."""
+    from tests.fixtures.generate_no_flame_golden import FIXTURE_PATH, build_no_flame_corpus, evaluate_corpus
+
+    expected = np.load(FIXTURE_PATH)
+    corpus = build_no_flame_corpus(900)
+    assert len(corpus) >= 500
+    assert not any((s.flame_timer > 0).any() for s, _ in corpus)
+    assert int(expected["pruned"].sum()) >= 50
+    assert int(expected["doomed"].sum()) >= 1
+
+    got = evaluate_corpus(corpus)
+    np.testing.assert_array_equal(got["move_masks"], expected["move_masks"])
+    np.testing.assert_array_equal(got["bomb_masks"], expected["bomb_masks"])
+    np.testing.assert_array_equal(got["pruned"], expected["pruned"])
+    np.testing.assert_array_equal(got["doomed"], expected["doomed"])
 

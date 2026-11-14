@@ -1195,13 +1195,14 @@ class PPOTrainer:
             )
             ev_tail_str = f"{metrics['ev_decisive_tail']:.2f}" if metrics.get('ev_decisive_tail') is not None else "N/A"
             v_doomed_str = f"{metrics['v_doomed_mean']:.3f}" if metrics.get('v_doomed_mean') is not None else "N/A"
+            v_doomed_solo_str = f"{metrics['v_doomed_solo_mean']:.3f}" if metrics.get('v_doomed_solo_mean') is not None else "N/A"
             v_opp_doomed_str = f"{metrics['v_opp_doomed_mean']:.3f}" if metrics.get('v_opp_doomed_mean') is not None else "N/A"
             place_kill = metrics.get("place_given_self_kill_op")
             place_base = metrics.get("place_base_rate")
             place_kill_str = f"{place_kill:.3f}" if place_kill is not None else "N/A"
             place_base_str = f"{place_base:.3f}" if place_base is not None else "N/A"
             print(
-                f" EV_tail {ev_tail_str} | V|doomed {v_doomed_str} | V|opp_doomed {v_opp_doomed_str} | "
+                f" EV_tail {ev_tail_str} | V|doomed {v_doomed_str} | V|doomed_solo {v_doomed_solo_str} | V|opp_doomed {v_opp_doomed_str} | "
                 f"KL {metrics.get('approx_kl', 0.0):.4f} | Terminals {metrics.get('terminal_events', 0)} | "
                 f"Phase {metrics['critic_phase_code']} | "
                 f"bit_w [{metrics['bit_w_self_doomed']:+.3f} {metrics['bit_w_opp_doomed']:+.3f} "
