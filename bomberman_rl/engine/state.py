@@ -21,6 +21,11 @@ from bomberman_rl.engine.config import (
 )
 
 
+ELIMINATED_NONE: int = 0
+ELIMINATED_BY_FLAME: int = 1
+ELIMINATED_BY_FILL: int = 2
+
+
 @dataclass
 class PlayerState:
     id: int
@@ -33,6 +38,8 @@ class PlayerState:
     bomb_pass: bool = False
     shield_timer: int = 0
     alive: bool = True
+    eliminated_by: int = ELIMINATED_NONE
+    elimination_mask: int = 0
 
     @property
     def tile(self) -> tuple[int, int]:
@@ -50,6 +57,8 @@ class PlayerState:
             bomb_pass=self.bomb_pass,
             shield_timer=self.shield_timer,
             alive=self.alive,
+            eliminated_by=self.eliminated_by,
+            elimination_mask=self.elimination_mask,
         )
 
 
@@ -96,9 +105,15 @@ class GameState:
     next_bomb_id: int = 0
     rng: np.random.Generator = field(default_factory=np.random.default_rng)
     sudden_death_start: int | None = None  # tick of the first fill event; None = sudden death off
+    double_ko_tiebreak: bool = False  # True = break simultaneous deaths by self-elim and upgrade level
 
     @classmethod
-    def create_initial(cls, seed: int | None = None, sudden_death_start: int | None = None) -> GameState:
+    def create_initial(
+        cls,
+        seed: int | None = None,
+        sudden_death_start: int | None = None,
+        double_ko_tiebreak: bool = False,
+    ) -> GameState:
         rng = np.random.default_rng(seed)
         grid = np.zeros((GRID_SIZE, GRID_SIZE), dtype=np.int8)
 
@@ -143,6 +158,7 @@ class GameState:
             next_bomb_id=0,
             rng=rng,
             sudden_death_start=sudden_death_start,
+            double_ko_tiebreak=double_ko_tiebreak,
         )
 
     def fill_pending(self, horizon: int) -> bool:
@@ -177,4 +193,5 @@ class GameState:
             next_bomb_id=self.next_bomb_id,
             rng=rng,
             sudden_death_start=self.sudden_death_start,
+            double_ko_tiebreak=self.double_ko_tiebreak,
         )

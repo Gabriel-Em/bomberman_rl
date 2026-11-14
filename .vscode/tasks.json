@@ -4,9 +4,10 @@
     {
       "label": "Launch All Terminals",
       "dependsOn": [
-        "Gemini 3.8-flash",
+        "Gemini Hydrogen",
+        "Gemini Argon",
         "Claude Opus",
-        "Claude Sonette",
+        "Claude Sonnet",
         "training",
         "replays"
       ],
@@ -16,14 +17,14 @@
       }
     },
     {
-      "label": "Gemini 3.8-flash",
+      "label": "Gemini Hydrogen",
       "type": "shell",
       "command": "bash",
       "args": ["-ic", "source .venv/bin/activate && agy; exec bash"],
       "presentation": { "panel": "new", "reveal": "always" }
     },
     {
-      "label": "Gemini 4 Argon",
+      "label": "Gemini Argon",
       "type": "shell",
       "command": "bash",
       "args": ["-ic", "source .venv/bin/activate && agy; exec bash"],
@@ -37,7 +38,7 @@
       "presentation": { "panel": "new", "reveal": "always" }
     },
     {
-      "label": "Claude Sonette",
+      "label": "Claude Sonnet",
       "type": "shell",
       "command": "bash",
       "args": ["-ic", "source .venv/bin/activate && claude; exec bash"],

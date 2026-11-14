@@ -59,6 +59,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Tick of the first sudden-death fill event of every match; -1 disables sudden death "
         f"(default: {SUDDEN_DEATH_START_TICK})",
     )
+    parser.add_argument(
+        "--double-ko-tiebreak",
+        choices=("on", "off"),
+        default="on",
+        help="Resolve same-tick double eliminations by self-elimination then upgrade level (default: on)",
+    )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
         "--greedy",
@@ -115,9 +121,11 @@ def main(argv: list[str] | None = None) -> int:
 
     kwargs = {} if args.max_ticks is None else {"max_episode_ticks": args.max_ticks}
     sudden_death_start = None if args.sudden_death_start < 0 else args.sudden_death_start
+    double_ko_tiebreak = args.double_ko_tiebreak == "on"
     results = evaluate_policy(
         policy, opponent, num_matches=args.matches, seed=args.seed, device=args.device,
-        greedy=args.greedy, greedy_move=args.greedy_move, sudden_death_start=sudden_death_start, **kwargs
+        greedy=args.greedy, greedy_move=args.greedy_move, sudden_death_start=sudden_death_start,
+        double_ko_tiebreak=double_ko_tiebreak, **kwargs
     )
     if args.greedy:
         actions_label = "greedy (argmax)"
@@ -130,6 +138,7 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Matches:  {args.matches} (seed {args.seed})")
     print(f"Actions:  {actions_label}")
     print(f"Sudden death: {'off' if sudden_death_start is None else f'from tick {sudden_death_start}'}")
+    print(f"Double-KO tie-break: {'on' if double_ko_tiebreak else 'off'}")
     print(format_table(results))
     return 0
 

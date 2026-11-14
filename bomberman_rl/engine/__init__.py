@@ -34,8 +34,16 @@ from bomberman_rl.engine.config import (
     BombAction,
     PowerUpType,
 )
-from bomberman_rl.engine.state import PlayerState, BombState, GameState
+from bomberman_rl.engine.state import (
+    ELIMINATED_NONE,
+    ELIMINATED_BY_FLAME,
+    ELIMINATED_BY_FILL,
+    PlayerState,
+    BombState,
+    GameState,
+)
 from bomberman_rl.engine.physics import BombermanPhysics
+from bomberman_rl.engine.rules import upgrade_level, self_eliminated, resolve_tiebreak, resolve_winner
 from bomberman_rl.engine.env import BombermanEnv
 
 __all__ = [
@@ -71,9 +79,16 @@ __all__ = [
     "MoveAction",
     "BombAction",
     "PowerUpType",
+    "ELIMINATED_NONE",
+    "ELIMINATED_BY_FLAME",
+    "ELIMINATED_BY_FILL",
     "PlayerState",
     "BombState",
     "GameState",
     "BombermanPhysics",
+    "upgrade_level",
+    "self_eliminated",
+    "resolve_tiebreak",
+    "resolve_winner",
     "BombermanEnv",
 ]

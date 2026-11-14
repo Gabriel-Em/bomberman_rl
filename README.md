@@ -16,6 +16,7 @@ A high-performance, deterministic 1v1 Multi-Agent Reinforcement Learning (MARL) 
   - [Reward Function](#reward-function)
   - [Action Masks & Escape Guidance](#action-masks--escape-guidance)
   - [Sudden Death](#sudden-death)
+  - [Double-KO Tie-Break](#double-ko-tie-break)
   - [Evaluating a Policy](#evaluating-a-policy)
   - [Archiving Training Runs](#archiving-training-runs)
 - [Interactive Visualizer & Replay Player](#interactive-visualizer--replay-player)
@@ -158,6 +159,7 @@ python train.py --sync --num-envs 4
 | `--critic-epochs` | `int` | `--num-epochs` | PPO epochs per generation in which the critic is updated (1 to `--num-epochs`). The actor always takes `--num-epochs` epochs. |
 | `--sync` | flag | `False` | Run synchronous vector env instead of asynchronous multi-process. |
 | `--sudden-death-start` | `int` | `2400` | Tick of the first sudden-death fill event of every match (`-1` disables sudden death). See Sudden Death. |
+| `--double-ko-tiebreak` | `{on,off}` | `on` | Resolve same-tick double eliminations by self-elimination then upgrade level. See Double-KO Tie-Break. |
 | `--seed` | `int` | `42` | Global random seed for reproducible initialization. |
 
 ### Self-Play & Checkpointing Workflow
@@ -194,7 +196,7 @@ For player `i` on each transition `(s, a, s')`:
 r_i = R_term_i + R_brick_i + F_i
 ```
 
-- **`R_term` (zero-sum outcome):** paid only on the terminal transition. `+1` to the survivor, `-1` to the eliminated player regardless of whose flame caused the elimination, `0` for a double KO or the `MAX_TICKS` draw.
+- **`R_term` (zero-sum outcome):** paid only on the terminal transition. `+1` to the winner, `-1` to the loser regardless of whose flame caused the elimination, and `0` for a `MAX_TICKS` draw or an unresolved double KO. With `--double-ko-tiebreak on`, same-tick double eliminations are resolved by the [Double-KO Tie-Break](#double-ko-tie-break) rule.
 - **`R_brick`:** `0.02` per brick destroyed by a flame carrying player `i`'s owner bit. The total subsidy over a full map is below the win reward.
 - **`F` (stat shaping):** potential-based, `F = gamma * Phi(s') - Phi(s)` with `Phi = 0` on terminal transitions, where `Phi` rewards blast radius, bomb count, speed, kick, bomb pass and shield. Discounted shaping telescopes, so it does not change the optimal policy.
 
@@ -227,6 +229,24 @@ After a start tick the board fills up on a fixed schedule, so that every match e
 - **Attribution.** A fill death carries no flame owner bit: it is neither a kill nor a suicide. The terminal reward is unchanged (the survivor gets +1, the eliminated player -1, two deaths in one tick give 0 / 0). `MatchStats.p{0,1}_fill_death` mark it, and the metrics `fill_death_rate`, `p0_win_by_fill` and `p0_loss_by_fill` count it (`metrics.jsonl` and `evaluate.py`).
 - **Observation and filter.** `compute_danger_map` encodes a tile that is filled within `BOMB_TIMER` ticks like a bomb that explodes then (`max(1 - n / 60, 1 / 60)` for `n` ticks left, combined with bomb danger by maximum), and a bomb standing on such a tile explodes at the fill if that is earlier than its fuse. The observation, the heuristic, the action masks, the critic bits and the death audit read the fill through this one function; there is no extra channel and checkpoints stay compatible. The commitment-safe pruning (`commitment_rows`) puts the fill tick of every tile filled within `FILL_HORIZON = 120` ticks into its rows: a filled tile is lethal from its tick on, like a burnt one, and nothing can cross it afterwards. A tile is a refuge at a decision boundary only when no blast, flame or fill touches it for more than `BOMB_TIMER` ticks after the boundary, so entering a pocket whose exits fill before the pocket itself is pruned like entering a bomb pocket. While a fill is pending the searches do not rely on a shield (it does not protect against the fill).
 - **Evaluations with and without sudden death are not comparable.** Use `--sudden-death-start -1` to reproduce results of runs without it.
+
+### Double-KO Tie-Break
+
+When both players are eliminated on the same physics tick, a `0` outcome that a player can reach on purpose (for example by mutually walking into a fill tile or trading into a stalemate) is an equilibrium attractor. To break that symmetry and reward survival discipline and map control, `--double-ko-tiebreak {on,off}` (`train.py` and `evaluate.py`, default `on`; library default `False` on `GameState.double_ko_tiebreak`, `BombermanEnv`, `BombermanMatchEnv`, vector environments, `evaluate_policy`, and `PPOTrainer`) enables a two-clause tie-break on same-tick double eliminations (`bomberman_rl/engine/rules.py`):
+
+1. **Self-elimination loses.** A player is self-eliminated if it died to sudden-death fill or died to a flame whose `flame_owner_mask` at the moment of death does not carry the opponent's bit (a mixed-owner flame carrying both bits counts as killed by the opponent). If exactly one player is self-eliminated, the other player wins (`tiebreak = 1`).
+2. **Higher upgrade level wins.** Otherwise (either both self-eliminated or neither self-eliminated), the player with the higher upgrade level `U` wins (`tiebreak = 2`), where:
+   ```
+   U = (max_bombs - 1) + (blast_radius - 1) + round((speed - BASE_PLAYER_SPEED) / SPEED_UP_INCREMENT) + int(can_kick) + int(bomb_pass)
+   ```
+   Shield is excluded from `U`. Stats are evaluated on the state after that tick's power-up collection.
+3. **Draw.** If both players are still tied on `U`, the match ends in a `0 / 0` draw (`tiebreak = 0`).
+
+With `--double-ko-tiebreak off`, every same-tick double elimination ends as a `0 / 0` draw. **Evaluations are comparable across this rule only with `--double-ko-tiebreak off`.**
+
+Metrics and replay labels:
+- `metrics.jsonl` records `double_ko_rate` (share of matches ending in a same-tick double elimination, resolved or not), `tiebreak_rate` (`tiebreak > 0`), `tiebreak_self_elim_rate` (`tiebreak == 1`), and learner-seat `buff_pickup_share` and `debuff_pickup_share`. `draw_rate` remains the share of matches with no winner.
+- Replay `end_reason` metadata labels resolved double KOs as `tiebreak_p0` or `tiebreak_p1`, unresolved double KOs as `double_ko`, single-player eliminations as `win_p0` or `win_p1`, and tick-limit truncations as `time_limit`.
 
 ### Commitment-Safe Pruning
 
@@ -268,11 +288,12 @@ python evaluate.py --checkpoint latest --opponent self --greedy
 | `--checkpoint-dir` | `./checkpoints` | Directory searched for `latest`. |
 | `--max-ticks` | engine `MAX_TICKS` | Episode tick limit. |
 | `--sudden-death-start` | `2400` | Tick of the first sudden-death fill event (`-1` disables sudden death). Results with and without sudden death are not comparable. |
+| `--double-ko-tiebreak` | `on` | Resolve same-tick double eliminations by self-elimination then upgrade level (`on` or `off`). Evaluations are comparable across this rule only with `--double-ko-tiebreak off`. |
 | `--device` | `cpu` | Compute device. |
 | `--greedy` | off | Both policy seats play their argmax action instead of sampling. |
 | `--greedy-move` | off | Both policy seats play their argmax move but sample the bomb action, so rare placements still occur. Exclusive with `--greedy`. |
 
-Reported keys: `p0_win`, `p0_loss`, `draw`, `kill_rate`, `suicide_rate_any`, `timeout_rate`, `mean_ticks`, `mean_bricks`, `mean_tiles_visited_p0`, `mean_min_distance`, `own_bomb_escape_rate` and `move_reversal_rate` (defined as in the generation summary, over all matches; `0.0` when there are no bombs or moves), `mean_bombs_placed` (bombs placed per match, both seats pooled), `suicide_never_safe_per_bomb` and `suicide_reentry_per_bomb`, `mean_tile_distance` (mean Manhattan tile distance between players at player 0 decisions), `close_share` (share of player 0 decisions with tile distance <= 3), `kill_op_per_match` (player 0 decisions per match where placement would doom the opponent), `kill_op_taken` (share of kill opportunities where player 0 placed a bomb), plus `pruned_decision_rate`, `doomed_decision_rate`, `unforced_death_rate` and `forced_death_rate` (see Commitment-Safe Pruning), and `fill_death_rate` (share of matches in which a player died to the fill), `p0_win_by_fill` (share player 0 won because player 1 died to it) and `p0_loss_by_fill` (share player 0 lost by dying to it) (see Sudden Death). The two death keys are policy-seat deaths per match (both seats against a policy, player 0 alone against the heuristic); `unforced_death_rate` is the filter-integrity metric, and it stays below `0.02` when the filter is faithful to the engine. The two suicide keys split the suicides per bomb placed: `reentry` means the victim had stood on a blast-free tile since its latest own placement, `never_safe` means it had not. They sum to `1 - own_bomb_escape_rate` (both `0.0` when no bomb was placed). `move_reversal_rate` is informational: back-and-forth pacing on safe tiles is a legitimate way to wait, and in corridors a uniform walk already reverses about half the time. With `--opponent self`, `p0_suicide_share` (player 0's share of all suicides, `0.0` when there are none) is also reported. Comparing sampled and `--greedy` runs shows how much of the behavior comes from policy entropy rather than from the learned means. Full `--greedy` cannot show rare placements (the bomb head is a per-decision Bernoulli, so its argmax never places while P(place) < 0.5); `--greedy-move` is the diagnostic for the move head. The same function is available as `bomberman_rl.training.evaluation.evaluate_policy`.
+Reported keys: `p0_win`, `p0_loss`, `draw`, `kill_rate`, `suicide_rate_any`, `timeout_rate`, `mean_ticks`, `mean_bricks`, `mean_tiles_visited_p0`, `mean_min_distance`, `own_bomb_escape_rate` and `move_reversal_rate` (defined as in the generation summary, over all matches; `0.0` when there are no bombs or moves), `mean_bombs_placed` (bombs placed per match, both seats pooled), `suicide_never_safe_per_bomb` and `suicide_reentry_per_bomb`, `mean_tile_distance` (mean Manhattan tile distance between players at player 0 decisions), `close_share` (share of player 0 decisions with tile distance <= 3), `kill_op_per_match` (player 0 decisions per match where placement would doom the opponent), `kill_op_taken` (share of kill opportunities where player 0 placed a bomb), plus `pruned_decision_rate`, `doomed_decision_rate`, `unforced_death_rate` and `forced_death_rate` (see Commitment-Safe Pruning), and `fill_death_rate` (share of matches in which a player died to the fill), `p0_win_by_fill` (share player 0 won because player 1 died to it) and `p0_loss_by_fill` (share player 0 lost by dying to it) (see Sudden Death), plus `double_ko` (share of matches ending in a same-tick double elimination, resolved or not), `p0_win_by_tiebreak` and `p0_loss_by_tiebreak` (see Double-KO Tie-Break), `both_alive_late` (share of matches with both players alive at tick `sudden_death_start + FILL_LAST_OFFSET - 60`, `0.0` when sudden death is off), and pooled power-up shares `p0_buff_pickup_share`, `p0_debuff_pickup_share`, `p0_kick_pickup_share`, and `p0_powerup_burn_share` (`0.0` when the denominator is `0`). The two death keys are policy-seat deaths per match (both seats against a policy, player 0 alone against the heuristic); `unforced_death_rate` is the filter-integrity metric, and it stays below `0.02` when the filter is faithful to the engine. The two suicide keys split the suicides per bomb placed: `reentry` means the victim had stood on a blast-free tile since its latest own placement, `never_safe` means it had not. They sum to `1 - own_bomb_escape_rate` (both `0.0` when no bomb was placed). `move_reversal_rate` is informational: back-and-forth pacing on safe tiles is a legitimate way to wait, and in corridors a uniform walk already reverses about half the time. With `--opponent self`, `p0_suicide_share` (player 0's share of all suicides, `0.0` when there are none) is also reported. Comparing sampled and `--greedy` runs shows how much of the behavior comes from policy entropy rather than from the learned means. Full `--greedy` cannot show rare placements (the bomb head is a per-decision Bernoulli, so its argmax never places while P(place) < 0.5); `--greedy-move` is the diagnostic for the move head. The same function is available as `bomberman_rl.training.evaluation.evaluate_policy`.
 
 ### Archiving Training Runs
 

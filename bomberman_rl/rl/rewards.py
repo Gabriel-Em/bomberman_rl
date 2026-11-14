@@ -21,6 +21,7 @@ from typing import Any
 import numpy as np
 
 from bomberman_rl.engine.config import BASE_PLAYER_SPEED, SPEED_UP_INCREMENT, TileType
+from bomberman_rl.engine.rules import resolve_winner
 from bomberman_rl.engine.state import GameState, PlayerState
 
 DEFAULT_GAMMA: float = 0.997
@@ -118,11 +119,10 @@ class RewardTracker:
             self.prev_potentials[pid] = phi_next
 
         if done:
-            alive_0 = state_after.players[0].alive
-            alive_1 = state_after.players[1].alive
-            if alive_0 and not alive_1:
+            winner = resolve_winner(state_after)
+            if winner == 0:
                 logs[0].win, logs[1].loss = TERMINAL_WIN, TERMINAL_LOSS
-            elif alive_1 and not alive_0:
+            elif winner == 1:
                 logs[1].win, logs[0].loss = TERMINAL_WIN, TERMINAL_LOSS
             else:
                 logs[0].draw = TERMINAL_DRAW

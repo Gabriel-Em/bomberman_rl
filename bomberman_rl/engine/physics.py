@@ -29,7 +29,13 @@ from bomberman_rl.engine.config import (
     BombAction,
     PowerUpType,
 )
-from bomberman_rl.engine.state import GameState, PlayerState, BombState
+from bomberman_rl.engine.state import (
+    ELIMINATED_BY_FILL,
+    ELIMINATED_BY_FLAME,
+    GameState,
+    PlayerState,
+    BombState,
+)
 
 
 class BombermanPhysics:
@@ -198,6 +204,8 @@ class BombermanPhysics:
             for player in state.players:
                 if player.alive and player.tile == (r, c):
                     player.alive = False
+                    player.eliminated_by = ELIMINATED_BY_FILL
+                    player.elimination_mask = 0
 
     @staticmethod
     def player_overlaps_tile(player: PlayerState, tr: int, tc: int) -> bool:
@@ -930,6 +938,8 @@ class BombermanPhysics:
                 if state.flame_timer[pr, pc] > 0:
                     if not had_shield:
                         player.alive = False
+                        player.eliminated_by = ELIMINATED_BY_FLAME
+                        player.elimination_mask = int(state.flame_owner_mask[pr, pc])
 
         # 2. Decrement flame timers
         active_flames = state.flame_timer > 0

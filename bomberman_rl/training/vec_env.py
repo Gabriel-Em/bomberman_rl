@@ -25,6 +25,7 @@ from bomberman_rl.engine.state import GameState
 from bomberman_rl.engine.env import BombermanEnv
 from collections import deque
 from bomberman_rl.engine.physics import BombermanPhysics
+from bomberman_rl.engine.rules import resolve_tiebreak
 from bomberman_rl.rl.observation import (
     ObservationBuilder,
     compute_danger_map,
@@ -68,7 +69,13 @@ DEBUFF_TYPES: set[PowerUpType] = {
     PowerUpType.BLAST_DOWN,
     PowerUpType.BOMB_DOWN,
 }
-_DEBUFF_ARRAY = np.array([int(PowerUpType.BLAST_DOWN), int(PowerUpType.BOMB_DOWN)], dtype=np.int8)
+_NUM_POWERUP_TYPES: int = max(int(p) for p in PowerUpType) + 1
+_IS_BUFF: tuple[bool, ...] = tuple(
+    i in {int(p) for p in BUFF_TYPES} for i in range(_NUM_POWERUP_TYPES)
+)
+_IS_DEBUFF: tuple[bool, ...] = tuple(
+    i in {int(p) for p in DEBUFF_TYPES} for i in range(_NUM_POWERUP_TYPES)
+)
 
 
 class TickResult(NamedTuple):
@@ -214,6 +221,7 @@ class BombermanMatchEnv:
         decision_interval: int = DECISION_INTERVAL_TICKS,
         audit_deaths: bool = False,
         sudden_death_start: int | None = None,
+        double_ko_tiebreak: bool = False,
     ) -> None:
         """``audit_deaths`` keeps, per policy seat, a clone of the state and the executed action of its latest
         non-doomed decision, and classifies each policy-seat death as unforced when that action was already
@@ -228,7 +236,13 @@ class BombermanMatchEnv:
         self.opponent_mix = tuple(float(x) for x in opponent_mix)
         self.max_episode_ticks = max_episode_ticks
         self.sudden_death_start = sudden_death_start
-        self.env = BombermanEnv(seed=seed, max_ticks=max_episode_ticks, sudden_death_start=sudden_death_start)
+        self.double_ko_tiebreak = bool(double_ko_tiebreak)
+        self.env = BombermanEnv(
+            seed=seed,
+            max_ticks=max_episode_ticks,
+            sudden_death_start=sudden_death_start,
+            double_ko_tiebreak=self.double_ko_tiebreak,
+        )
         self.obs_builder = ObservationBuilder()
         self._danger = np.zeros((GRID_SIZE, GRID_SIZE), dtype=np.float32)
         self.reward_tracker = RewardTracker(gamma=gamma)
@@ -458,36 +472,53 @@ class BombermanMatchEnv:
         stats = self._match_stats
         stats.ticks = state_after.tick
 
-        # Track newly destroyed bricks (vectorized fast check)
+        # Track newly destroyed bricks and power-up spawns
         new_bricks = int(np.count_nonzero((state_before.grid == TileType.BRICK) & (state_after.grid == TileType.EMPTY)))
         if new_bricks > 0:
             stats.bricks_destroyed += new_bricks
-            # Debuffs can only spawn when bricks are destroyed
-            stats.debuffs_spawned += int(
-                np.count_nonzero(
-                    (state_before.powerups == PowerUpType.NONE)
-                    & np.isin(state_after.powerups, _DEBUFF_ARRAY)
-                )
-            )
+            spawned_mask = (state_before.powerups == PowerUpType.NONE) & (state_after.powerups != PowerUpType.NONE)
+            if spawned_mask.any():
+                for pval in state_after.powerups[spawned_mask]:
+                    p = int(pval)
+                    if _IS_BUFF[p]:
+                        stats.buffs_spawned += 1
+                        if p == int(PowerUpType.KICK):
+                            stats.kick_spawned += 1
+                    elif _IS_DEBUFF[p]:
+                        stats.debuffs_spawned += 1
 
-        # Track powerups collected
+        # Track powerups collected (record collected tile per seat so same-tick blasts don't count them as burned)
+        collected_0: tuple[int, int] | None = None
+        collected_1: tuple[int, int] | None = None
         for pid, player in enumerate(state_after.players):
+            if not state_before.players[pid].alive:
+                continue
             tr, tc = player.tile
             if 0 <= tr < GRID_SIZE and 0 <= tc < GRID_SIZE:
-                consumed = state_before.powerups[tr, tc]
+                if pid == 1 and collected_0 == (tr, tc):
+                    continue
+                consumed = int(state_before.powerups[tr, tc])
                 if consumed != PowerUpType.NONE and state_after.powerups[tr, tc] == PowerUpType.NONE:
-                    if consumed in BUFF_TYPES:
+                    if pid == 0:
+                        collected_0 = (tr, tc)
+                    else:
+                        collected_1 = (tr, tc)
+                    if _IS_BUFF[consumed]:
                         if pid == 0:
                             stats.p0_buffs_collected += 1
+                            if consumed == PowerUpType.KICK:
+                                stats.p0_kick_collected += 1
                         else:
                             stats.p1_buffs_collected += 1
-                    elif consumed in DEBUFF_TYPES:
+                            if consumed == PowerUpType.KICK:
+                                stats.p1_kick_collected += 1
+                    elif _IS_DEBUFF[consumed]:
                         if pid == 0:
                             stats.p0_debuffs_collected += 1
                         else:
                             stats.p1_debuffs_collected += 1
 
-        # Track bomb placements, kicks and chain detonations only when bombs exist
+        # Track bomb placements, kicks, chain detonations and burned power-ups only when bombs exist
         if state_before.bombs or state_after.bombs:
             old_bombs = {ob.id: ob for ob in state_before.bombs}
             for b in state_after.bombs:
@@ -501,14 +532,30 @@ class BombermanMatchEnv:
                     stats.kicks_executed += 1
 
             detonated_ids = old_bombs.keys() - {b.id for b in state_after.bombs}
-            for bid in detonated_ids:
-                if old_bombs[bid].timer > 1:
-                    stats.chain_detonations += 1
+            if detonated_ids:
+                for bid in detonated_ids:
+                    if old_bombs[bid].timer > 1:
+                        stats.chain_detonations += 1
+                burned = (
+                    (state_before.powerups != PowerUpType.NONE)
+                    & (state_after.powerups == PowerUpType.NONE)
+                    & (state_after.flame_owner_mask != 0)
+                )
+                if collected_0 is not None:
+                    burned[collected_0] = False
+                if collected_1 is not None:
+                    burned[collected_1] = False
+                if burned.any():
+                    owners = state_after.flame_owner_mask[burned]
+                    stats.p0_powerups_burned += int(np.count_nonzero(owners & 1))
+                    stats.p1_powerups_burned += int(np.count_nonzero(owners & 2))
 
         if terminated or truncated:
-            # Determine winner and suicide
+            # Determine winner, tie-break metadata and death attribution
             stats.winner = env_info.get("winner")
             stats.draw = env_info.get("draw", False)
+            stats.double_ko = bool(not state_after.players[0].alive and not state_after.players[1].alive)
+            _, stats.tiebreak = resolve_tiebreak(state_after)
             stats.debuffs_avoided = max(0, stats.debuffs_spawned - stats.p0_debuffs_collected)
 
             for pid, player in enumerate(state_after.players):
@@ -722,6 +769,7 @@ class SyncVectorEnv:
         opponent_mix: tuple[float, float, float] = DEFAULT_OPPONENT_MIX,
         decision_interval: int = DECISION_INTERVAL_TICKS,
         sudden_death_start: int | None = None,
+        double_ko_tiebreak: bool = False,
     ) -> None:
         self.num_envs = num_envs
         self.envs = [
@@ -733,6 +781,7 @@ class SyncVectorEnv:
                 opponent_mix=opponent_mix,
                 decision_interval=decision_interval,
                 sudden_death_start=sudden_death_start,
+                double_ko_tiebreak=double_ko_tiebreak,
             )
             for i in range(num_envs)
         ]
@@ -885,6 +934,7 @@ def _worker_fn(
     opponent_mix: tuple[float, float, float] = DEFAULT_OPPONENT_MIX,
     decision_interval: int = DECISION_INTERVAL_TICKS,
     sudden_death_start: int | None = None,
+    double_ko_tiebreak: bool = False,
 ) -> None:
     env = BombermanMatchEnv(
         seed=seed,
@@ -894,6 +944,7 @@ def _worker_fn(
         opponent_mix=opponent_mix,
         decision_interval=decision_interval,
         sudden_death_start=sudden_death_start,
+        double_ko_tiebreak=double_ko_tiebreak,
     )
     while True:
         try:
@@ -933,6 +984,7 @@ class AsyncVectorEnv:
         opponent_mix: tuple[float, float, float] = DEFAULT_OPPONENT_MIX,
         decision_interval: int = DECISION_INTERVAL_TICKS,
         sudden_death_start: int | None = None,
+        double_ko_tiebreak: bool = False,
     ) -> None:
         self.num_envs = num_envs
         self.closed = False
@@ -948,7 +1000,7 @@ class AsyncVectorEnv:
                 target=_worker_fn,
                 args=(
                     child_pipe, w_seed, escape_guidance_prob, max_episode_ticks, gamma, opponent_mix,
-                    decision_interval, sudden_death_start,
+                    decision_interval, sudden_death_start, double_ko_tiebreak,
                 ),
                 daemon=True,
             )

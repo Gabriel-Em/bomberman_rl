@@ -13,7 +13,7 @@ from typing import Any
 import numpy as np
 import torch
 
-from bomberman_rl.engine.config import MAX_TICKS, BombAction
+from bomberman_rl.engine.config import FILL_LAST_OFFSET, MAX_TICKS, BombAction
 from bomberman_rl.rl.observation import compute_danger_map
 from bomberman_rl.rl.threats import placement_dooms
 from bomberman_rl.training.diagnostics import (
@@ -55,6 +55,133 @@ def _policy_actions(
     return actions.cpu().numpy()
 
 
+def summarize_evaluation_metrics(
+    stats: list[MatchStats],
+    *,
+    visited: list[set[tuple[int, int]]] | None = None,
+    min_dist: np.ndarray | list[float] | None = None,
+    never_safe_suicides: int = 0,
+    reentry_suicides: int = 0,
+    p0_tile_distances: list[int] | None = None,
+    p0_kill_ops: int = 0,
+    p0_kill_ops_taken: int = 0,
+    heuristic_opponent: bool = False,
+    include_p0_suicide_share: bool = False,
+    alive_late: list[bool] | None = None,
+    sudden_death_enabled: bool = False,
+) -> dict[str, float]:
+    """Aggregate completed match statistics into evaluation metrics.
+
+    Pooled shares return ``0.0`` when their denominator is zero, and an empty ``stats`` list
+    returns ``0.0`` for every metric.
+    """
+    if not stats:
+        out = {
+            "p0_win": 0.0,
+            "p0_loss": 0.0,
+            "draw": 0.0,
+            "double_ko": 0.0,
+            "p0_win_by_tiebreak": 0.0,
+            "p0_loss_by_tiebreak": 0.0,
+            "both_alive_late": 0.0,
+            "kill_rate": 0.0,
+            "suicide_rate_any": 0.0,
+            "timeout_rate": 0.0,
+            "mean_ticks": 0.0,
+            "mean_bricks": 0.0,
+            "mean_tiles_visited_p0": 0.0,
+            "mean_min_distance": 0.0,
+            "own_bomb_escape_rate": 0.0,
+            "move_reversal_rate": 0.0,
+            "mean_bombs_placed": 0.0,
+            "suicide_never_safe_per_bomb": 0.0,
+            "suicide_reentry_per_bomb": 0.0,
+            "pruned_decision_rate": 0.0,
+            "doomed_decision_rate": 0.0,
+            "unforced_death_rate": 0.0,
+            "forced_death_rate": 0.0,
+            "fill_death_rate": 0.0,
+            "p0_win_by_fill": 0.0,
+            "p0_loss_by_fill": 0.0,
+            "p0_buff_pickup_share": 0.0,
+            "p0_debuff_pickup_share": 0.0,
+            "p0_kick_pickup_share": 0.0,
+            "p0_powerup_burn_share": 0.0,
+            "mean_tile_distance": 0.0,
+            "close_share": 0.0,
+            "kill_op_per_match": 0.0,
+            "kill_op_taken": 0.0,
+        }
+        if include_p0_suicide_share:
+            out["p0_suicide_share"] = 0.0
+        return out
+
+    n = float(len(stats))
+    diagnostics = BehaviorDiagnostics()
+    for m in stats:
+        diagnostics.record_match(m)
+    motor = diagnostics.compute_metrics(0)
+    total_bombs = sum(m.p0_bombs_placed + m.p1_bombs_placed for m in stats)
+    decisions = sum(m.p0_decisions + m.p1_decisions for m in stats)
+    pruned = sum(m.p0_pruned_decisions + m.p1_pruned_decisions for m in stats)
+    doomed = sum(m.p0_doomed_decisions + m.p1_doomed_decisions for m in stats)
+    unforced_deaths, forced_deaths = policy_seat_death_counts(stats, heuristic_opponent)
+    total_kick_spawned = sum(m.kick_spawned for m in stats)
+    total_p0_kick = sum(m.p0_kick_collected for m in stats)
+    total_powerups_spawned = sum(m.buffs_spawned + m.debuffs_spawned for m in stats)
+    total_p0_burned = sum(m.p0_powerups_burned for m in stats)
+
+    out = {
+        "p0_win": sum(1 for m in stats if m.winner == 0) / n,
+        "p0_loss": sum(1 for m in stats if m.winner == 1) / n,
+        "draw": sum(1 for m in stats if m.winner is None) / n,
+        "double_ko": float(motor["double_ko_rate"]),
+        "p0_win_by_tiebreak": sum(1 for m in stats if m.winner == 0 and m.tiebreak > 0) / n,
+        "p0_loss_by_tiebreak": sum(1 for m in stats if m.winner == 1 and m.tiebreak > 0) / n,
+        "both_alive_late": (
+            sum(1 for flag in alive_late if flag) / n
+            if sudden_death_enabled and alive_late is not None
+            else 0.0
+        ),
+        "kill_rate": sum(1 for m in stats if m.p0_killed_by_opponent or m.p1_killed_by_opponent) / n,
+        "suicide_rate_any": sum(1 for m in stats if m.p0_suicide or m.p1_suicide) / n,
+        "timeout_rate": sum(1 for m in stats if m.timeout) / n,
+        "mean_ticks": float(np.mean([m.ticks for m in stats])),
+        "mean_bricks": float(np.mean([m.bricks_destroyed for m in stats])),
+        "mean_tiles_visited_p0": float(np.mean([len(v) for v in visited])) if visited is not None else 0.0,
+        "mean_min_distance": float(np.mean(min_dist)) if min_dist is not None else 0.0,
+        "own_bomb_escape_rate": float(motor["own_bomb_escape_rate"]),
+        "move_reversal_rate": float(motor["move_reversal_rate"]),
+        "mean_bombs_placed": total_bombs / n,
+        "suicide_never_safe_per_bomb": never_safe_suicides / total_bombs if total_bombs > 0 else 0.0,
+        "suicide_reentry_per_bomb": reentry_suicides / total_bombs if total_bombs > 0 else 0.0,
+        "pruned_decision_rate": pruned / decisions if decisions > 0 else 0.0,
+        "doomed_decision_rate": doomed / decisions if decisions > 0 else 0.0,
+        "unforced_death_rate": unforced_deaths / n,
+        "forced_death_rate": forced_deaths / n,
+        "fill_death_rate": float(motor["fill_death_rate"]),
+        "p0_win_by_fill": float(motor["p0_win_by_fill"]),
+        "p0_loss_by_fill": float(motor["p0_loss_by_fill"]),
+        "p0_buff_pickup_share": float(motor["buff_pickup_share"]),
+        "p0_debuff_pickup_share": float(motor["debuff_pickup_share"]),
+        "p0_kick_pickup_share": total_p0_kick / total_kick_spawned if total_kick_spawned > 0 else 0.0,
+        "p0_powerup_burn_share": total_p0_burned / total_powerups_spawned if total_powerups_spawned > 0 else 0.0,
+        "mean_tile_distance": float(np.mean(p0_tile_distances)) if p0_tile_distances else 0.0,
+        "close_share": (
+            float(sum(1 for d in p0_tile_distances if d <= 3) / len(p0_tile_distances))
+            if p0_tile_distances
+            else 0.0
+        ),
+        "kill_op_per_match": p0_kill_ops / n,
+        "kill_op_taken": p0_kill_ops_taken / p0_kill_ops if p0_kill_ops > 0 else 0.0,
+    }
+    if include_p0_suicide_share:
+        p0_suicides = sum(1 for m in stats if m.p0_suicide)
+        all_suicides = p0_suicides + sum(1 for m in stats if m.p1_suicide)
+        out["p0_suicide_share"] = p0_suicides / all_suicides if all_suicides > 0 else 0.0
+    return out
+
+
 def evaluate_policy(
     policy: ActorCriticNetwork,
     opponent: str | ActorCriticNetwork,
@@ -65,6 +192,7 @@ def evaluate_policy(
     greedy: bool = False,
     greedy_move: bool = False,
     sudden_death_start: int | None = None,
+    double_ko_tiebreak: bool = False,
 ) -> dict[str, float]:
     """Play ``num_matches`` full matches with masks identical to training (escape guidance 0).
 
@@ -124,6 +252,7 @@ def evaluate_policy(
             opponent_mix=opponent_mix,
             audit_deaths=True,
             sudden_death_start=sudden_death_start,
+            double_ko_tiebreak=double_ko_tiebreak,
         )
         for i in range(num_matches)
     ]
@@ -136,6 +265,8 @@ def evaluate_policy(
     results: list[MatchStats | None] = [None] * num_matches
     trackers = [SuicideModeTracker() for _ in range(num_matches)]
     seen_bomb_ids: list[set[int]] = [set() for _ in range(num_matches)]
+    late_tick = None if sudden_death_start is None else sudden_death_start + FILL_LAST_OFFSET - 60
+    alive_late = [False] * num_matches
     never_safe_suicides = 0
     reentry_suicides = 0
     p0_tile_distances: list[int] = []
@@ -146,6 +277,8 @@ def evaluate_policy(
         p0, p1 = state.players
         visited[i].add(p0.tile)
         min_dist[i] = min(min_dist[i], float(np.hypot(p0.r - p1.r, p0.c - p1.c)))
+        if late_tick is not None and state.tick == late_tick and p0.alive and p1.alive:
+            alive_late[i] = True
         for bomb in state.bombs:
             if bomb.id not in seen_bomb_ids[i]:
                 seen_bomb_ids[i].add(bomb.id)
@@ -210,46 +343,17 @@ def evaluate_policy(
             opponent_policy.train(was_training[1])
 
     stats = [r for r in results if r is not None]
-    n = float(num_matches)
-    diagnostics = BehaviorDiagnostics()
-    for m in stats:
-        diagnostics.record_match(m)
-    motor = diagnostics.compute_metrics(0)
-    total_bombs = sum(m.p0_bombs_placed + m.p1_bombs_placed for m in stats)
-    decisions = sum(m.p0_decisions + m.p1_decisions for m in stats)
-    pruned = sum(m.p0_pruned_decisions + m.p1_pruned_decisions for m in stats)
-    doomed = sum(m.p0_doomed_decisions + m.p1_doomed_decisions for m in stats)
-    unforced_deaths, forced_deaths = policy_seat_death_counts(stats, heuristic_opponent)
-    out = {
-        "p0_win": sum(1 for m in stats if m.winner == 0) / n,
-        "p0_loss": sum(1 for m in stats if m.winner == 1) / n,
-        "draw": sum(1 for m in stats if m.winner is None) / n,
-        "kill_rate": sum(1 for m in stats if m.p0_killed_by_opponent or m.p1_killed_by_opponent) / n,
-        "suicide_rate_any": sum(1 for m in stats if m.p0_suicide or m.p1_suicide) / n,
-        "timeout_rate": sum(1 for m in stats if m.timeout) / n,
-        "mean_ticks": float(np.mean([m.ticks for m in stats])),
-        "mean_bricks": float(np.mean([m.bricks_destroyed for m in stats])),
-        "mean_tiles_visited_p0": float(np.mean([len(v) for v in visited])),
-        "mean_min_distance": float(np.mean(min_dist)),
-        "own_bomb_escape_rate": float(motor["own_bomb_escape_rate"]),
-        "move_reversal_rate": float(motor["move_reversal_rate"]),
-        "mean_bombs_placed": total_bombs / n,
-        "suicide_never_safe_per_bomb": never_safe_suicides / total_bombs if total_bombs > 0 else 0.0,
-        "suicide_reentry_per_bomb": reentry_suicides / total_bombs if total_bombs > 0 else 0.0,
-        "pruned_decision_rate": pruned / decisions if decisions > 0 else 0.0,
-        "doomed_decision_rate": doomed / decisions if decisions > 0 else 0.0,
-        "unforced_death_rate": unforced_deaths / n,
-        "forced_death_rate": forced_deaths / n,
-        "fill_death_rate": float(motor["fill_death_rate"]),
-        "p0_win_by_fill": float(motor["p0_win_by_fill"]),
-        "p0_loss_by_fill": float(motor["p0_loss_by_fill"]),
-        "mean_tile_distance": float(np.mean(p0_tile_distances)) if p0_tile_distances else 0.0,
-        "close_share": float(sum(1 for d in p0_tile_distances if d <= 3) / len(p0_tile_distances)) if p0_tile_distances else 0.0,
-        "kill_op_per_match": p0_kill_ops / n,
-        "kill_op_taken": p0_kill_ops_taken / p0_kill_ops if p0_kill_ops > 0 else 0.0,
-    }
-    if isinstance(opponent, str) and opponent == "self":
-        p0_suicides = sum(1 for m in stats if m.p0_suicide)
-        all_suicides = p0_suicides + sum(1 for m in stats if m.p1_suicide)
-        out["p0_suicide_share"] = p0_suicides / all_suicides if all_suicides > 0 else 0.0
-    return out
+    return summarize_evaluation_metrics(
+        stats,
+        visited=visited,
+        min_dist=min_dist,
+        never_safe_suicides=never_safe_suicides,
+        reentry_suicides=reentry_suicides,
+        p0_tile_distances=p0_tile_distances,
+        p0_kill_ops=p0_kill_ops,
+        p0_kill_ops_taken=p0_kill_ops_taken,
+        heuristic_opponent=heuristic_opponent,
+        include_p0_suicide_share=isinstance(opponent, str) and opponent == "self",
+        alive_late=alive_late,
+        sudden_death_enabled=sudden_death_start is not None,
+    )

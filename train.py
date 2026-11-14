@@ -15,7 +15,7 @@ from bomberman_rl.training import (
 )
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Train 1v1 Bomberman via Multi-Process Vectorized Self-Play PPO."
     )
@@ -143,12 +143,18 @@ def parse_args() -> argparse.Namespace:
         f"(default: {SUDDEN_DEATH_START_TICK})",
     )
     parser.add_argument(
+        "--double-ko-tiebreak",
+        choices=("on", "off"),
+        default="on",
+        help="Resolve same-tick double eliminations by self-elimination then upgrade level (default: on)",
+    )
+    parser.add_argument(
         "--show-telemetry",
         action="store_true",
         default=False,
         help="Show detailed telemetry diagnostics tables during training (default: False, hidden)",
     )
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
 def prepare_training_dirs(args: argparse.Namespace) -> None:
@@ -221,6 +227,7 @@ def main() -> int:
         critic_epochs=args.critic_epochs,
         show_telemetry=args.show_telemetry,
         sudden_death_start=None if args.sudden_death_start < 0 else args.sudden_death_start,
+        double_ko_tiebreak=(args.double_ko_tiebreak == "on"),
     )
 
     if args.resume is not None:

@@ -49,6 +49,14 @@ class MatchStats:
     p1_unforced_death: bool = False
     p0_fill_death: bool = False
     p1_fill_death: bool = False
+    double_ko: bool = False
+    tiebreak: int = 0
+    buffs_spawned: int = 0
+    kick_spawned: int = 0
+    p0_kick_collected: int = 0
+    p1_kick_collected: int = 0
+    p0_powerups_burned: int = 0
+    p1_powerups_burned: int = 0
 
     @property
     def powerups_collected(self) -> int:
@@ -168,6 +176,8 @@ class BehaviorDiagnostics:
                 "suicide_rate_any": 0.0,
                 "timeout_rate": 0.0,
                 "double_ko_rate": 0.0,
+                "tiebreak_rate": 0.0,
+                "tiebreak_self_elim_rate": 0.0,
                 "fill_death_rate": 0.0,
                 "p0_win_by_fill": 0.0,
                 "p0_loss_by_fill": 0.0,
@@ -177,6 +187,8 @@ class BehaviorDiagnostics:
                 "debuffs_collected": 0,
                 "debuffs_avoided": 0,
                 "buff_debuff_ratio": 0.0,
+                "buff_pickup_share": 0.0,
+                "debuff_pickup_share": 0.0,
                 "avg_kicks": 0.0,
                 "avg_chain_detonations": 0.0,
                 "own_bomb_escape_rate": 0.0,
@@ -190,7 +202,10 @@ class BehaviorDiagnostics:
         kills = sum(1 for m in self.matches if m.p0_killed_by_opponent or m.p1_killed_by_opponent)
         suicides_any = sum(1 for m in self.matches if m.p0_suicide or m.p1_suicide)
         timeouts = sum(1 for m in self.matches if m.timeout)
-        double_kos = sum(1 for m in self.matches if m.draw and not m.timeout)
+        # Count every double elimination (resolved or draw), preserving draw-and-not-timeout when double_ko is unset
+        double_kos = sum(1 for m in self.matches if m.double_ko or (m.draw and not m.timeout))
+        tiebreaks = sum(1 for m in self.matches if m.tiebreak > 0)
+        tiebreak_self_elims = sum(1 for m in self.matches if m.tiebreak == 1)
         fill_deaths = sum(1 for m in self.matches if m.p0_fill_death or m.p1_fill_death)
         wins_by_fill = sum(1 for m in self.matches if m.winner == 0 and m.p1_fill_death)
         losses_by_fill = sum(1 for m in self.matches if m.winner == 1 and m.p0_fill_death)
@@ -199,6 +214,8 @@ class BehaviorDiagnostics:
         total_bricks = sum(m.bricks_destroyed for m in self.matches)
         total_buffs = sum(m.p0_buffs_collected for m in self.matches)
         total_debuffs = sum(m.p0_debuffs_collected for m in self.matches)
+        total_buffs_spawned = sum(m.buffs_spawned for m in self.matches)
+        total_debuffs_spawned = sum(m.debuffs_spawned for m in self.matches)
         total_debuffs_avoided = sum(
             m.debuffs_avoided if m.debuffs_avoided > 0 else max(0, m.debuffs_spawned - m.p0_debuffs_collected)
             for m in self.matches
@@ -212,6 +229,8 @@ class BehaviorDiagnostics:
 
         # Ratio of buffs collected vs debuffs encountered/avoided
         buff_ratio = float(total_buffs) / max(1.0, float(total_debuffs))
+        buff_pickup_share = total_buffs / total_buffs_spawned if total_buffs_spawned > 0 else 0.0
+        debuff_pickup_share = total_debuffs / total_debuffs_spawned if total_debuffs_spawned > 0 else 0.0
 
         return {
             "generation": generation,
@@ -224,6 +243,8 @@ class BehaviorDiagnostics:
             "suicide_rate_any": suicides_any / n,
             "timeout_rate": timeouts / n,
             "double_ko_rate": double_kos / n,
+            "tiebreak_rate": tiebreaks / n,
+            "tiebreak_self_elim_rate": tiebreak_self_elims / n,
             "fill_death_rate": fill_deaths / n,
             "p0_win_by_fill": wins_by_fill / n,
             "p0_loss_by_fill": losses_by_fill / n,
@@ -233,6 +254,8 @@ class BehaviorDiagnostics:
             "debuffs_collected": total_debuffs,
             "debuffs_avoided": total_debuffs_avoided,
             "buff_debuff_ratio": buff_ratio,
+            "buff_pickup_share": buff_pickup_share,
+            "debuff_pickup_share": debuff_pickup_share,
             "avg_kicks": total_kicks / n,
             "avg_chain_detonations": total_chains / n,
             "own_bomb_escape_rate": 1.0 - total_self_kills / total_bombs if total_bombs > 0 else 0.0,

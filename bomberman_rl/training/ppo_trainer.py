@@ -41,6 +41,7 @@ from bomberman_rl.training.network import (
 from bomberman_rl.training.calibration import BitCalibration, DEFAULT_RIDGE
 from bomberman_rl.training.diagnostics import (
     BehaviorDiagnostics,
+    MatchStats,
     compute_interest_score,
     critic_health_metrics,
 )
@@ -125,6 +126,19 @@ def compute_gae_advantages(
     return advantages
 
 
+def match_end_reason(stats: MatchStats, *, done: bool = True, truncated: bool = False) -> str:
+    """Return the replay ``end_reason`` metadata label for a match."""
+    if not done:
+        return "time_limit"
+    if stats.winner == 0:
+        return "tiebreak_p0" if stats.tiebreak > 0 else "win_p0"
+    if stats.winner == 1:
+        return "tiebreak_p1" if stats.tiebreak > 0 else "win_p1"
+    if truncated or stats.timeout:
+        return "time_limit"
+    return "double_ko"
+
+
 class PPOTrainer:
     """Vectorized Self-Play PPO Trainer with League Opponent Pool."""
 
@@ -161,6 +175,7 @@ class PPOTrainer:
         opponent_mix: tuple[float, float, float] = DEFAULT_OPPONENT_MIX,
         decision_interval: int = DECISION_INTERVAL_TICKS,
         sudden_death_start: int | None = None,
+        double_ko_tiebreak: bool = False,
     ) -> None:
         self.device = torch.device(device)
         self.num_envs = num_envs
@@ -195,6 +210,7 @@ class PPOTrainer:
         self.show_telemetry = show_telemetry
         self.max_episode_ticks = max_episode_ticks
         self.sudden_death_start = sudden_death_start
+        self.double_ko_tiebreak = bool(double_ko_tiebreak)
         self.opponent_mix = tuple(float(x) for x in opponent_mix)
         # Private generator for unbiased replay sampling; never touches global NumPy state
         self._replay_rng = np.random.default_rng(seed)
@@ -302,6 +318,7 @@ class PPOTrainer:
             opponent_mix=self.opponent_mix,
             decision_interval=self.decision_interval,
             sudden_death_start=self.sudden_death_start,
+            double_ko_tiebreak=self.double_ko_tiebreak,
         )
 
     def toggle_telemetry(self, show: bool | None = None) -> bool:
@@ -493,6 +510,7 @@ class PPOTrainer:
             gamma=self.gamma,
             decision_interval=self.decision_interval,
             sudden_death_start=self.sudden_death_start,
+            double_ko_tiebreak=self.double_ko_tiebreak,
         )
         obs_0, mask_0, obs_1, mask_1, _ = env.reset(seed=showcase_seed)
 
@@ -543,14 +561,7 @@ class PPOTrainer:
         # A finished match reports its statistics and final state; a match cut off by the tick cap is still running
         stats = info["match_stats"] if done else env._match_stats
         final_state = info["final_state"] if done else env.env.state
-        if done and stats.winner == 0:
-            recorder.metadata["end_reason"] = "win_p0"
-        elif done and stats.winner == 1:
-            recorder.metadata["end_reason"] = "win_p1"
-        elif done and not stats.timeout:
-            recorder.metadata["end_reason"] = "double_ko"
-        else:
-            recorder.metadata["end_reason"] = "time_limit"
+        recorder.metadata["end_reason"] = match_end_reason(stats, done=done)
         recorder.metadata["max_episode_ticks"] = int(env.max_episode_ticks)
 
         # Record final frame
@@ -900,14 +911,7 @@ class PPOTrainer:
 
                     m_stats = step_infos[i].get("match_stats")
                     if m_stats is not None:
-                        if m_stats.winner == 0:
-                            end_reason = "win_p0"
-                        elif m_stats.winner == 1:
-                            end_reason = "win_p1"
-                        elif truncateds[i]:
-                            end_reason = "time_limit"
-                        else:
-                            end_reason = "double_ko"
+                        end_reason = match_end_reason(m_stats, done=True, truncated=bool(truncateds[i]))
                         self._episode_trajectories[i].metadata["end_reason"] = end_reason
                         self._episode_trajectories[i].metadata["max_episode_ticks"] = int(self.max_episode_ticks)
                         score = compute_interest_score(

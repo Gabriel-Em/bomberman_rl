@@ -18,6 +18,7 @@ from bomberman_rl.engine.config import (
 )
 from bomberman_rl.engine.state import GameState
 from bomberman_rl.engine.physics import BombermanPhysics
+from bomberman_rl.engine.rules import resolve_winner
 
 
 class BombermanEnv(gym.Env):
@@ -30,11 +31,17 @@ class BombermanEnv(gym.Env):
         seed: int | None = None,
         max_ticks: int = MAX_TICKS,
         sudden_death_start: int | None = None,
+        double_ko_tiebreak: bool = False,
     ) -> None:
         super().__init__()
         self.max_ticks = max_ticks
         self.sudden_death_start = sudden_death_start
-        self.state: GameState = GameState.create_initial(seed, sudden_death_start)
+        self.double_ko_tiebreak = bool(double_ko_tiebreak)
+        self.state: GameState = GameState.create_initial(
+            seed,
+            sudden_death_start,
+            double_ko_tiebreak=self.double_ko_tiebreak,
+        )
 
         # MultiDiscrete([5, 2]): 5 move actions (0: NOOP, 1: UP, 2: DOWN, 3: LEFT, 4: RIGHT),
         # 2 bomb actions (0: NOOP, 1: PLACE_BOMB) per player
@@ -126,7 +133,11 @@ class BombermanEnv(gym.Env):
         options: dict[str, Any] | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         super().reset(seed=seed)
-        self.state = GameState.create_initial(seed, self.sudden_death_start)
+        self.state = GameState.create_initial(
+            seed,
+            self.sudden_death_start,
+            double_ko_tiebreak=self.double_ko_tiebreak,
+        )
         obs = self._get_obs()
         info = self._get_info(winner=None, draw=False)
         return obs, info
@@ -161,34 +172,22 @@ class BombermanEnv(gym.Env):
         p1 = self.state.players[1]
 
         # Check termination & truncation
-        terminated = False
-        truncated = False
+        terminated = not (p0.alive and p1.alive)
+        truncated = not terminated and self.state.tick >= self.max_ticks
         winner: int | None = None
         draw = False
         rewards = {"player_0": 0.0, "player_1": 0.0}
 
-        if not p0.alive and not p1.alive:
-            # Both died on the same tick -> Draw
-            terminated = True
+        if terminated:
+            winner = resolve_winner(self.state)
+            draw = winner is None
+            if winner == 0:
+                rewards = {"player_0": 1.0, "player_1": -1.0}
+            elif winner == 1:
+                rewards = {"player_0": -1.0, "player_1": 1.0}
+        elif truncated:
             winner = None
             draw = True
-            rewards = {"player_0": 0.0, "player_1": 0.0}
-        elif p0.alive and not p1.alive:
-            # Player 0 won
-            terminated = True
-            winner = 0
-            rewards = {"player_0": 1.0, "player_1": -1.0}
-        elif p1.alive and not p0.alive:
-            # Player 1 won
-            terminated = True
-            winner = 1
-            rewards = {"player_0": -1.0, "player_1": 1.0}
-        elif self.state.tick >= self.max_ticks:
-            # Tick limit reached with both players alive -> Draw
-            truncated = True
-            winner = None
-            draw = True
-            rewards = {"player_0": 0.0, "player_1": 0.0}
 
         obs = self._get_obs()
         # Only a shortened (curriculum) horizon is an artificial truncation; the
