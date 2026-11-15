@@ -10,6 +10,8 @@ from dataclasses import dataclass, field
 from typing import Any
 import numpy as np
 
+from bomberman_rl.engine.state import ELIMINATED_BY_FLAME
+
 
 @dataclass
 class MatchStats:
@@ -60,6 +62,12 @@ class MatchStats:
     p1_kick_collected: int = 0
     p0_powerups_burned: int = 0
     p1_powerups_burned: int = 0
+    double_ko_true_trade: bool = False
+    p0_costly_debuffs: int = 0
+    p1_costly_debuffs: int = 0
+    p0_stat_gain: float = 0.0
+    p1_stat_gain: float = 0.0
+    heuristic_opponent: bool = False
 
     @property
     def powerups_collected(self) -> int:
@@ -70,6 +78,22 @@ class MatchStats:
             + self.p1_buffs_collected
             + self.p1_debuffs_collected
         )
+
+
+def is_true_trade(state: Any) -> bool:
+    """True when both players are dead, each to flames carrying the opponent's owner bit and not its own.
+
+    A fill death, a self-elimination and a flame whose mask carries both owner bits all disqualify the match.
+    """
+    p0, p1 = state.players
+    if p0.alive or p1.alive:
+        return False
+    return (
+        p0.eliminated_by == ELIMINATED_BY_FLAME
+        and p1.eliminated_by == ELIMINATED_BY_FLAME
+        and p0.elimination_mask == 0b10
+        and p1.elimination_mask == 0b01
+    )
 
 
 def _iter_policy_seat_deaths(matches: list[MatchStats], heuristic_opponent: bool):
@@ -197,6 +221,7 @@ class BehaviorDiagnostics:
                 "suicide_rate_any": 0.0,
                 "timeout_rate": 0.0,
                 "double_ko_rate": 0.0,
+                "double_ko_true_trade_rate": 0.0,
                 "tiebreak_rate": 0.0,
                 "tiebreak_self_elim_rate": 0.0,
                 "fill_death_rate": 0.0,
@@ -207,6 +232,8 @@ class BehaviorDiagnostics:
                 "buffs_collected": 0,
                 "debuffs_collected": 0,
                 "debuffs_avoided": 0,
+                "costly_debuffs": 0,
+                "stat_gain_per_seat_match": 0.0,
                 "buff_debuff_ratio": 0.0,
                 "buff_pickup_share": 0.0,
                 "debuff_pickup_share": 0.0,
@@ -226,6 +253,7 @@ class BehaviorDiagnostics:
         timeouts = sum(1 for m in self.matches if m.timeout)
         # Count every double elimination (resolved or draw), preserving draw-and-not-timeout when double_ko is unset
         double_kos = sum(1 for m in self.matches if m.double_ko or (m.draw and not m.timeout))
+        true_trades = sum(1 for m in self.matches if m.double_ko_true_trade)
         tiebreaks = sum(1 for m in self.matches if m.tiebreak > 0)
         tiebreak_self_elims = sum(1 for m in self.matches if m.tiebreak == 1)
         fill_deaths = sum(1 for m in self.matches if m.p0_fill_death or m.p1_fill_death)
@@ -236,6 +264,9 @@ class BehaviorDiagnostics:
         total_bricks = sum(m.bricks_destroyed for m in self.matches)
         total_buffs = sum(m.p0_buffs_collected for m in self.matches)
         total_debuffs = sum(m.p0_debuffs_collected for m in self.matches)
+        total_costly_debuffs = sum(m.p0_costly_debuffs for m in self.matches)
+        policy_seats = sum(1 if m.heuristic_opponent else 2 for m in self.matches)
+        total_stat_gain = sum(m.p0_stat_gain + (0.0 if m.heuristic_opponent else m.p1_stat_gain) for m in self.matches)
         total_buffs_spawned = sum(m.buffs_spawned for m in self.matches)
         total_debuffs_spawned = sum(m.debuffs_spawned for m in self.matches)
         total_debuffs_avoided = sum(
@@ -265,6 +296,7 @@ class BehaviorDiagnostics:
             "suicide_rate_any": suicides_any / n,
             "timeout_rate": timeouts / n,
             "double_ko_rate": double_kos / n,
+            "double_ko_true_trade_rate": true_trades / n,
             "tiebreak_rate": tiebreaks / n,
             "tiebreak_self_elim_rate": tiebreak_self_elims / n,
             "fill_death_rate": fill_deaths / n,
@@ -275,6 +307,8 @@ class BehaviorDiagnostics:
             "buffs_collected": total_buffs,
             "debuffs_collected": total_debuffs,
             "debuffs_avoided": total_debuffs_avoided,
+            "costly_debuffs": total_costly_debuffs,
+            "stat_gain_per_seat_match": total_stat_gain / policy_seats,
             "buff_debuff_ratio": buff_ratio,
             "buff_pickup_share": buff_pickup_share,
             "debuff_pickup_share": debuff_pickup_share,

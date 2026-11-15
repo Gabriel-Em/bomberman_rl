@@ -149,6 +149,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Resolve same-tick double eliminations by self-elimination then upgrade level (default: on)",
     )
     parser.add_argument(
+        "--stat-reward",
+        choices=("pbrs", "gain"),
+        default="gain",
+        help="Stat shaping of the reward: 'gain' pays the first step of each stat undiscounted with no terminal "
+        "payback, 'pbrs' is potential-based with the discount (default: gain)",
+    )
+    parser.add_argument(
         "--show-telemetry",
         action="store_true",
         default=False,
@@ -228,6 +235,7 @@ def main() -> int:
         show_telemetry=args.show_telemetry,
         sudden_death_start=None if args.sudden_death_start < 0 else args.sudden_death_start,
         double_ko_tiebreak=(args.double_ko_tiebreak == "on"),
+        stat_reward=args.stat_reward,
     )
 
     if args.resume is not None:

@@ -18,10 +18,11 @@ from bomberman_rl.engine.config import (
     MAX_TICKS,
     MoveAction,
     BombAction,
+    PowerUpType,
     TileType,
 )
 from bomberman_rl.engine.env import BombermanEnv
-from bomberman_rl.engine.state import GameState, PlayerState, BombState
+from bomberman_rl.engine.state import ELIMINATED_BY_FILL, GameState, PlayerState, BombState
 from bomberman_rl.rl.observation import ObservationBuilder, SPATIAL_CHANNELS, SCALAR_DIM
 from bomberman_rl.rl.action_filter import SafetyActionFilter, is_bomb_placement_safe
 from bomberman_rl.rl.rewards import RewardTracker, BRICK_REWARD
@@ -1619,6 +1620,373 @@ def test_evaluate_cli_prints_table_and_reports_missing_checkpoint(tmp_path, caps
 
 
 # ---------------------------------------------------------------------------
+# Player-0 upgrade boost (evaluation-only instrument)
+# ---------------------------------------------------------------------------
+
+def _boost_state_with_adjacent_bomb() -> GameState:
+    """No bricks; P0 on tile (0, 0); a P1 bomb on the adjacent tile (0, 1) with 30 ticks left."""
+    s = _pillars_only_state()
+    s.bombs.append(BombState(id=1, owner_id=1, r=0.5, c=1.5, timer=30, blast_radius=1))
+    s.next_bomb_id = 2
+    return s
+
+
+def test_apply_upgrades_effects_and_caps() -> None:
+    def fresh() -> BombermanMatchEnv:
+        env = BombermanMatchEnv(seed=0, opponent_mix=(1.0, 0.0, 0.0))
+        env.reset(seed=0)
+        return env
+
+    def stats(env: BombermanMatchEnv, seat: int = 0) -> tuple:
+        p = env.env.state.players[seat]
+        return (p.can_kick, p.bomb_pass, p.blast_radius, p.max_bombs, p.speed)
+
+    base = (False, False, 1, 1, 2.5)
+    assert stats(fresh()) == base
+    expected = {
+        "kick": (True, False, 1, 1, 2.5),
+        "pass": (False, True, 1, 1, 2.5),
+        "blast": (False, False, 2, 1, 2.5),
+        "bomb": (False, False, 1, 2, 2.5),
+        "speed": (False, False, 1, 1, 3.0),
+    }
+    for name, literal in expected.items():
+        env = fresh()
+        env.apply_upgrades(0, (name,))
+        assert stats(env) == literal, name
+        assert stats(env, 1) == base, name
+
+    env = fresh()
+    env.apply_upgrades(0, ("blast", "blast", "kick"))
+    assert stats(env) == (True, False, 3, 1, 2.5)
+
+    env = fresh()
+    env.apply_upgrades(1, ("pass",))
+    assert stats(env, 1) == (False, True, 1, 1, 2.5)
+    assert stats(env, 0) == base
+
+    env = fresh()
+    p = env.env.state.players[0]
+    p.blast_radius, p.max_bombs, p.speed = 8, 6, 4.5
+    env.apply_upgrades(0, ("blast", "bomb", "speed"))
+    assert (p.blast_radius, p.max_bombs, p.speed) == (8, 6, 4.5)
+
+    env = fresh()
+    p = env.env.state.players[0]
+    p.blast_radius, p.max_bombs, p.speed = 7, 5, 4.0
+    env.apply_upgrades(0, ("blast", "bomb", "speed"))
+    assert (p.blast_radius, p.max_bombs, p.speed) == (8, 6, 4.5)
+
+    env = fresh()
+    with pytest.raises(ValueError):
+        env.apply_upgrades(0, ("kick", "laser"))
+    assert stats(env) == base
+    with pytest.raises(ValueError):
+        env.apply_upgrades(2, ("kick",))
+    assert stats(env) == base
+
+
+def test_apply_upgrades_refreshes_decision_outputs() -> None:
+    from bomberman_rl.rl.observation import compute_danger_map
+    from bomberman_rl.engine.config import MoveAction
+
+    def env_on(state: GameState) -> BombermanMatchEnv:
+        env = BombermanMatchEnv(seed=0, opponent_mix=(1.0, 0.0, 0.0), gamma=1.0)
+        env.reset(seed=0)
+        env.env.state = state
+        env.reward_tracker.reset(state)
+        return env
+
+    right = int(MoveAction.RIGHT)
+    env = env_on(_boost_state_with_adjacent_bomb())
+    env.env.state.players[1].r, env.env.state.players[1].c = 8.5, 8.5
+    danger = compute_danger_map(env.env.state, out=env._danger)
+    mask_before, _ = env._decision_masks(danger)
+    assert not mask_before["move_mask"][right]          # the adjacent bomb blocks a player that cannot kick
+
+    decisions_before = env._match_stats.p0_decisions
+    obs_0, mask_0, obs_1, mask_1 = env.apply_upgrades(0, ("kick", "blast"))
+
+    assert obs_0["scalars"][8] == 1.0 and obs_0["scalars"][6] == 0.25
+    assert obs_1["scalars"][15] == 1.0 and obs_1["scalars"][13] == 0.25
+    assert obs_1["scalars"][8] == 0.0 and obs_0["scalars"][15] == 0.0
+    assert mask_0["move_mask"][right]                    # a kicker may walk into the bomb
+    assert env._match_stats.p0_decisions == decisions_before
+
+    # An independent environment on an identical, hand-mutated state recomputes everything from scratch.
+    ref_state = _boost_state_with_adjacent_bomb()
+    ref_state.players[1].r, ref_state.players[1].c = 8.5, 8.5
+    ref_state.players[0].can_kick = True
+    ref_state.players[0].blast_radius = 2
+    ref = env_on(ref_state)
+    ref_danger = compute_danger_map(ref_state, out=ref._danger)
+    ref_0, ref_1 = ref.obs_builder.build_both(ref_state, copy=True, danger_map=ref_danger)
+    ref_mask_0, ref_mask_1 = ref._decision_masks(ref_danger)
+    for got, want in ((obs_0, ref_0), (obs_1, ref_1)):
+        np.testing.assert_array_equal(got["spatial"], want["spatial"])
+        np.testing.assert_array_equal(got["scalars"], want["scalars"])
+    for got, want in ((mask_0, ref_mask_0), (mask_1, ref_mask_1)):
+        np.testing.assert_array_equal(got["move_mask"], want["move_mask"])
+        np.testing.assert_array_equal(got["bomb_mask"], want["bomb_mask"])
+    np.testing.assert_array_equal(obs_0["critic"], ref._critic_bits[0])
+    np.testing.assert_array_equal(obs_1["critic"], ref._critic_bits[1])
+    np.testing.assert_array_equal(env._critic_bits, ref._critic_bits)
+
+    # The boost is not paid as shaping: with gamma = 1 a NOOP decision with no event pays exactly 0.
+    fresh = BombermanMatchEnv(seed=0, opponent_mix=(1.0, 0.0, 0.0), gamma=1.0)
+    fresh.reset(seed=0)
+    fresh.apply_upgrades(0, ("kick", "blast"))
+    *_, info, _, _, _ = fresh.step((0, 0), (0, 0))
+    assert info["p0_reward"] == 0.0
+    assert info["step_rewards_p0"]["pbrs_stats"] == 0.0
+
+
+def test_apply_upgrades_pays_no_stat_gain() -> None:
+    """Contract: an upgrade applied through apply_upgrades pays no stat reward in either mode: the next NOOP tick
+    pays 0 for both seats (gamma 1 so the potential-based decay is 0 too)."""
+    for mode in ("gain", "pbrs"):
+        state = _ko_state()
+        _set_tile(state, 0, (0, 0)); _set_tile(state, 1, (8, 8))
+        env = _run_one_decision(state, stat_reward=mode, gamma=1.0)
+        env.apply_upgrades(0, ("kick", "blast", "speed"))
+        *_, info, _, _, _ = env.step((0, 0), (0, 0))
+        for key in ("step_rewards_p0", "step_rewards_p1"):
+            assert info[key]["pbrs_stats"] == 0.0
+            assert info[key]["stat_gain"] == 0.0
+        assert env._match_stats.p0_stat_gain == 0.0
+
+
+def test_apply_upgrades_refreshes_critic_bits() -> None:
+    """P1 is walled into the corner tile (0, 0) by a brick on (1, 0); P0 stands on (0, 2). A radius-1 bomb on
+    (0, 2) burns (0, 1) to (0, 3) and misses the corner; a radius-2 bomb reaches it and leaves P1 no exit."""
+    state = _pillars_only_state()
+    state.grid[1, 0] = TileType.BRICK
+    state.players[1].r, state.players[1].c = 0.5, 0.5
+    state.players[0].r, state.players[0].c = 0.5, 2.5
+    env = BombermanMatchEnv(seed=0, opponent_mix=(1.0, 0.0, 0.0))
+    env.reset(seed=0)
+    env.env.state = state
+    env.reward_tracker.reset(state)
+
+    before = env.apply_upgrades(0, ())
+    np.testing.assert_array_equal(before[0]["critic"], np.array([0, 0, 0, 0], dtype=np.float32))
+
+    obs_0, _, obs_1, _ = env.apply_upgrades(0, ("blast",))
+    np.testing.assert_array_equal(obs_0["critic"], np.array([0, 0, 1, 0], dtype=np.float32))
+    np.testing.assert_array_equal(obs_1["critic"], np.array([0, 0, 0, 1], dtype=np.float32))
+    np.testing.assert_array_equal(env._critic_bits, np.array([[0, 0, 1, 0], [0, 0, 0, 1]], dtype=np.float32))
+
+
+def test_evaluate_no_boost_is_identical() -> None:
+    import json
+    from pathlib import Path
+    from bomberman_rl.training.evaluation import evaluate_policy
+
+    golden = json.loads((Path(__file__).parent / "fixtures" / "evaluate_no_boost_head.json").read_text())
+
+    torch.manual_seed(0)
+    default = evaluate_policy(ActorCriticNetwork(), "heuristic", num_matches=4, seed=7,
+                              sudden_death_start=2400, double_ko_tiebreak=True)
+    assert default == golden
+    assert "boost_applied_rate" not in default
+
+    torch.manual_seed(0)
+    explicit = evaluate_policy(ActorCriticNetwork(), "heuristic", num_matches=4, seed=7,
+                               sudden_death_start=2400, double_ko_tiebreak=True,
+                               p0_boost=(), boost_tick=0)
+    assert explicit == golden
+
+
+def test_evaluate_boost_applied_at_tick(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Decisions of a 40-tick match fall on ticks 0, 8, 16, 24, 32 (decision interval 8); a bomb needs 60 ticks to
+    detonate, so both players survive every match and a boost at tick 16 lands on the third decision."""
+    from bomberman_rl.training import evaluation
+    from bomberman_rl.training.evaluation import evaluate_policy
+
+    applied: list[tuple[int, int, tuple[str, ...]]] = []
+    kick_by_step: dict[int, list[tuple[int, bool]]] = {}
+
+    class SpyEnv(BombermanMatchEnv):
+        def apply_upgrades(self, seat, upgrades):
+            applied.append((self.env.state.tick, seat, tuple(upgrades)))
+            return super().apply_upgrades(seat, upgrades)
+
+        def step(self, *args, **kwargs):
+            kick_by_step.setdefault(id(self), []).append(
+                (self.env.state.tick, self.env.state.players[0].can_kick)
+            )
+            return super().step(*args, **kwargs)
+
+    monkeypatch.setattr(evaluation, "BombermanMatchEnv", SpyEnv)
+
+    torch.manual_seed(0)
+    net = ActorCriticNetwork()
+    seen: list[np.ndarray] = []
+    original = net.get_action
+
+    def spy(spatial, scalars, *args, **kwargs):
+        seen.append(np.array(scalars)[:, [8, 15]].copy())
+        return original(spatial, scalars, *args, **kwargs)
+
+    net.get_action = spy  # type: ignore[method-assign]
+    res = evaluate_policy(net, "self", num_matches=2, seed=3, max_episode_ticks=40,
+                          p0_boost=("kick",), boost_tick=16)
+
+    assert res["boost_applied_rate"] == 1.0
+    assert applied == [(16, 0, ("kick",)), (16, 0, ("kick",))]
+    assert len(kick_by_step) == 2
+    for steps in kick_by_step.values():
+        assert steps == [(0, False), (8, False), (16, True), (24, True), (32, True)]
+    # Calls alternate seat 0, seat 1 per decision; columns are (own kick, opponent kick).
+    assert len(seen) == 10
+    for k in range(5):
+        boosted = 1.0 if 8 * k >= 16 else 0.0
+        np.testing.assert_array_equal(seen[2 * k], np.array([[boosted, 0.0]] * 2, dtype=np.float32))
+        np.testing.assert_array_equal(seen[2 * k + 1], np.array([[0.0, boosted]] * 2, dtype=np.float32))
+
+    applied.clear()
+    torch.manual_seed(0)
+    late = evaluate_policy(ActorCriticNetwork(), "self", num_matches=2, seed=3, max_episode_ticks=40,
+                           p0_boost=("kick",), boost_tick=100)
+    assert late["boost_applied_rate"] == 0.0 and applied == []
+
+
+def _trapped_corner_state() -> GameState:
+    """P1 walled into tile (0, 0) by a brick on (1, 0); P0 on (0, 2): a radius-2 bomb of P0 dooms P1, radius 1 misses."""
+    state = _pillars_only_state()
+    state.grid[1, 0] = TileType.BRICK
+    state.players[1].r, state.players[1].c = 0.5, 0.5
+    state.players[0].r, state.players[0].c = 0.5, 2.5
+    return state
+
+
+def test_evaluate_boost_replaces_masks_and_critic_bits(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The decision at which the boost lands is played from the refreshed critic bits and move masks of both seats."""
+    from bomberman_rl.engine.config import MoveAction
+    from bomberman_rl.training import evaluation
+    from bomberman_rl.training.evaluation import evaluate_policy
+
+    def run(state_factory, boost):
+        class SubstitutedEnv(BombermanMatchEnv):
+            def reset(self, *args, **kwargs):
+                super().reset(*args, **kwargs)
+                self.env.state = state_factory()
+                self.reward_tracker.reset(self.env.state)
+                obs_0, mask_0, obs_1, mask_1 = self.apply_upgrades(0, ())
+                return obs_0, mask_0, obs_1, mask_1, {}
+
+        monkeypatch.setattr(evaluation, "BombermanMatchEnv", SubstitutedEnv)
+        torch.manual_seed(0)
+        net = ActorCriticNetwork()
+        calls: list[tuple[np.ndarray, np.ndarray]] = []
+        original = net.get_action
+
+        def spy(spatial, scalars, move_mask, bomb_mask, **kwargs):
+            calls.append((np.array(kwargs["bits"]).copy(), np.array(move_mask).copy()))
+            return original(spatial, scalars, move_mask, bomb_mask, **kwargs)
+
+        net.get_action = spy  # type: ignore[method-assign]
+        evaluate_policy(net, "self", num_matches=1, seed=0, max_episode_ticks=8, p0_boost=boost, boost_tick=0)
+        return calls[0], calls[1]       # first decision: seat 0, then seat 1
+
+    right = int(MoveAction.RIGHT)
+    (bits_0, _), (bits_1, _) = run(_trapped_corner_state, ())
+    np.testing.assert_array_equal(bits_0, np.array([[0, 0, 0, 0]], dtype=np.float32))
+    np.testing.assert_array_equal(bits_1, np.array([[0, 0, 0, 0]], dtype=np.float32))
+    (bits_0, _), (bits_1, _) = run(_trapped_corner_state, ("blast",))
+    np.testing.assert_array_equal(bits_0, np.array([[0, 0, 1, 0]], dtype=np.float32))
+    np.testing.assert_array_equal(bits_1, np.array([[0, 0, 0, 1]], dtype=np.float32))
+
+    (_, moves_0), _ = run(_boost_state_with_adjacent_bomb, ())
+    assert not moves_0[0, right]
+    (_, moves_0), _ = run(_boost_state_with_adjacent_bomb, ("kick",))
+    assert moves_0[0, right]
+
+
+def test_evaluate_boost_skipped_while_player_0_is_dead(monkeypatch: pytest.MonkeyPatch) -> None:
+    from bomberman_rl.training import evaluation
+    from bomberman_rl.training.evaluation import evaluate_policy
+
+    applied: list[int] = []
+
+    class DyingEnv(BombermanMatchEnv):
+        def apply_upgrades(self, seat, upgrades):
+            applied.append(self.env.state.tick)
+            return super().apply_upgrades(seat, upgrades)
+
+        def step(self, *args, **kwargs):
+            out = super().step(*args, **kwargs)
+            if self.env.state.tick == 8:
+                self.env.state.players[0].alive = False
+            return out
+
+    monkeypatch.setattr(evaluation, "BombermanMatchEnv", DyingEnv)
+    torch.manual_seed(0)
+    res = evaluate_policy(ActorCriticNetwork(), "heuristic", num_matches=2, seed=3, max_episode_ticks=40,
+                          p0_boost=("kick",), boost_tick=8)
+    assert applied == []
+    assert res["boost_applied_rate"] == 0.0
+
+
+def test_evaluate_boost_rejects_bad_arguments() -> None:
+    from bomberman_rl.training.evaluation import evaluate_policy
+
+    net = ActorCriticNetwork()
+    with pytest.raises(ValueError):
+        evaluate_policy(net, "heuristic", num_matches=1, seed=0, max_episode_ticks=8, p0_boost=("laser",))
+    with pytest.raises(ValueError):
+        evaluate_policy(net, "heuristic", num_matches=1, seed=0, max_episode_ticks=8,
+                        p0_boost=("kick",), boost_tick=-1)
+
+
+def test_evaluate_cli_boost_and_json(tmp_path, capsys) -> None:
+    import json
+    import evaluate
+
+    torch.manual_seed(0)
+    ckpt = tmp_path / "checkpoint_gen_0001.pt"
+    torch.save(ActorCriticNetwork().state_dict(), ckpt)
+    out_path = tmp_path / "result.json"
+    base = ["--checkpoint", str(ckpt), "--opponent", "heuristic", "--matches", "2", "--max-ticks", "20",
+            "--seed", "1"]
+
+    assert evaluate.parse_args([]).p0_boost == ()
+    assert evaluate.parse_args([]).boost_tick == 0
+    assert evaluate.parse_args([]).json_out is None
+
+    rc = evaluate.main(base + ["--p0-boost", "kick,blast", "--boost-tick", "0", "--json-out", str(out_path)])
+    capsys.readouterr()
+    assert rc == 0
+    payload = json.loads(out_path.read_text())
+    assert payload["args"]["p0_boost"] == ["kick", "blast"]
+    assert payload["args"]["boost_tick"] == 0
+    assert payload["args"]["matches"] == 2 and payload["args"]["seed"] == 1
+    for key in ("p0_win", "p0_loss", "draw", "kill_rate", "timeout_rate", "boost_applied_rate"):
+        assert key in payload["results"]
+    assert payload["results"]["boost_applied_rate"] == 1.0
+
+    late_path = tmp_path / "late.json"
+    assert evaluate.main(base + ["--p0-boost", "kick", "--boost-tick", "100", "--json-out", str(late_path)]) == 0
+    capsys.readouterr()
+    late = json.loads(late_path.read_text())
+    assert late["args"]["boost_tick"] == 100
+    assert late["results"]["boost_applied_rate"] == 0.0
+
+    plain_path = tmp_path / "plain.json"
+    assert evaluate.main(base + ["--json-out", str(plain_path)]) == 0
+    capsys.readouterr()
+    plain = json.loads(plain_path.read_text())
+    assert plain["args"]["p0_boost"] == []
+    assert "boost_applied_rate" not in plain["results"]
+
+    for bad in (["--p0-boost", "kick,laser"], ["--p0-boost", "kick", "--boost-tick", "-1"]):
+        with pytest.raises(SystemExit) as exc:
+            evaluate.main(base + bad)
+        assert exc.value.code not in (0, None)
+    capsys.readouterr()
+
+
+# ---------------------------------------------------------------------------
 # Decision interval: one env step = up to k physics ticks (hand-solved for gamma = 0.997,
 # base speed 2.5 = 0.125 tiles/tick, BOMB_TIMER = 60 with the placement tick as fuse tick 1)
 # ---------------------------------------------------------------------------
@@ -2628,6 +2996,44 @@ def test_unforced_divergence_flag() -> None:
     eval_res = evaluate_policy(ActorCriticNetwork(), "self", num_matches=2, seed=0, max_episode_ticks=400)
     assert "unforced_divergent_rate" in eval_res and eval_res["unforced_divergent_rate"] >= 0.0
     assert "unforced_fill_deaths" in eval_res and isinstance(eval_res["unforced_fill_deaths"], int)
+
+
+def test_unforced_divergence_respects_flame_guard() -> None:
+    """Contract: movement_model_diverges runs its engine rollout with the per-tick flame guard, so a move
+    held at a burning tile boundary on tick 1 agrees with the filter (divergent=False)."""
+    from bomberman_rl.rl.action_filter import movement_model_diverges
+    from bomberman_rl.rl.observation import compute_danger_map
+
+    noop = (int(MoveAction.NOOP), int(BombAction.NOOP))
+    s = _pillars_only_state()
+    s.grid[:, :] = TileType.PILLAR
+    for tile in ((1, 8), (2, 8), (2, 7), (2, 6), (2, 5), (2, 4), (2, 3), (8, 0)):
+        s.grid[tile] = TileType.EMPTY
+    s.players[0].r, s.players[0].c = 2.1, 8.5
+    s.players[0].speed = 3.5
+    s.players[1].r, s.players[1].c = 8.5, 0.5
+    s.bombs.append(
+        BombState(id=0, owner_id=0, r=2.5, c=8.5, timer=52, blast_radius=1, overlapping_players={0})
+    )
+    s.next_bomb_id = 1
+    s.flame_timer[1, 8] = 1
+    s.flame_owner_mask[1, 8] = 1
+
+    assert movement_model_diverges(s, 0, int(MoveAction.UP), False, 8) is False
+
+    env = _env_with(s, audit_deaths=True, max_episode_ticks=800)
+    env._decision_masks(compute_danger_map(s))
+    done = False
+    step_idx = 0
+    while not done:
+        act0 = (int(MoveAction.UP), 0) if step_idx == 0 else noop
+        _, _, term, trunc, info, _, _, _ = env.step(act0, noop)
+        done = term or trunc
+        step_idx += 1
+        assert step_idx < 20
+    stats = info["match_stats"]
+    assert stats.p0_died and stats.p0_unforced_death is True
+    assert stats.p0_unforced_divergent is False
 
 
 def test_critic_warm_start_matches_actor_values() -> None:
@@ -3758,3 +4164,379 @@ def test_train_cli_gae_lambda_reaches_trainer(tmp_path: Path, monkeypatch) -> No
     monkeypatch.setattr(sys, "argv", base + ["--gae-lambda", "0.8"])
     assert train.main() == 0
     assert built[-1].gae_lambda == 0.8
+
+
+
+# ------------------------------------------------------------------------------------------------
+# Stat-reward mode plumbing and the stat-gain / true-trade / costly-debuff metrics
+# ------------------------------------------------------------------------------------------------
+
+
+def test_cli_stat_reward_flag(tmp_path: Path, monkeypatch) -> None:
+    """Contract: train.py --stat-reward defaults to 'gain', accepts 'pbrs', rejects anything else, and the value
+    reaches every sync env, the showcase env, every auto-reset game, the async constructor and the async worker."""
+    import inspect
+    import threading
+    import multiprocessing as mp
+    import train
+    from bomberman_rl.training import ppo_trainer, vec_env
+
+    monkeypatch.setattr(sys, "argv", ["train.py"])
+    assert train.parse_args().stat_reward == "gain"
+    assert train.parse_args(["--stat-reward", "pbrs"]).stat_reward == "pbrs"
+    assert train.parse_args(["--stat-reward", "gain"]).stat_reward == "gain"
+    with pytest.raises(SystemExit):
+        train.parse_args(["--stat-reward", "both"])
+
+    # Library defaults keep the potential-based mode
+    assert inspect.signature(PPOTrainer).parameters["stat_reward"].default == "pbrs"
+    assert inspect.signature(SyncVectorEnv).parameters["stat_reward"].default == "pbrs"
+    assert inspect.signature(AsyncVectorEnv).parameters["stat_reward"].default == "pbrs"
+    assert inspect.signature(BombermanMatchEnv).parameters["stat_reward"].default == "pbrs"
+    with pytest.raises(ValueError):
+        BombermanMatchEnv(seed=0, stat_reward="bogus")
+
+    for flag, expected in ((None, "gain"), ("gain", "gain"), ("pbrs", "pbrs")):
+        envs: list[BombermanMatchEnv] = []
+
+        class SpyTrainEnv(BombermanMatchEnv):
+            def __init__(self, *args, **kwargs) -> None:
+                super().__init__(*args, **kwargs)
+                envs.append(self)
+
+        monkeypatch.setattr(vec_env, "BombermanMatchEnv", SpyTrainEnv)
+        monkeypatch.setattr(ppo_trainer, "BombermanMatchEnv", SpyTrainEnv)
+        argv = [
+            "train.py", "--total-generations", "1", "--num-envs", "2", "--rollout-steps", "4", "--sync",
+            "--device", "cpu", "--num-epochs", "1", "--minibatch-size", "8",
+            "--checkpoint-dir", str(tmp_path / f"ckpt_{flag}"), "--replays-dir", str(tmp_path / f"rep_{flag}"),
+        ]
+        argv += [] if flag is None else ["--stat-reward", flag]
+        monkeypatch.setattr(sys, "argv", argv)
+        assert train.main() == 0
+        assert len(envs) == 3, "two vectorised environments and one showcase match"
+        assert [e.reward_tracker.stat_reward for e in envs] == [expected] * 3
+
+        # Auto-reset keeps the mode (sudden_death_start=2 ends every match on its second tick)
+        for seed_idx, env in enumerate(envs[:2]):
+            env.sudden_death_start = 2
+            env.env.sudden_death_start = 2
+            env.reset(seed=seed_idx)
+            *_, info, _, _, _ = env.step((0, 0), (0, 0))
+            assert info["final_state"] is not None
+            assert env.env.state.tick == 0
+            assert env.reward_tracker.stat_reward == expected
+
+    # Async path through train.main(): the constructor receives the mode
+    real_async = ppo_trainer.AsyncVectorEnv
+    for flag, expected in (("gain", "gain"), ("pbrs", "pbrs")):
+        async_calls: list[dict[str, Any]] = []
+
+        class SpyAsyncEnv(real_async):
+            def __init__(self, *args, **kwargs) -> None:
+                async_calls.append(dict(kwargs))
+                super().__init__(*args, **kwargs)
+
+        monkeypatch.setattr(ppo_trainer, "AsyncVectorEnv", SpyAsyncEnv)
+        argv = [
+            "train.py", "--total-generations", "1", "--num-envs", "2", "--rollout-steps", "4", "--device", "cpu",
+            "--num-epochs", "1", "--minibatch-size", "8", "--stat-reward", flag,
+            "--checkpoint-dir", str(tmp_path / f"async_ckpt_{flag}"), "--replays-dir", str(tmp_path / f"async_rep_{flag}"),
+        ]
+        monkeypatch.setattr(sys, "argv", argv)
+        assert train.main() == 0
+        assert len(async_calls) == 1
+        assert async_calls[0]["stat_reward"] == expected
+
+    # AsyncVectorEnv hands the mode to every worker process: capture the worker arguments without forking
+    for expected in ("gain", "pbrs"):
+        spawned: list[tuple[Any, tuple]] = []
+
+        class FakeProcess:
+            def __init__(self, target, args, daemon):
+                spawned.append((target, args))
+
+            def start(self):
+                pass
+
+            def join(self, timeout=None):
+                pass
+
+            def is_alive(self):
+                return False
+
+        class FakeContext:
+            Process = FakeProcess
+
+        monkeypatch.setattr(vec_env.mp, "get_context", lambda *_: FakeContext())
+        avec = AsyncVectorEnv(num_envs=3, seed=0, stat_reward=expected)
+        avec.close()
+        assert len(spawned) == 3
+        for target, args in spawned:
+            assert target is vec_env._worker_fn
+            assert inspect.signature(target).bind(*args).arguments["stat_reward"] == expected
+    monkeypatch.undo()
+
+    # The worker builds its environment with the mode
+    built: list[BombermanMatchEnv] = []
+
+    class SpyWorkerEnv(BombermanMatchEnv):
+        def __init__(self, *args, **kwargs) -> None:
+            super().__init__(*args, **kwargs)
+            built.append(self)
+
+    with pytest.MonkeyPatch.context() as mp_patch:
+        mp_patch.setattr(vec_env, "BombermanMatchEnv", SpyWorkerEnv)
+        for expected in ("gain", "pbrs"):
+            parent, child = mp.Pipe()
+            thread = threading.Thread(
+                target=vec_env._worker_fn,
+                args=(child, 0, 0.0, 8, 0.997, (1.0, 0.0, 0.0), 8, None, False, expected),
+            )
+            thread.start()
+            parent.send(("close", None))
+            thread.join(timeout=10)
+            assert not thread.is_alive()
+            assert built[-1].reward_tracker.stat_reward == expected
+
+
+def _ko_state(builder_tiebreak: bool = True, sudden_death_start: int | None = None) -> GameState:
+    state = GameState.create_initial(
+        seed=0, sudden_death_start=sudden_death_start, double_ko_tiebreak=builder_tiebreak
+    )
+    state.grid[state.grid == TileType.BRICK] = TileType.EMPTY
+    return state
+
+
+def _set_tile(state: GameState, pid: int, tile: tuple[int, int]) -> None:
+    state.players[pid].r = tile[0] + 0.5
+    state.players[pid].c = tile[1] + 0.5
+
+
+def _add_bomb(state: GameState, owner: int, tile: tuple[int, int], timer: int, radius: int = 1) -> None:
+    state.bombs.append(
+        BombState(id=state.next_bomb_id, owner_id=owner, r=tile[0] + 0.5, c=tile[1] + 0.5, timer=timer, blast_radius=radius)
+    )
+    state.next_bomb_id += 1
+
+
+def _run_one_decision(
+    state: GameState, stat_reward: str = "pbrs", opponent_mix=(1.0, 0.0, 0.0), gamma: float = 0.997
+) -> BombermanMatchEnv:
+    """A match environment whose current game is ``state`` (decision interval 1)."""
+    env = BombermanMatchEnv(
+        seed=0, opponent_mix=opponent_mix, decision_interval=1, stat_reward=stat_reward, gamma=gamma,
+        sudden_death_start=state.sudden_death_start, double_ko_tiebreak=state.double_ko_tiebreak,
+    )
+    env.reset(seed=0)
+    env.env.state = state
+    env.reward_tracker.reset(state)
+    return env
+
+
+def test_double_ko_true_trade_classification() -> None:
+    """Contract: MatchStats.double_ko_true_trade is True only for a double KO in which each player's elimination
+    mask holds the opponent's bit and not its own, neither dying to the fill."""
+    from bomberman_rl.engine.physics import BombermanPhysics
+    noop = [(0, 0), (0, 0)]
+
+    def play(state: GameState) -> tuple[MatchStats, GameState]:
+        env = _run_one_decision(state)
+        _, _, terminated, truncated, info, _, _, _ = env.step((0, 0), (0, 0))
+        assert terminated
+        ms = info["match_stats"]
+        assert ms.double_ko is True
+        return ms, info["final_state"]
+
+    # True trade: P1's bomb kills P0 (mask 0b10) and P0's bomb kills P1 (mask 0b01)
+    s = _ko_state()
+    _set_tile(s, 0, (0, 0)); _set_tile(s, 1, (4, 4))
+    _add_bomb(s, 1, (0, 1), 2); _add_bomb(s, 0, (4, 3), 2)
+    BombermanPhysics.step(s, noop)
+    ms, final = play(s)
+    assert (final.players[0].elimination_mask, final.players[1].elimination_mask) == (2, 1)
+    assert ms.double_ko_true_trade is True
+
+    # Self-elimination: both stand in P0's blast, P0's own mask is 0b01
+    s = _ko_state()
+    _set_tile(s, 0, (0, 0)); _set_tile(s, 1, (0, 2))
+    s.players[0].blast_radius = 2
+    _add_bomb(s, 0, (0, 1), 2, radius=2)
+    BombermanPhysics.step(s, noop)
+    ms, final = play(s)
+    assert (final.players[0].elimination_mask, final.players[1].elimination_mask) == (1, 1)
+    assert ms.double_ko_true_trade is False
+
+    # Fill death: P0 dies to the fill at (0, 0) while its own bomb kills P1
+    s = _ko_state(sudden_death_start=2400)
+    s.tick = 2398
+    _set_tile(s, 0, (0, 0)); _set_tile(s, 1, (4, 4))
+    s.players[0].max_bombs = 2
+    _add_bomb(s, 0, (4, 3), 2)
+    BombermanPhysics.step(s, noop)
+    ms, final = play(s)
+    assert final.players[0].eliminated_by == ELIMINATED_BY_FILL and final.players[1].elimination_mask == 1
+    assert ms.double_ko_true_trade is False
+
+    # One mask carries both bits: P0 stands in the overlap of P1's and its own bomb, P1 dies to P0's bomb
+    s = _ko_state()
+    _set_tile(s, 0, (0, 0)); _set_tile(s, 1, (0, 2))
+    _add_bomb(s, 0, (0, 1), 2); _add_bomb(s, 1, (1, 0), 2)
+    BombermanPhysics.step(s, noop)
+    ms, final = play(s)
+    assert (final.players[0].elimination_mask, final.players[1].elimination_mask) == (3, 1)
+    assert ms.double_ko_true_trade is False
+
+    # A single death is never a double KO and never a true trade
+    s = _ko_state()
+    _set_tile(s, 0, (0, 0)); _set_tile(s, 1, (8, 8))
+    _add_bomb(s, 1, (0, 1), 2)
+    BombermanPhysics.step(s, noop)
+    env = _run_one_decision(s)
+    _, _, terminated, _, info, _, _, _ = env.step((0, 0), (0, 0))
+    assert terminated and info["match_stats"].double_ko is False
+    assert info["match_stats"].double_ko_true_trade is False
+
+
+def test_is_true_trade_on_hand_built_players() -> None:
+    """Contract: is_true_trade holds only when both players are dead, both to flames, player 0's mask is exactly the
+    opponent's bit and player 1's exactly the opponent's bit (neither carries its own bit, neither is a fill death)."""
+    from types import SimpleNamespace
+    from bomberman_rl.engine.state import ELIMINATED_BY_FLAME
+    from bomberman_rl.training.diagnostics import is_true_trade
+
+    def players(alive0, by0, mask0, alive1, by1, mask1):
+        p0, p1 = PlayerState(id=0, r=0.5, c=0.5), PlayerState(id=1, r=8.5, c=8.5)
+        p0.alive, p0.eliminated_by, p0.elimination_mask = alive0, by0, mask0
+        p1.alive, p1.eliminated_by, p1.elimination_mask = alive1, by1, mask1
+        return SimpleNamespace(players=[p0, p1])
+
+    flame, fill = ELIMINATED_BY_FLAME, ELIMINATED_BY_FILL
+    assert is_true_trade(players(False, flame, 0b10, False, flame, 0b01)) is True
+    assert is_true_trade(players(False, flame, 0b01, False, flame, 0b01)) is False   # P0 killed itself
+    assert is_true_trade(players(False, flame, 0b10, False, flame, 0b10)) is False   # P1 killed itself
+    assert is_true_trade(players(False, flame, 0b11, False, flame, 0b01)) is False   # P0's mask carries both bits
+    assert is_true_trade(players(False, flame, 0b10, False, flame, 0b11)) is False   # P1's mask carries both bits
+    assert is_true_trade(players(False, flame, 0b00, False, flame, 0b01)) is False   # no owner bit at all
+    assert is_true_trade(players(False, fill, 0b10, False, flame, 0b01)) is False    # P0 died to the fill
+    assert is_true_trade(players(False, flame, 0b10, False, fill, 0b01)) is False    # P1 died to the fill
+    assert is_true_trade(players(True, flame, 0b10, False, flame, 0b01)) is False    # P0 alive
+    assert is_true_trade(players(False, flame, 0b10, True, flame, 0b01)) is False    # P1 alive
+
+
+def test_costly_debuff_counts_only_pickups_that_change_a_stat() -> None:
+    """Contract: p{i}_costly_debuffs counts debuff pickups that lowered a stat: BLAST_DOWN at radius 1 and
+    BOMB_DOWN at one bomb count 0, at radius 3 and three bombs count 1."""
+    cases = (
+        (0, PowerUpType.BLAST_DOWN, "blast_radius", 1, 0),
+        (0, PowerUpType.BLAST_DOWN, "blast_radius", 3, 1),
+        (0, PowerUpType.BOMB_DOWN, "max_bombs", 1, 0),
+        (0, PowerUpType.BOMB_DOWN, "max_bombs", 3, 1),
+        (1, PowerUpType.BLAST_DOWN, "blast_radius", 2, 1),
+        (1, PowerUpType.BOMB_DOWN, "max_bombs", 1, 0),
+    )
+    for seat, powerup, attr, level, expected in cases:
+        state = _ko_state()
+        _set_tile(state, 0, (0, 0)); _set_tile(state, 1, (8, 8))
+        setattr(state.players[seat], attr, level)
+        tile = (0, 0) if seat == 0 else (8, 8)
+        state.powerups[tile] = powerup
+        env = _run_one_decision(state)
+        env.step((0, 0), (0, 0))
+        stats = env._match_stats
+        assert getattr(stats, f"p{seat}_debuffs_collected") == 1
+        assert getattr(stats, f"p{seat}_costly_debuffs") == expected
+        assert getattr(stats, f"p{1 - seat}_costly_debuffs") == 0
+
+    # A buff pickup is not a debuff
+    state = _ko_state()
+    _set_tile(state, 0, (0, 0)); _set_tile(state, 1, (8, 8))
+    state.powerups[0, 0] = PowerUpType.BLAST_UP
+    env = _run_one_decision(state)
+    env.step((0, 0), (0, 0))
+    assert env._match_stats.p0_costly_debuffs == 0 and env._match_stats.p0_buffs_collected == 1
+
+
+def test_match_stats_accumulate_stat_gain_per_seat(monkeypatch) -> None:
+    """Contract: MatchStats.p{i}_stat_gain sums the seat's stat_gain component over the match (0 in pbrs mode) and
+    heuristic_opponent marks a scripted seat 1."""
+    from bomberman_rl.rl import rewards
+
+    monkeypatch.setattr(rewards, "GAIN_WEIGHT_KICK", 0.10)
+    monkeypatch.setattr(rewards, "GAIN_WEIGHT_PASS", 0.02)
+    for mode, expected_0, expected_1 in (("gain", 0.10, 0.02), ("pbrs", 0.0, 0.0)):
+        state = _ko_state()
+        _set_tile(state, 0, (0, 0)); _set_tile(state, 1, (8, 8))
+        state.powerups[0, 0] = PowerUpType.KICK
+        state.powerups[8, 8] = PowerUpType.BOMB_PASS
+        env = _run_one_decision(state, stat_reward=mode)
+        env.step((0, 0), (0, 0))
+        env.step((0, 0), (0, 0))
+        assert env._match_stats.p0_stat_gain == pytest.approx(expected_0, abs=1e-12)
+        assert env._match_stats.p1_stat_gain == pytest.approx(expected_1, abs=1e-12)
+        assert env._match_stats.heuristic_opponent is False
+
+    # The flag follows the opponent sampled for the current match, including after an auto-reset
+    for mix, expected in (((0.0, 0.0, 1.0), True), ((1.0, 0.0, 0.0), False)):
+        env = BombermanMatchEnv(seed=0, opponent_mix=mix, sudden_death_start=2)
+        env.reset(seed=0)
+        assert env._match_stats.heuristic_opponent is expected
+        *_, info, _, _, _ = env.step((0, 0), (0, 0))
+        assert info["final_state"] is not None
+        assert env._match_stats.heuristic_opponent is expected
+
+
+def test_true_trade_costly_debuff_and_stat_gain_aggregation() -> None:
+    """Contract: double_ko_true_trade_rate is true-trade matches over all matches, costly_debuffs sums player 0's
+    costly pickups, stat_gain_per_seat_match averages over policy seats (both unless seat 1 is the heuristic),
+    and the evaluation summary reports the per-match true-trade rate and player 0's costly debuffs per match."""
+    from bomberman_rl.training.evaluation import summarize_evaluation_metrics
+
+    matches = [
+        MatchStats(double_ko=True, double_ko_true_trade=True, p0_costly_debuffs=1, p1_costly_debuffs=4,
+                   p0_stat_gain=0.10, p1_stat_gain=0.20),
+        MatchStats(double_ko=True, double_ko_true_trade=False, p0_costly_debuffs=0,
+                   p0_stat_gain=-0.05, p1_stat_gain=0.15),
+        MatchStats(winner=0, p0_costly_debuffs=2, p0_stat_gain=0.30, p1_stat_gain=0.50, heuristic_opponent=True),
+        MatchStats(winner=1),
+    ]
+    diagnostics = BehaviorDiagnostics()
+    for m in matches:
+        diagnostics.record_match(m)
+    metrics = diagnostics.compute_metrics(0)
+    assert metrics["double_ko_true_trade_rate"] == 0.25
+    assert metrics["double_ko_rate"] == 0.5
+    assert metrics["costly_debuffs"] == 3
+    # policy seats: 2 + 2 + 1 + 2 = 7; gains 0.10 + 0.20 - 0.05 + 0.15 + 0.30 + 0 + 0 = 0.70 -> 0.1
+    assert metrics["stat_gain_per_seat_match"] == pytest.approx(0.10, abs=1e-12)
+
+    empty = BehaviorDiagnostics().compute_metrics(0)
+    assert empty["double_ko_true_trade_rate"] == 0.0
+    assert empty["costly_debuffs"] == 0
+    assert empty["stat_gain_per_seat_match"] == 0.0
+
+    summary = summarize_evaluation_metrics(matches)
+    assert summary["double_ko_true_trade_rate"] == 0.25
+    assert summary["p0_costly_debuff_per_match"] == 0.75
+    empty_summary = summarize_evaluation_metrics([])
+    assert empty_summary["double_ko_true_trade_rate"] == 0.0
+    assert empty_summary["p0_costly_debuff_per_match"] == 0.0
+
+
+def test_generation_reports_stat_gain_metrics(tmp_path: Path, capsys) -> None:
+    """Contract: metrics.jsonl and the generation log line carry double_ko_true_trade_rate, costly_debuffs and
+    stat_gain_per_seat_match."""
+    import json
+
+    trainer = PPOTrainer(
+        num_envs=2, rollout_steps=16, total_generations=1, checkpoint_dir=str(tmp_path / "ck"),
+        replays_dir=str(tmp_path / "rp"), use_async=False, seed=3, stat_reward="gain",
+    )
+    trainer.train(generations=1)
+    trainer.close()
+    out = capsys.readouterr().out
+    row = json.loads((tmp_path / "ck" / "metrics.jsonl").read_text().strip().splitlines()[-1])
+    assert isinstance(row["double_ko_true_trade_rate"], float)
+    assert isinstance(row["costly_debuffs"], int)
+    assert isinstance(row["stat_gain_per_seat_match"], float)
+    assert "StatGain/seat" in out and "TrueTrade" in out and "CostlyDebuffs" in out

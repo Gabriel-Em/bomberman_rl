@@ -1073,6 +1073,301 @@ def test_reward_tracker_rejects_invalid_gamma(bad_gamma: float) -> None:
         RewardTracker(gamma=bad_gamma)
 
 
+# ------------------------------------------------------------------------------------------------
+# Stat-gain reward mode
+# ------------------------------------------------------------------------------------------------
+
+_GAIN_TEST_WEIGHTS = {
+    "GAIN_WEIGHT_KICK": 0.10,
+    "GAIN_WEIGHT_BLAST": 0.05,
+    "GAIN_WEIGHT_BOMBS": 0.04,
+    "GAIN_WEIGHT_SPEED": 0.03,
+    "GAIN_WEIGHT_PASS": 0.02,
+}
+
+
+@pytest.fixture
+def gain_weights(monkeypatch: pytest.MonkeyPatch) -> dict[str, float]:
+    """Hand-chosen gain weights (sum 0.24) so expected literals do not depend on the shipped values."""
+    from bomberman_rl.rl import rewards
+
+    for name, value in _GAIN_TEST_WEIGHTS.items():
+        monkeypatch.setattr(rewards, name, value)
+    return dict(_GAIN_TEST_WEIGHTS)
+
+
+def _load_fixture_module(name: str):
+    spec = importlib.util.spec_from_file_location(name, FIXTURE_DIR / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _gain_step(tracker: RewardTracker, before: GameState, after: GameState, done: bool = False):
+    return tracker.step(before, [(0, 0), (0, 0)], after, done, False)
+
+
+def test_stat_gain_literals(gain_weights: dict[str, float]) -> None:
+    """Contract: gain mode pays Phi_g(s') - Phi_g(s) per transition, where Phi_g counts only the first step of
+    each stat (blast, bombs, speed) plus kick and pass; shield is excluded; no discount, no terminal zeroing."""
+    tracker = RewardTracker(gamma=0.5, stat_reward="gain")  # gamma must not influence the gain
+    base = _pillars_only_state()
+
+    def pay(mutate, start: GameState) -> tuple[float, GameState]:
+        tracker.reset(start)
+        after = start.clone()
+        mutate(after.players[0])
+        _, tel = _gain_step(tracker, start, after)
+        assert tel["player_0"]["pbrs_stats"] == 0.0
+        assert tel["player_1"]["stat_gain"] == 0.0
+        assert tel["player_0"]["total"] == tel["player_0"]["stat_gain"]
+        return tel["player_0"]["stat_gain"], after
+
+    # No change pays exactly 0
+    paid, s = pay(lambda p: None, base)
+    assert paid == 0.0
+    # kick, pass
+    paid, s_kick = pay(lambda p: setattr(p, "can_kick", True), s)
+    assert paid == pytest.approx(0.10, abs=1e-12)
+    paid, s_pass = pay(lambda p: setattr(p, "bomb_pass", True), s_kick)
+    assert paid == pytest.approx(0.02, abs=1e-12)
+    # Blast 1 -> 2 pays w_blast, 2 -> 3 pays 0, 3 -> 2 pays 0, 2 -> 1 pays -w_blast
+    paid, s_b2 = pay(lambda p: setattr(p, "blast_radius", 2), s_pass)
+    assert paid == pytest.approx(0.05, abs=1e-12)
+    paid, s_b3 = pay(lambda p: setattr(p, "blast_radius", 3), s_b2)
+    assert paid == 0.0
+    paid, s_b2b = pay(lambda p: setattr(p, "blast_radius", 2), s_b3)
+    assert paid == 0.0
+    paid, s_b1 = pay(lambda p: setattr(p, "blast_radius", 1), s_b2b)
+    assert paid == pytest.approx(-0.05, abs=1e-12)
+    # MAX_BLAST from radius 1 pays w_blast once, not 7 times
+    paid, s_max = pay(lambda p: BombermanPhysics.apply_powerup(p, PowerUpType.MAX_BLAST), s_b1)
+    assert s_max.players[0].blast_radius == 8
+    assert paid == pytest.approx(0.05, abs=1e-12)
+    # BLAST_DOWN at radius 1 pays 0
+    paid, _ = pay(lambda p: BombermanPhysics.apply_powerup(p, PowerUpType.BLAST_DOWN), s_b1)
+    assert paid == 0.0
+    # Bombs 1 -> 2 pays w_bomb, 2 -> 3 pays 0, BOMB_DOWN at 1 pays 0
+    paid, s_m2 = pay(lambda p: setattr(p, "max_bombs", 2), s_b1)
+    assert paid == pytest.approx(0.04, abs=1e-12)
+    paid, _ = pay(lambda p: setattr(p, "max_bombs", 3), s_m2)
+    assert paid == 0.0
+    paid, _ = pay(lambda p: BombermanPhysics.apply_powerup(p, PowerUpType.BOMB_DOWN), s_b1)
+    assert paid == 0.0
+    # Speed 2.5 -> 3.0 pays w_speed, 3.0 -> 3.5 pays 0
+    paid, s_v3 = pay(lambda p: setattr(p, "speed", 3.0), s_b1)
+    assert paid == pytest.approx(0.03, abs=1e-12)
+    paid, _ = pay(lambda p: setattr(p, "speed", 3.5), s_v3)
+    assert paid == 0.0
+    # Shield pays 0 (and so does its expiry)
+    paid, s_sh = pay(lambda p: setattr(p, "shield_timer", 100), s_b1)
+    assert paid == 0.0
+    paid, _ = pay(lambda p: setattr(p, "shield_timer", 0), s_sh)
+    assert paid == 0.0
+
+
+def test_stat_gain_is_not_zeroed_at_terminal(gain_weights: dict[str, float]) -> None:
+    """Contract: the terminal transition pays Phi_g(s') - Phi_g(s) like any other; a death with unchanged
+    stats pays 0 stat_gain (not -Phi_g), and a pickup on the terminal tick is still paid."""
+    start = _pillars_only_state()
+    start.players[0].can_kick = True
+    start.players[0].blast_radius = 3  # Phi_g = 0.10 + 0.05 = 0.15
+    tracker = RewardTracker(stat_reward="gain")
+    tracker.reset(start)
+
+    dead = start.clone()
+    dead.players[0].alive = False
+    rewards, tel = _gain_step(tracker, start, dead, done=True)
+    assert tel["player_0"]["stat_gain"] == 0.0
+    assert tel["player_0"]["loss"] == -1.0
+    assert rewards["player_0"] == -1.0
+    assert tel["player_1"]["win"] == 1.0
+    assert rewards["player_1"] == 1.0
+
+    # Pickup on the terminal tick: kick for player 1 while player 0 dies
+    tracker.reset(start)
+    dead_and_pickup = dead.clone()
+    dead_and_pickup.players[1].bomb_pass = True
+    rewards, tel = _gain_step(tracker, start, dead_and_pickup, done=True)
+    assert tel["player_1"]["stat_gain"] == pytest.approx(0.02, abs=1e-12)
+    assert rewards["player_1"] == pytest.approx(1.0 + 0.02, abs=1e-12)
+
+    # The same death in pbrs mode zeroes the potential: -Phi
+    tracker_pbrs = RewardTracker(stat_reward="pbrs")
+    tracker_pbrs.reset(start)
+    _, tel_pbrs = _gain_step(tracker_pbrs, start, dead, done=True)
+    assert tel_pbrs["player_0"]["pbrs_stats"] == pytest.approx(-(0.06 + 0.06), abs=1e-12)
+    assert tel_pbrs["player_0"]["stat_gain"] == 0.0
+
+
+def test_stat_gain_seeds_from_initial_state(gain_weights: dict[str, float]) -> None:
+    """Contract: reset(initial_state) seeds the previous gain potential, so a first transition without a stat
+    change pays 0 even when the initial stats are upgraded."""
+    start = _pillars_only_state()
+    start.players[0].can_kick = True
+    start.players[1].blast_radius = 4
+    tracker = RewardTracker(stat_reward="gain")
+    tracker.reset(start)
+    _, tel = _gain_step(tracker, start, start.clone())
+    assert tel["player_0"]["stat_gain"] == 0.0
+    assert tel["player_1"]["stat_gain"] == 0.0
+    # Unseeded reset starts from 0 potential
+    tracker.reset()
+    _, tel = _gain_step(tracker, start, start.clone())
+    assert tel["player_0"]["stat_gain"] == pytest.approx(0.10, abs=1e-12)
+    assert tel["player_1"]["stat_gain"] == pytest.approx(0.05, abs=1e-12)
+
+
+def test_stat_gain_sums_to_capped_potential_difference(gain_weights: dict[str, float]) -> None:
+    """Property: over a seeded 3 000-tick match with power-ups re-seeded every 40 ticks and each seat holding a random move for 12 ticks at a time, the per-seat sum of
+    stat_gain equals Phi_g(final stats) - Phi_g(initial stats) (hand-evaluated here) and stays within +-sum(w)."""
+    from bomberman_rl.engine.env import BombermanEnv
+
+    env = BombermanEnv(seed=3, max_ticks=3000)
+    state = env.state
+    tracker = RewardTracker(stat_reward="gain")
+    tracker.reset(state)
+    cycle = (
+        PowerUpType.BLAST_UP, PowerUpType.BLAST_DOWN, PowerUpType.KICK, PowerUpType.SPEED_UP,
+        PowerUpType.BOMB_UP, PowerUpType.BOMB_DOWN, PowerUpType.BOMB_PASS, PowerUpType.SHIELD,
+        PowerUpType.MAX_BLAST,
+    )
+    empty_tiles = [
+        (r, c) for r in range(GRID_SIZE) for c in range(GRID_SIZE)
+        if state.grid[r, c] == TileType.EMPTY and (r, c) not in ((0, 0), (8, 8))
+    ]
+    rng = np.random.RandomState(5)
+    sums = np.zeros(2)
+    seen_positive = [False, False]
+    seen_negative = [False, False]
+    ticks = 0
+    for ticks in range(1, 3001):
+        if (ticks - 1) % 40 == 0:
+            for i, (r, c) in enumerate(empty_tiles):
+                env.state.powerups[r, c] = cycle[(i + ticks // 40) % len(cycle)]
+        if (ticks - 1) % 12 == 0:
+            moves = [int(rng.randint(0, 5)) for _ in range(2)]
+        actions = [(moves[0], 0), (moves[1], 0)]
+        before = env.state.clone()
+        _, _, terminated, truncated, _ = env.step(actions)
+        _, tel = tracker.step(before, actions, env.state, terminated, truncated)
+        for pid in (0, 1):
+            g = tel[f"player_{pid}"]["stat_gain"]
+            sums[pid] += g
+            seen_positive[pid] |= g > 0.0
+            seen_negative[pid] |= g < 0.0
+        if terminated or truncated:
+            break
+    assert ticks == 3000
+    assert all(seen_positive) and all(seen_negative)
+
+    w = gain_weights
+    for pid in (0, 1):
+        p = env.state.players[pid]
+        phi = (
+            w["GAIN_WEIGHT_BLAST"] * (1 if p.blast_radius >= 2 else 0)
+            + w["GAIN_WEIGHT_BOMBS"] * (1 if p.max_bombs >= 2 else 0)
+            + w["GAIN_WEIGHT_SPEED"] * (1 if p.speed >= 3.0 else 0)
+            + w["GAIN_WEIGHT_KICK"] * (1 if p.can_kick else 0)
+            + w["GAIN_WEIGHT_PASS"] * (1 if p.bomb_pass else 0)
+        )
+        assert sums[pid] == pytest.approx(phi, abs=1e-12)
+        assert -0.24 <= sums[pid] <= 0.24
+
+
+def test_gain_mode_has_no_pbrs_and_vice_versa(gain_weights: dict[str, float]) -> None:
+    """Contract: pbrs_stats is 0 on every tick in gain mode, and stat_gain is 0 on every tick in pbrs mode."""
+    steps = (
+        lambda p: setattr(p, "blast_radius", 2),
+        lambda p: setattr(p, "can_kick", True),
+        lambda p: setattr(p, "blast_radius", 1),
+        lambda p: setattr(p, "speed", 3.0),
+        lambda p: setattr(p, "shield_timer", 50),
+        lambda p: None,
+    )
+    for mode in ("gain", "pbrs"):
+        tracker = RewardTracker(stat_reward=mode)
+        state = _pillars_only_state()
+        tracker.reset(state)
+        nonzero = 0
+        for mutate in steps:
+            after = state.clone()
+            mutate(after.players[0])
+            _, tel = _gain_step(tracker, state, after)
+            for pid in (0, 1):
+                other = tel[f"player_{pid}"]["pbrs_stats" if mode == "gain" else "stat_gain"]
+                assert other == 0.0
+            nonzero += int(tel["player_0"]["stat_gain" if mode == "gain" else "pbrs_stats"] != 0.0)
+            state = after
+        assert nonzero >= 4
+
+
+def test_stat_reward_mode_validation_and_component_layout() -> None:
+    """Contract: modes are 'pbrs' (default) and 'gain'; anything else raises. stat_gain is a reward component that
+    precedes the trailing 'total'."""
+    from bomberman_rl.rl.rewards import REWARD_COMPONENTS, PlayerRewardLog
+
+    assert RewardTracker().stat_reward == "pbrs"
+    assert RewardTracker(stat_reward="gain").stat_reward == "gain"
+    for bad in ("", "PBRS", "both", None, 1):
+        with pytest.raises(ValueError):
+            RewardTracker(stat_reward=bad)  # type: ignore[arg-type]
+    assert REWARD_COMPONENTS == (
+        "win", "loss", "draw", "brick_destruction", "pbrs_stats", "stat_gain", "total",
+    )
+    log = PlayerRewardLog(win=1.0, stat_gain=0.25, total=1.25)
+    assert log.as_dict()["stat_gain"] == 0.25
+
+
+def test_pbrs_mode_bit_identical() -> None:
+    """Contract: the default mode and stat_reward='pbrs' reproduce the per-tick rewards recorded before the gain
+    mode existed, exactly, for a seeded 200-tick match with every tile carrying a power-up."""
+    import json
+
+    generator = _load_fixture_module("generate_reward_pbrs_golden")
+    golden = json.loads((FIXTURE_DIR / "reward_pbrs_head.json").read_text())
+    assert golden["ticks"] == 200
+    for kwargs in ({}, {"stat_reward": "pbrs"}):
+        fresh = generator.run_reference_match(**kwargs)
+        assert fresh["ticks"] == golden["ticks"]
+        assert fresh["rows"] == golden["rows"]
+
+
+def test_gain_weights_bounded() -> None:
+    """Contract: gain weights are non-negative, sum to at most 0.5, take the approved values, and there is no
+    shield weight; the import-time validation rejects a violating set."""
+    from bomberman_rl.rl import rewards
+
+    names = ("GAIN_WEIGHT_BLAST", "GAIN_WEIGHT_BOMBS", "GAIN_WEIGHT_SPEED", "GAIN_WEIGHT_KICK", "GAIN_WEIGHT_PASS")
+    values = {n: getattr(rewards, n) for n in names}
+    assert all(v >= 0.0 for v in values.values())
+    assert sum(values.values()) <= 0.5
+    assert values == {
+        "GAIN_WEIGHT_BLAST": 0.05, "GAIN_WEIGHT_BOMBS": 0.0, "GAIN_WEIGHT_SPEED": 0.0,
+        "GAIN_WEIGHT_KICK": 0.12, "GAIN_WEIGHT_PASS": 0.10,
+    }
+    assert not hasattr(rewards, "GAIN_WEIGHT_SHIELD")
+
+    # The module validates its own constants at import
+    source = Path(rewards.__file__).read_text()
+    over_budget = source.replace("GAIN_WEIGHT_KICK: float = 0.12", "GAIN_WEIGHT_KICK: float = 0.60")
+    assert over_budget != source
+    with pytest.raises(ValueError):
+        exec(compile(over_budget, rewards.__file__, "exec"), {"__name__": "rewards_over_budget"})
+
+    rewards.validate_gain_weights(0.5, 0.0, 0.0, 0.0, 0.0)  # boundary: sum == 0.5 is allowed
+    rewards.validate_gain_weights(0.0, 0.0, 0.0, 0.0, 0.0)
+    for bad in (
+        (0.2, 0.1, 0.1, 0.1, 0.0101),  # sum 0.5101
+        (0.5, 0.0, 0.0, 0.1, 0.0),
+        (-0.01, 0.0, 0.0, 0.1, 0.0),
+        (float("nan"), 0.0, 0.0, 0.0, 0.0),
+        (float("inf"), 0.0, 0.0, 0.0, 0.0),
+    ):
+        with pytest.raises(ValueError):
+            rewards.validate_gain_weights(*bad)
+
+
 FIXTURE_DIR = Path(__file__).parent / "fixtures"
 GOLDEN = FIXTURE_DIR / "hot_path_golden.npz"
 
@@ -2092,6 +2387,52 @@ def test_long_flame_hold_is_kept() -> None:
         assert bool(masks["move_mask"][int(MoveAction.UP)]), f"f={f} over-pruned UP"
         assert bool(masks["move_mask"][int(MoveAction.LEFT)])
         assert doomed is False
+
+
+def test_flame_refuge_requires_expired_flame() -> None:
+    """Contract: a burning tile with no pending bomb/fill is a refuge at boundary t only once t >= flame_end."""
+    from bomberman_rl.rl.action_filter import prune_committed_fatal_actions
+
+    # 1. Shield covers ticks 1..8; flame_timer=10 still burns on tick 9, so NOOP is fatal while RIGHT escapes.
+    s = _pillars_only_state()
+    s.grid[:, :] = TileType.PILLAR
+    for tile in ((2, 2), (2, 3), (8, 0)):
+        s.grid[tile] = TileType.EMPTY
+    _place(s, 0, (2, 2))
+    _place(s, 1, (8, 0))
+    s.players[0].shield_timer = 8
+    s.flame_timer[2, 2] = 10
+    s.flame_owner_mask[2, 2] = 2
+    _, masks, pruned, doomed = _base_and_pruned(s, 0)
+    assert not bool(masks["move_mask"][int(MoveAction.NOOP)])
+    assert bool(masks["move_mask"][int(MoveAction.RIGHT)])
+    assert pruned is True and doomed is False
+
+    # Boundary f=8: flame expires on tick 8 (the last shielded tick), so NOOP survives.
+    s_ok = s.clone()
+    s_ok.flame_timer[2, 2] = 8
+    _, masks_ok, pruned_ok, doomed_ok = _base_and_pruned(s_ok, 0)
+    assert bool(masks_ok["move_mask"][int(MoveAction.NOOP)])
+    assert pruned_ok is False and doomed_ok is False
+
+    # 2. Arrival at burning dead-end (2,2) at t=4 (k=4, shield=8) must not treat (2,2) as a refuge in _decision_escape.
+    s_esc = _pillars_only_state()
+    s_esc.grid[:, :] = TileType.PILLAR
+    for tile in ((1, 1), (2, 0), (2, 1), (2, 2), (8, 0)):
+        s_esc.grid[tile] = TileType.EMPTY
+    _place(s_esc, 0, (2, 1))
+    _place(s_esc, 1, (8, 0))
+    s_esc.players[0].speed = 5.0
+    s_esc.players[0].shield_timer = 8
+    s_esc.flame_timer[2, 2] = 10
+    s_esc.flame_owner_mask[2, 2] = 2
+    _bomb(s_esc, 1, (2, 0), timer=10, radius=1)
+    danger = compute_danger_map(s_esc)
+    base = SafetyActionFilter().get_action_mask(s_esc, 0, ego_perspective=True, danger_map=danger)
+    masks_esc, pruned_esc, doomed_esc = prune_committed_fatal_actions(s_esc, 0, base, danger, 4)
+    assert not bool(masks_esc["move_mask"][int(MoveAction.RIGHT)])
+    assert bool(masks_esc["move_mask"][int(MoveAction.UP)])
+    assert pruned_esc is True and doomed_esc is False
 
 
 def test_movement_model_matches_engine_through_flames() -> None:

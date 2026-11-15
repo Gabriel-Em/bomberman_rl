@@ -176,6 +176,7 @@ class PPOTrainer:
         decision_interval: int = DECISION_INTERVAL_TICKS,
         sudden_death_start: int | None = None,
         double_ko_tiebreak: bool = False,
+        stat_reward: str = "pbrs",
     ) -> None:
         self.device = torch.device(device)
         self.num_envs = num_envs
@@ -211,6 +212,7 @@ class PPOTrainer:
         self.max_episode_ticks = max_episode_ticks
         self.sudden_death_start = sudden_death_start
         self.double_ko_tiebreak = bool(double_ko_tiebreak)
+        self.stat_reward = stat_reward
         self.opponent_mix = tuple(float(x) for x in opponent_mix)
         # Private generator for unbiased replay sampling; never touches global NumPy state
         self._replay_rng = np.random.default_rng(seed)
@@ -319,6 +321,7 @@ class PPOTrainer:
             decision_interval=self.decision_interval,
             sudden_death_start=self.sudden_death_start,
             double_ko_tiebreak=self.double_ko_tiebreak,
+            stat_reward=self.stat_reward,
         )
 
     def toggle_telemetry(self, show: bool | None = None) -> bool:
@@ -511,6 +514,7 @@ class PPOTrainer:
             decision_interval=self.decision_interval,
             sudden_death_start=self.sudden_death_start,
             double_ko_tiebreak=self.double_ko_tiebreak,
+            stat_reward=self.stat_reward,
         )
         obs_0, mask_0, obs_1, mask_1, _ = env.reset(seed=showcase_seed)
 
@@ -1214,7 +1218,9 @@ class PPOTrainer:
                 f" Kills {metrics['kill_rate']:.0%} | Suicides {metrics['suicide_rate_any']:.0%} | "
                 f"Timeouts {metrics['timeout_rate']:.0%} | "
                 f"Bricks/match {metrics['avg_bricks_destroyed']:.1f} | Len {metrics['avg_match_length']:.0f} | "
-                f"Escape {metrics['own_bomb_escape_rate']:.1%} | Reversal {metrics['move_reversal_rate']:.0%}"
+                f"Escape {metrics['own_bomb_escape_rate']:.1%} | Reversal {metrics['move_reversal_rate']:.0%} | "
+                f"StatGain/seat {metrics['stat_gain_per_seat_match']:+.4f} | "
+                f"TrueTrade {metrics['double_ko_true_trade_rate']:.1%} | CostlyDebuffs {metrics['costly_debuffs']}"
             )
             if metrics.get("replay_path"):
                 print(f" Interest Replay Saved: {metrics['replay_path']} (Score: {metrics.get('highest_interest_score', 0.0):.1f})")

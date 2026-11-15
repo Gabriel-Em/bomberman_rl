@@ -45,11 +45,20 @@ from bomberman_rl.rl.action_filter import (
 )
 from bomberman_rl.rl.lookahead import inert_opponent_survives
 from bomberman_rl.rl.threats import placement_dooms
-from bomberman_rl.training.diagnostics import MatchStats
+from bomberman_rl.training.diagnostics import MatchStats, is_true_trade
 
 
 # Physics ticks executed per environment decision step.
 DECISION_INTERVAL_TICKS: int = 8
+
+# Upgrade names accepted by ``BombermanMatchEnv.apply_upgrades``; each applies one power-up of the mapped type.
+UPGRADE_POWERUPS: dict[str, PowerUpType] = {
+    "kick": PowerUpType.KICK,
+    "pass": PowerUpType.BOMB_PASS,
+    "blast": PowerUpType.BLAST_UP,
+    "bomb": PowerUpType.BOMB_UP,
+    "speed": PowerUpType.SPEED_UP,
+}
 
 # Opposite of each MoveAction (UP <-> DOWN, LEFT <-> RIGHT; NOOP maps to itself), invariant under the
 # 180-degree ego flip.
@@ -225,12 +234,14 @@ class BombermanMatchEnv:
         audit_deaths: bool = False,
         sudden_death_start: int | None = None,
         double_ko_tiebreak: bool = False,
+        stat_reward: str = "pbrs",
     ) -> None:
         """``audit_deaths`` keeps, per policy seat, a clone of the state and the executed action of its latest
         non-doomed decision, and classifies each policy-seat death as unforced when that action was already
         fatal against an inert opponent (``MatchStats.p{i}_unforced_death``). Evaluation-only: it costs one
         state clone per policy-seat decision and one engine search per death. ``sudden_death_start`` is the tick of
-        the first fill event of every match (``None`` = no sudden death)."""
+        the first fill event of every match (``None`` = no sudden death). ``stat_reward`` selects the stat shaping
+        of the reward (``"pbrs"`` or ``"gain"``, see ``RewardTracker``)."""
         if isinstance(decision_interval, bool) or not isinstance(decision_interval, int) or decision_interval < 1:
             raise ValueError(f"decision_interval must be an int >= 1, got {decision_interval!r}")
         self.decision_interval = decision_interval
@@ -249,7 +260,7 @@ class BombermanMatchEnv:
         )
         self.obs_builder = ObservationBuilder()
         self._danger = np.zeros((GRID_SIZE, GRID_SIZE), dtype=np.float32)
-        self.reward_tracker = RewardTracker(gamma=gamma)
+        self.reward_tracker = RewardTracker(gamma=gamma, stat_reward=stat_reward)
         self.action_filter = SafetyActionFilter(
             enabled=True, escape_guidance_prob=escape_guidance_prob, rng=np.random.default_rng(seed)
         )
@@ -316,7 +327,7 @@ class BombermanMatchEnv:
         self.env.reset(seed=seed)
         self.reward_tracker.reset(self.env.state)
         self.sample_opponent(self.past_checkpoint_paths)
-        self._match_stats = MatchStats()
+        self._match_stats = MatchStats(heuristic_opponent=self.opponent_type == "heuristic")
         self._observe_late_tick(self.env.state)
         self._prev_move = [int(MoveAction.NOOP), int(MoveAction.NOOP)]
         self._audit_decision = [None, None]
@@ -333,6 +344,47 @@ class BombermanMatchEnv:
             "tick": self.env.state.tick,
         }
         return obs_0, mask_0, obs_1, mask_1, info
+
+    def apply_upgrades(
+        self, seat: int, upgrades: tuple[str, ...]
+    ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray], dict[str, np.ndarray], dict[str, np.ndarray]]:
+        """Give ``seat`` one power-up per name in ``upgrades`` (see ``UPGRADE_POWERUPS``) at a decision boundary.
+
+        Every name goes through ``BombermanPhysics.apply_powerup``, so the engine's stat caps apply. The danger
+        map, both observations, both action masks and both critic-bit vectors are then recomputed for the mutated
+        state and returned as ``(obs_0, mask_0, obs_1, mask_1)``. The seat's reward potential is re-seeded to its
+        current value so the upgrade pays no shaping reward, and the match's decision counters are left as they
+        were. All names and the seat are validated before anything changes.
+        """
+        if seat not in (0, 1):
+            raise ValueError(f"seat must be 0 or 1, got {seat!r}")
+        powerups = []
+        for name in upgrades:
+            if name not in UPGRADE_POWERUPS:
+                raise ValueError(f"unknown upgrade {name!r}; expected one of {sorted(UPGRADE_POWERUPS)}")
+            powerups.append(UPGRADE_POWERUPS[name])
+
+        state = self.env.state
+        player = state.players[seat]
+        for powerup in powerups:
+            BombermanPhysics.apply_powerup(player, powerup)
+        self.reward_tracker.prev_potentials[seat] = self.reward_tracker.potential(player)
+
+        stats = self._match_stats
+        counters = (
+            stats.p0_decisions, stats.p0_pruned_decisions, stats.p0_doomed_decisions,
+            stats.p1_decisions, stats.p1_pruned_decisions, stats.p1_doomed_decisions,
+        )
+        danger = compute_danger_map(state, out=self._danger)
+        obs_0, obs_1 = self.obs_builder.build_both(state, copy=False, danger_map=danger)
+        mask_0, mask_1 = self._decision_masks(danger)
+        (
+            stats.p0_decisions, stats.p0_pruned_decisions, stats.p0_doomed_decisions,
+            stats.p1_decisions, stats.p1_pruned_decisions, stats.p1_doomed_decisions,
+        ) = counters
+        obs_0["critic"] = self._critic_bits[0].copy()
+        obs_1["critic"] = self._critic_bits[1].copy()
+        return obs_0, mask_0, obs_1, mask_1
 
     def _observe_late_tick(self, state: GameState) -> None:
         if self._late_tick is not None and state.tick == self._late_tick:
@@ -494,6 +546,8 @@ class BombermanMatchEnv:
 
         stats = self._match_stats
         stats.ticks = state_after.tick
+        stats.p0_stat_gain += step_tel["player_0"]["stat_gain"]
+        stats.p1_stat_gain += step_tel["player_1"]["stat_gain"]
         self._observe_late_tick(state_after)
 
         # Track newly destroyed bricks and power-up spawns
@@ -537,10 +591,18 @@ class BombermanMatchEnv:
                             if consumed == PowerUpType.KICK:
                                 stats.p1_kick_collected += 1
                     elif _IS_DEBUFF[consumed]:
+                        before = state_before.players[pid]
+                        costly = (
+                            player.blast_radius != before.blast_radius
+                            or player.max_bombs != before.max_bombs
+                            or player.speed != before.speed
+                        )
                         if pid == 0:
                             stats.p0_debuffs_collected += 1
+                            stats.p0_costly_debuffs += int(costly)
                         else:
                             stats.p1_debuffs_collected += 1
+                            stats.p1_costly_debuffs += int(costly)
 
         # Track bomb placements, kicks, chain detonations and burned power-ups only when bombs exist
         if state_before.bombs or state_after.bombs:
@@ -580,6 +642,7 @@ class BombermanMatchEnv:
             stats.draw = env_info.get("draw", False)
             stats.double_ko = bool(not state_after.players[0].alive and not state_after.players[1].alive)
             _, stats.tiebreak = resolve_tiebreak(state_after)
+            stats.double_ko_true_trade = is_true_trade(state_after)
             stats.debuffs_avoided = max(0, stats.debuffs_spawned - stats.p0_debuffs_collected)
 
             for pid, player in enumerate(state_after.players):
@@ -746,7 +809,7 @@ class BombermanMatchEnv:
             self.env.reset()
             self.reward_tracker.reset(self.env.state)
             self.sample_opponent(self.past_checkpoint_paths)
-            self._match_stats = MatchStats()
+            self._match_stats = MatchStats(heuristic_opponent=self.opponent_type == "heuristic")
             self._observe_late_tick(self.env.state)
             self._prev_move = [noop, noop]
             self._audit_decision = [None, None]
@@ -795,6 +858,7 @@ class SyncVectorEnv:
         decision_interval: int = DECISION_INTERVAL_TICKS,
         sudden_death_start: int | None = None,
         double_ko_tiebreak: bool = False,
+        stat_reward: str = "pbrs",
     ) -> None:
         self.num_envs = num_envs
         self.envs = [
@@ -807,6 +871,7 @@ class SyncVectorEnv:
                 decision_interval=decision_interval,
                 sudden_death_start=sudden_death_start,
                 double_ko_tiebreak=double_ko_tiebreak,
+                stat_reward=stat_reward,
             )
             for i in range(num_envs)
         ]
@@ -960,6 +1025,7 @@ def _worker_fn(
     decision_interval: int = DECISION_INTERVAL_TICKS,
     sudden_death_start: int | None = None,
     double_ko_tiebreak: bool = False,
+    stat_reward: str = "pbrs",
 ) -> None:
     env = BombermanMatchEnv(
         seed=seed,
@@ -970,6 +1036,7 @@ def _worker_fn(
         decision_interval=decision_interval,
         sudden_death_start=sudden_death_start,
         double_ko_tiebreak=double_ko_tiebreak,
+        stat_reward=stat_reward,
     )
     while True:
         try:
@@ -1010,6 +1077,7 @@ class AsyncVectorEnv:
         decision_interval: int = DECISION_INTERVAL_TICKS,
         sudden_death_start: int | None = None,
         double_ko_tiebreak: bool = False,
+        stat_reward: str = "pbrs",
     ) -> None:
         self.num_envs = num_envs
         self.closed = False
@@ -1025,7 +1093,7 @@ class AsyncVectorEnv:
                 target=_worker_fn,
                 args=(
                     child_pipe, w_seed, escape_guidance_prob, max_episode_ticks, gamma, opponent_mix,
-                    decision_interval, sudden_death_start, double_ko_tiebreak,
+                    decision_interval, sudden_death_start, double_ko_tiebreak, stat_reward,
                 ),
                 daemon=True,
             )

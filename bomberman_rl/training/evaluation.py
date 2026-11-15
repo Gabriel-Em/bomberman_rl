@@ -24,7 +24,7 @@ from bomberman_rl.training.diagnostics import (
     policy_seat_unforced_breakdown,
 )
 from bomberman_rl.training.network import ActorCriticNetwork
-from bomberman_rl.training.vec_env import BombermanMatchEnv
+from bomberman_rl.training.vec_env import UPGRADE_POWERUPS, BombermanMatchEnv
 
 HEURISTIC_SENTINEL: tuple[int, int] = (-1, -1)
 
@@ -82,6 +82,8 @@ def summarize_evaluation_metrics(
             "p0_loss": 0.0,
             "draw": 0.0,
             "double_ko": 0.0,
+            "double_ko_true_trade_rate": 0.0,
+            "p0_costly_debuff_per_match": 0.0,
             "p0_win_by_tiebreak": 0.0,
             "p0_loss_by_tiebreak": 0.0,
             "both_alive_late": 0.0,
@@ -140,6 +142,8 @@ def summarize_evaluation_metrics(
         "p0_loss": sum(1 for m in stats if m.winner == 1) / n,
         "draw": sum(1 for m in stats if m.winner is None) / n,
         "double_ko": float(motor["double_ko_rate"]),
+        "double_ko_true_trade_rate": float(motor["double_ko_true_trade_rate"]),
+        "p0_costly_debuff_per_match": sum(m.p0_costly_debuffs for m in stats) / n,
         "p0_win_by_tiebreak": sum(1 for m in stats if m.winner == 0 and m.tiebreak > 0) / n,
         "p0_loss_by_tiebreak": sum(1 for m in stats if m.winner == 1 and m.tiebreak > 0) / n,
         "both_alive_late": (
@@ -199,6 +203,8 @@ def evaluate_policy(
     greedy_move: bool = False,
     sudden_death_start: int | None = None,
     double_ko_tiebreak: bool = False,
+    p0_boost: tuple[str, ...] = (),
+    boost_tick: int = 0,
 ) -> dict[str, float]:
     """Play ``num_matches`` full matches with masks identical to training (escape guidance 0).
 
@@ -230,6 +236,12 @@ def evaluate_policy(
     with it set the last fill comes before the tick limit, so no match times out). ``fill_death_rate`` is
     the share of matches in which a player died to the fill, ``p0_win_by_fill`` the share player 0 won
     because player 1 died to it and ``p0_loss_by_fill`` the share player 0 lost by dying to it.
+
+    ``p0_boost`` is a tuple of upgrade names (``UPGRADE_POWERUPS``) given to player 0 once per match, at the
+    first decision whose tick is at least ``boost_tick`` and at which player 0 is alive; the observations
+    and masks of both seats at that decision already reflect it. With a non-empty ``p0_boost`` the result also
+    holds ``boost_applied_rate``, the share of matches in which the boost was applied; an empty ``p0_boost``
+    changes nothing.
     """
     if num_matches <= 0:
         raise ValueError("num_matches must be positive")
@@ -237,6 +249,14 @@ def evaluate_policy(
         raise ValueError("greedy and greedy_move are mutually exclusive")
     if isinstance(opponent, str) and opponent not in ("self", "heuristic"):
         raise ValueError(f"opponent must be 'self', 'heuristic' or a policy, got {opponent!r}")
+    p0_boost = tuple(p0_boost)
+    unknown = [name for name in p0_boost if name not in UPGRADE_POWERUPS]
+    if unknown:
+        raise ValueError(f"unknown upgrade(s) {unknown}; expected names from {sorted(UPGRADE_POWERUPS)}")
+    if boost_tick < 0:
+        raise ValueError(f"boost_tick must be >= 0, got {boost_tick}")
+    boost_enabled = bool(p0_boost)
+    boosted = [False] * num_matches
 
     heuristic_opponent = isinstance(opponent, str) and opponent == "heuristic"
     opponent_policy: ActorCriticNetwork | None = (
@@ -304,6 +324,14 @@ def evaluate_policy(
                 if not active:
                     break
 
+                if boost_enabled:
+                    for i in active:
+                        env = envs[i]
+                        state = env.env.state
+                        if not boosted[i] and state.tick >= boost_tick and state.players[0].alive:
+                            boosted[i] = True
+                            obs_0[i], mask_0[i], obs_1[i], mask_1[i] = env.apply_upgrades(0, p0_boost)
+
                 move_greedy = True if greedy_move else None
                 acts_0 = _policy_actions(policy, obs_0, mask_0, active, greedy, move_greedy)
                 if opponent_policy is not None:
@@ -349,7 +377,7 @@ def evaluate_policy(
             opponent_policy.train(was_training[1])
 
     stats = [r for r in results if r is not None]
-    return summarize_evaluation_metrics(
+    out = summarize_evaluation_metrics(
         stats,
         visited=visited,
         min_dist=min_dist,
@@ -363,3 +391,6 @@ def evaluate_policy(
         alive_late=alive_late,
         sudden_death_enabled=sudden_death_start is not None,
     )
+    if boost_enabled:
+        out["boost_applied_rate"] = sum(boosted) / num_matches
+    return out
