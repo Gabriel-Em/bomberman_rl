@@ -56,9 +56,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--opponent",
         type=str,
         default="heuristic",
-        help="'self', 'heuristic', or a checkpoint file path (default: heuristic)",
+        help="'self', 'heuristic', 'rule_bot', 'random', or a checkpoint file path (default: heuristic)",
     )
-    parser.add_argument("--matches", type=int, default=32, help="Number of matches (default: 32)")
+    parser.add_argument("--matches", type=int, default=32, help="Number of matches (or seeds with --swap-seats) (default: 32)")
+    parser.add_argument(
+        "--swap-seats",
+        action="store_true",
+        help="Play each seed once in each seat (2 * --matches games) and report margin +- SE over seeds",
+    )
     parser.add_argument("--seed", type=int, default=0, help="Evaluation seed (default: 0)")
     parser.add_argument(
         "--checkpoint-dir",
@@ -148,7 +153,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         ckpt_path = resolve_checkpoint(args.checkpoint, args.checkpoint_dir)
         policy = load_policy(ckpt_path, args.device)
-        if args.opponent in ("self", "heuristic"):
+        if args.opponent in ("self", "heuristic", "rule_bot", "random"):
             opponent: str | ActorCriticNetwork = args.opponent
             opponent_label = args.opponent
         else:
@@ -165,7 +170,8 @@ def main(argv: list[str] | None = None) -> int:
     results = evaluate_policy(
         policy, opponent, num_matches=args.matches, seed=args.seed, device=args.device,
         greedy=args.greedy, greedy_move=args.greedy_move, sudden_death_start=sudden_death_start,
-        double_ko_tiebreak=double_ko_tiebreak, p0_boost=args.p0_boost, boost_tick=args.boost_tick, **kwargs
+        double_ko_tiebreak=double_ko_tiebreak, p0_boost=args.p0_boost, boost_tick=args.boost_tick,
+        swap_seats=args.swap_seats, **kwargs
     )
     if args.greedy:
         actions_label = "greedy (argmax)"
@@ -175,7 +181,11 @@ def main(argv: list[str] | None = None) -> int:
         actions_label = "sampled"
     print(f"Policy:   {ckpt_path}")
     print(f"Opponent: {opponent_label}")
-    print(f"Matches:  {args.matches} (seed {args.seed})")
+    if args.swap_seats:
+        print(f"Matches:  {args.matches * 2} ({args.matches} seeds, seats swapped, seed {args.seed})")
+        print(f"Margin:   {results['margin']:+.4f} +- {results['margin_se']:.4f}")
+    else:
+        print(f"Matches:  {args.matches} (seed {args.seed})")
     print(f"Actions:  {actions_label}")
     print(f"Sudden death: {'off' if sudden_death_start is None else f'from tick {sudden_death_start}'}")
     print(f"Double-KO tie-break: {'on' if double_ko_tiebreak else 'off'}")

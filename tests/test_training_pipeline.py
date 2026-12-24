@@ -4540,3 +4540,246 @@ def test_generation_reports_stat_gain_metrics(tmp_path: Path, capsys) -> None:
     assert isinstance(row["costly_debuffs"], int)
     assert isinstance(row["stat_gain_per_seat_match"], float)
     assert "StatGain/seat" in out and "TrueTrade" in out and "CostlyDebuffs" in out
+
+
+# ------------------------------------------------------------------------------------------------
+# Rule bot opponent mix, evaluate.py --opponent rule_bot/random & --swap-seats, and ladder.py
+# ------------------------------------------------------------------------------------------------
+
+
+def test_opponent_mix_rule_bot_and_three_entry_compatibility(tmp_path) -> None:
+    """Mix (0, 0, 0, 1) yields only rule_bot matches with non-learning seat 1 and pruned masks;
+    three-entry mixes give identical opponent draws to the legacy 3-bucket distribution."""
+    # 1. Pure rule-bot mix
+    env = BombermanMatchEnv(seed=5, opponent_mix=(0.0, 0.0, 0.0, 1.0))
+    pool = ["ckpt_a.pt", "ckpt_b.pt"]
+    for _ in range(25):
+        assert env.sample_opponent(pool) == "rule_bot"
+
+    _, _, _, _, info = env.reset(seed=5, past_checkpoint_paths=pool)
+    assert info["opponent_type"] == "rule_bot"
+    _, _, _, _, step_info, _, _, _ = env.step((0, 0), (-1, -1))
+    assert step_info["is_p1_learning"] is False
+
+    # Rule bot seat gets pruned masks (same as policy seat) and decides once per decision (not per tick)
+    env_rb = BombermanMatchEnv(seed=7, opponent_mix=(0.0, 0.0, 0.0, 1.0), decision_interval=8)
+    env_rb.reset(seed=7)
+    rb_calls = 0
+    orig_act = env_rb.rule_bot.act
+
+    def spy_act(*args, **kwargs):
+        nonlocal rb_calls
+        rb_calls += 1
+        return orig_act(*args, **kwargs)
+
+    env_rb.rule_bot.act = spy_act  # type: ignore[method-assign]
+    _, _, _, _, _, m0_rb, _, m1_rb = env_rb.step((0, 0), (-1, -1))
+    assert rb_calls == 1, "rule_bot must decide once per decision interval, not once per tick"
+
+    # Compare seat 1 mask against a policy-seat env on the exact same state
+    env_sp = BombermanMatchEnv(seed=7, opponent_mix=(1.0, 0.0, 0.0))
+    env_sp.reset(seed=7)
+    env_sp.env.state = env_rb.env.state.clone()
+    d = env_sp._danger
+    from bomberman_rl.rl.observation import compute_danger_map
+    compute_danger_map(env_sp.env.state, out=d)
+    _, m1_sp = env_sp._decision_masks(d)
+    np.testing.assert_array_equal(m1_rb["move_mask"], m1_sp["move_mask"])
+    np.testing.assert_array_equal(m1_rb["bomb_mask"], m1_sp["bomb_mask"])
+
+    # SyncVectorEnv and AsyncVectorEnv plumb 4-entry mix
+    svec = SyncVectorEnv(num_envs=2, seed=0, opponent_mix=(0.0, 0.0, 0.0, 1.0))
+    _, _, _, _, sinfos = svec.reset(seed=0)
+    assert all(i["opponent_type"] == "rule_bot" for i in sinfos)
+
+    avec = AsyncVectorEnv(num_envs=2, seed=0, opponent_mix=(0.0, 0.0, 0.0, 1.0))
+    try:
+        _, _, _, _, ainfos = avec.reset(seed=0)
+        assert all(i["opponent_type"] == "rule_bot" for i in ainfos)
+    finally:
+        avec.close()
+
+    # PPOTrainer rollout with (0, 0, 0, 1) never marks seat 1 as learning
+    trainer = PPOTrainer(
+        num_envs=2, rollout_steps=8, total_generations=1, num_epochs=1, minibatch_size=8,
+        checkpoint_dir=str(tmp_path / "ck"), replays_dir=str(tmp_path / "rp"),
+        device="cpu", use_async=False, seed=3, opponent_mix=(0.0, 0.0, 0.0, 1.0),
+    )
+    try:
+        trainer.train_generation(0)
+        assert bool(trainer.buf_is_learning[:, :2].all())
+        assert not bool(trainer.buf_is_learning[:, 2:].any())
+    finally:
+        trainer.close()
+
+    # 2. Three-entry mix produces exact same opponent draws as legacy formula for a fixed seed
+    mix3 = (0.7, 0.2, 0.1)
+    env3 = BombermanMatchEnv(seed=42, opponent_mix=mix3)
+    env4 = BombermanMatchEnv(seed=42, opponent_mix=(0.7, 0.2, 0.1, 0.0))
+    ref_rng = np.random.RandomState(42)
+    draws_3, draws_4, draws_ref = [], [], []
+    for _ in range(200):
+        draws_3.append(env3.sample_opponent(pool))
+        draws_4.append(env4.sample_opponent(pool))
+        u = ref_rng.random()
+        if u < 0.7:
+            draws_ref.append("latest")
+        elif u < 0.9:
+            ref_rng.choice(pool)
+            draws_ref.append("checkpoint")
+        else:
+            draws_ref.append("heuristic")
+    assert draws_3 == draws_ref
+    assert draws_4 == draws_ref
+
+    # Invalid mixes rejected
+    for bad in ((0.5, 0.5), (0.5, 0.5, 0.5, 0.0), (0.5, 0.5, 0.1, -0.1), (0.2, 0.2, 0.2, 0.2)):
+        with pytest.raises(ValueError):
+            BombermanMatchEnv(seed=0, opponent_mix=bad)  # type: ignore[arg-type]
+
+
+def test_train_cli_opponent_mix_flag(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """train.py --opponent-mix parses a,b,c,d summing to 1 and plumbs it to PPOTrainer."""
+    import train
+
+    monkeypatch.setattr(sys, "argv", ["train.py"])
+    default_args = train.parse_args()
+    assert default_args.opponent_mix == (0.7, 0.2, 0.1, 0.0)
+
+    parsed = train.parse_args(["--opponent-mix", "0.5,0.2,0.1,0.2"])
+    assert parsed.opponent_mix == pytest.approx((0.5, 0.2, 0.1, 0.2))
+
+    # Must reject mixes that don't sum to 1 or have wrong count / negative entries
+    for bad in ("0.5,0.5,0.5,0.0", "0.5,0.2,0.1", "0.5,0.5,0.1,-0.1", "a,b,c,d"):
+        with pytest.raises(SystemExit):
+            train.parse_args(["--opponent-mix", bad])
+
+    built: list[PPOTrainer] = []
+
+    class Capturing(PPOTrainer):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            built.append(self)
+
+    monkeypatch.setattr(train, "PPOTrainer", Capturing)
+    monkeypatch.setattr(
+        sys, "argv",
+        ["train.py", "--sync", "--device", "cpu", "--num-envs", "1", "--rollout-steps", "2",
+         "--total-generations", "0", "--opponent-mix", "0.4,0.2,0.1,0.3",
+         "--checkpoint-dir", str(tmp_path / "c"), "--replays-dir", str(tmp_path / "r")],
+    )
+    assert train.main() == 0
+    assert built[-1].opponent_mix == pytest.approx((0.4, 0.2, 0.1, 0.3))
+
+
+def test_evaluate_rule_bot_random_and_swap_seats_uses_each_seed_twice(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """evaluate_policy / evaluate.py supports rule_bot, random, and --swap-seats using each seed exactly twice."""
+    import evaluate
+    from bomberman_rl.training import evaluation
+    from bomberman_rl.training.evaluation import evaluate_policy
+
+    net = ActorCriticNetwork().eval()
+
+    # Non-swapped rule_bot and random opponents work cleanly
+    for opp in ("rule_bot", "random"):
+        res = evaluate_policy(net, opp, num_matches=2, seed=10, max_episode_ticks=40)
+        assert res["p0_win"] + res["p0_loss"] + res["draw"] == pytest.approx(1.0)
+
+    # Spy on BombermanMatchEnv.reset to verify --swap-seats uses every seed exactly twice
+    seen_seeds: list[int] = []
+    orig_reset = BombermanMatchEnv.reset
+
+    def spy_reset(self, seed=None, past_checkpoint_paths=None):
+        if seed is not None:
+            seen_seeds.append(int(seed))
+        return orig_reset(self, seed=seed, past_checkpoint_paths=past_checkpoint_paths)
+
+    monkeypatch.setattr(BombermanMatchEnv, "reset", spy_reset)
+
+    ckpt_path = tmp_path / "checkpoint_gen_0000.pt"
+    torch.save(net.state_dict(), ckpt_path)
+    out_json = tmp_path / "eval_swap.json"
+
+    for opp in ("rule_bot", "random", "heuristic"):
+        seen_seeds.clear()
+        rc = evaluate.main([
+            "--checkpoint", str(ckpt_path),
+            "--opponent", opp,
+            "--matches", "4",
+            "--seed", "100",
+            "--max-ticks", "40",
+            "--swap-seats",
+            "--json-out", str(out_json),
+        ])
+        assert rc == 0
+        # Every seed 100, 101, 102, 103 used exactly twice
+        assert sorted(seen_seeds) == [100, 100, 101, 101, 102, 102, 103, 103]
+
+        import json
+        payload = json.loads(out_json.read_text())
+        results = payload["results"]
+        assert "margin" in results and "margin_se" in results
+        assert results["margin"] == pytest.approx(results["p0_win"] - results["p0_loss"], abs=1e-12)
+        assert results["margin_se"] >= 0.0
+
+
+def test_ladder_cli_prints_and_writes_json(tmp_path) -> None:
+    """ladder.py evaluates a checkpoint against rule_bot, random, heuristic and extra checkpoints with seats swapped."""
+    import json
+    import ladder
+
+    net = ActorCriticNetwork().eval()
+    ckpt_a = tmp_path / "checkpoint_gen_0001.pt"
+    ckpt_b = tmp_path / "checkpoint_gen_0000.pt"
+    torch.save(net.state_dict(), ckpt_a)
+    torch.save(net.state_dict(), ckpt_b)
+    out_json = tmp_path / "ladder.json"
+
+    rc = ladder.main([
+        "--checkpoint", str(ckpt_a),
+        "--opponent-checkpoints", str(ckpt_b),
+        "--seeds", "2",
+        "--seed", "50",
+        "--max-ticks", "40",
+        "--json-out", str(out_json),
+    ])
+    assert rc == 0
+    assert out_json.is_file()
+    data = json.loads(out_json.read_text())
+    entries = data["results"]
+    assert len(entries) == 4
+    labels = [e["opponent"] for e in entries]
+    assert labels[:3] == ["rule_bot", "random", "heuristic"]
+    assert labels[3] == str(ckpt_b)
+
+    required_keys = {
+        "opponent", "seeds", "matches", "win", "loss", "draw", "margin", "margin_se",
+        "before_sudden_death", "subject_items_per_match", "opponent_items_per_match",
+        "subject_bombs_per_match", "opponent_bombs_per_match",
+    }
+    for entry in entries:
+        assert required_keys <= set(entry)
+        assert entry["seeds"] == 2
+        assert entry["matches"] == 4
+        assert entry["win"] + entry["loss"] + entry["draw"] == pytest.approx(1.0)
+        assert entry["margin"] == pytest.approx(entry["win"] - entry["loss"], abs=1e-12)
+        assert 0.0 <= entry["before_sudden_death"] <= 1.0
+
+
+def test_paired_margin_se_hand_solved_oracle() -> None:
+    """Verify paired-seed margin and SE against hand-calculated ground-truth values."""
+    from bomberman_rl.training.evaluation import compute_paired_margin_se
+
+    # 4 seeds with per-seed margins [1.0, 0.0, 0.5, -0.5]:
+    # mean = 1.0 / 4 = 0.25
+    # deviations = [0.75, -0.25, 0.25, -0.75], sq = [0.5625, 0.0625, 0.0625, 0.5625], sum = 1.25
+    # sample variance (ddof=1) = 1.25 / 3, SE = sqrt(1.25 / 12) = sqrt(5 / 48)
+    margin, se = compute_paired_margin_se([1.0, 0.0, 0.5, -0.5])
+    assert margin == pytest.approx(0.25, abs=1e-12)
+    assert se == pytest.approx((5.0 / 48.0) ** 0.5, abs=1e-12)
+
+    # Boundary cases: 0 and 1 seed
+    assert compute_paired_margin_se([]) == (0.0, 0.0)
+    assert compute_paired_margin_se([0.5]) == (0.5, 0.0)
+
+

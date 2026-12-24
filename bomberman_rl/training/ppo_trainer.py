@@ -17,7 +17,7 @@ import os
 import re
 import time
 from datetime import datetime
-from typing import Any
+from typing import Any, Sequence
 import numpy as np
 import torch
 import torch.nn as nn
@@ -52,6 +52,7 @@ from bomberman_rl.training.vec_env import (
     SyncVectorEnv,
     AsyncVectorEnv,
     HeuristicOpponent,
+    normalize_opponent_mix,
 )
 from bomberman_rl.training.archive import clean_training_data
 
@@ -172,7 +173,7 @@ class PPOTrainer:
         seed: int = 42,
         show_telemetry: bool = False,
         max_episode_ticks: int = MAX_TICKS,
-        opponent_mix: tuple[float, float, float] = DEFAULT_OPPONENT_MIX,
+        opponent_mix: Sequence[float] = DEFAULT_OPPONENT_MIX,
         decision_interval: int = DECISION_INTERVAL_TICKS,
         sudden_death_start: int | None = None,
         double_ko_tiebreak: bool = False,
@@ -213,7 +214,7 @@ class PPOTrainer:
         self.sudden_death_start = sudden_death_start
         self.double_ko_tiebreak = bool(double_ko_tiebreak)
         self.stat_reward = stat_reward
-        self.opponent_mix = tuple(float(x) for x in opponent_mix)
+        self.opponent_mix = normalize_opponent_mix(opponent_mix)
         # Private generator for unbiased replay sampling; never touches global NumPy state
         self._replay_rng = np.random.default_rng(seed)
 
@@ -770,7 +771,7 @@ class PPOTrainer:
                 else:
                     values_0 = self.critic(t_spatial_0, t_scalars_0, t_critic_0)
 
-                # 3. For heuristic environments, sentinel (-1, -1) instructs env to run HeuristicOpponent
+                # 3. For heuristic or rule_bot environments, sentinel (-1, -1) instructs env to act internally
                 act_1_send = [
                     act if act is not None else (-1, -1)
                     for act in actions_1_list
