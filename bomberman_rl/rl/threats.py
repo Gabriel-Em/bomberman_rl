@@ -58,6 +58,9 @@ def placement_dooms(
     skip_distance_filter: bool = False,
     danger: np.ndarray | None = None,
     opp_is_doomed: bool | None = None,
+    hyp_state: GameState | None = None,
+    hyp_danger: np.ndarray | None = None,
+    hyp_rows: list[list[int]] | None = None,
 ) -> bool:
     """Return whether placer placing a bomb right now causes opponent to become doomed.
 
@@ -95,6 +98,9 @@ def placement_dooms(
             return False
     elif opp_is_doomed:
         return False
+
+    if hyp_state is not None and hyp_danger is not None:
+        return seat_doomed(hyp_state, opp, action_filter, hyp_danger, k, rows=hyp_rows)
 
     overlapping = {
         p.id for p in state.players if p.alive and BombermanPhysics.player_overlaps_tile(p, pr, pc)

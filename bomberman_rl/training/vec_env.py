@@ -127,8 +127,69 @@ def _match_end_reason(stats: MatchStats, *, done: bool = True, truncated: bool =
     return "double_ko"
 
 
-def _make_replay_recorder(generation: int, env_idx: int) -> ReplayRecorder:
-    return ReplayRecorder(
+class _FastEpisodeBuffer:
+    """Lightweight worker-side episode frame buffer.
+
+    Retains already-cloned pre-tick ``GameState`` snapshots and per-decision telemetry without
+    running ``ReplayRecorder.record_frame`` during the rollout. Materializes an identical
+    ``ReplayEpisode`` lazily via ``ReplayRecorder`` only when the episode is actually selected
+    as the generation's best-score or reservoir-sample replay.
+    """
+
+    __slots__ = ("metadata", "frames", "final_state")
+
+    def __init__(self, metadata: dict[str, Any]) -> None:
+        self.metadata = metadata
+        self.frames: list[tuple[GameState, list[tuple[int, int]], Any, Any, float, float, dict[str, float], dict[str, float]]] = []
+        self.final_state: GameState | None = None
+
+    def append_tick(
+        self,
+        state: GameState,
+        actions: list[tuple[int, int]],
+        ap0: Any,
+        ap1: Any,
+        v0: float,
+        v1: float,
+        tel0: dict[str, float],
+        tel1: dict[str, float],
+    ) -> None:
+        self.frames.append((state, actions, ap0, ap1, v0, v1, tel0, tel1))
+
+    def finish(self, final_state: GameState, end_reason: str, max_episode_ticks: int) -> None:
+        self.final_state = final_state
+        self.metadata["end_reason"] = end_reason
+        self.metadata["max_episode_ticks"] = int(max_episode_ticks)
+
+    def to_episode(self) -> ReplayEpisode:
+        rec = ReplayRecorder(metadata=dict(self.metadata))
+        for state, actions, ap0, ap1, v0, v1, tel0, tel1 in self.frames:
+            rec.record_frame(
+                state=state,
+                actions=actions,
+                action_probs_p0=ap0,
+                action_probs_p1=ap1,
+                value_p0=v0,
+                value_p1=v1,
+                rewards_p0=tel0,
+                rewards_p1=tel1,
+            )
+        if self.final_state is not None:
+            rec.record_frame(
+                state=self.final_state,
+                actions=[(0, 0), (0, 0)],
+                action_probs_p0=None,
+                action_probs_p1=None,
+                value_p0=0.0,
+                value_p1=0.0,
+                rewards_p0=None,
+                rewards_p1=None,
+            )
+        return rec.to_episode()
+
+
+def _make_replay_recorder(generation: int, env_idx: int) -> _FastEpisodeBuffer:
+    return _FastEpisodeBuffer(
         metadata={
             "fps": 20,
             "generation": int(generation),
@@ -383,7 +444,7 @@ class BombermanMatchEnv:
         if past_checkpoint_paths is not None:
             self.past_checkpoint_paths = list(past_checkpoint_paths)
 
-        self.env.reset(seed=seed)
+        self.env.reset_raw(seed=seed)
         self.reward_tracker.reset(self.env.state)
         self.sample_opponent(self.past_checkpoint_paths)
         self._match_stats = MatchStats(heuristic_opponent=self.opponent_type == "heuristic")
@@ -456,16 +517,18 @@ class BombermanMatchEnv:
         """Compute the (2, 4) ego-frame critic bits without modifying match statistics."""
         rows = None
         flame_end = next_threat = None
+        pending = has_pending_threat(state)
         doomed = [False, False]
         masks: list[dict[str, np.ndarray]] = []
+        place_caches: list[dict[str, Any]] = [{}, {}]
         for seat in (0, 1):
             base = self.action_filter.get_action_mask(state, seat, ego_perspective=True, danger_map=danger)
-            if rows is None and has_pending_threat(state):
+            if rows is None and pending:
                 rows = commitment_rows(state, danger)
                 flame_end, next_threat = _flame_lifetime_tables(state)
             pruned_masks, _, seat_doom = prune_committed_fatal_actions(
                 state, seat, base, danger, self.decision_interval, ego_perspective=True, rows=rows,
-                flame_end=flame_end, next_threat=next_threat,
+                flame_end=flame_end, next_threat=next_threat, place_cache=place_caches[seat],
             )
             doomed[seat] = seat_doom
             if (seat == 1 and self.opponent_type == "heuristic") or (seat == 0 and self.seat0_heuristic):
@@ -478,9 +541,11 @@ class BombermanMatchEnv:
         for seat in (0, 1):
             opp = 1 - seat
             if both_alive and not doomed[opp]:
+                pc = place_caches[seat]
                 kill_op[seat] = placement_dooms(
                     state, seat, self.action_filter, self.decision_interval, masks[seat],
-                    danger=danger, opp_is_doomed=False
+                    danger=danger, opp_is_doomed=False,
+                    hyp_state=pc.get("state"), hyp_danger=pc.get("danger"), hyp_rows=pc.get("rows"),
                 )
 
         return np.array([
@@ -501,14 +566,16 @@ class BombermanMatchEnv:
         masks: list[dict[str, np.ndarray]] = []
         rows = None
         flame_end = next_threat = None
+        pending = has_pending_threat(state)
+        place_caches: list[dict[str, Any]] = [{}, {}]
         for seat in (0, 1):
             base = self.action_filter.get_action_mask(state, seat, ego_perspective=True, danger_map=danger)
-            if rows is None and has_pending_threat(state):
+            if rows is None and pending:
                 rows = commitment_rows(state, danger)
                 flame_end, next_threat = _flame_lifetime_tables(state)
             pruned_masks, pruned, doomed = prune_committed_fatal_actions(
                 state, seat, base, danger, self.decision_interval, ego_perspective=True, rows=rows,
-                flame_end=flame_end, next_threat=next_threat,
+                flame_end=flame_end, next_threat=next_threat, place_cache=place_caches[seat],
             )
             self._doomed[seat] = doomed
             if (seat == 1 and self.opponent_type == "heuristic") or (seat == 0 and self.seat0_heuristic):
@@ -530,9 +597,11 @@ class BombermanMatchEnv:
             opp = 1 - seat
             if both_alive and not self._doomed[opp]:
                 if masks[seat]["bomb_mask"][int(BombAction.PLACE_BOMB)] > 0:
+                    pc = place_caches[seat]
                     kill_op[seat] = placement_dooms(
                         state, seat, self.action_filter, self.decision_interval, masks[seat],
-                        danger=danger, opp_is_doomed=False
+                        danger=danger, opp_is_doomed=False,
+                        hyp_state=pc.get("state"), hyp_danger=pc.get("danger"), hyp_rows=pc.get("rows"),
                     )
 
         self._critic_bits[0, 0] = float(self._doomed[0])
@@ -600,11 +669,11 @@ class BombermanMatchEnv:
     def _tick(self, w_act_0: tuple[int, int], w_act_1: tuple[int, int]) -> TickResult:
         """Advance the physics by one tick: rewards, per-tick match statistics and, when the episode
         ends on this tick, winner and death attribution."""
-        state_before = self.env.state.clone()
-        _, _, terminated, truncated, env_info = self.env.step([w_act_0, w_act_1])
+        state_before = self.env.state.clone(copy_rng=self.return_frames)
+        terminated, truncated, winner, draw, artificial_trunc = self.env.step_raw(w_act_0, w_act_1)
         state_after = self.env.state
 
-        genuine_truncation = bool(truncated and not env_info.get("truncated", False))
+        genuine_truncation = bool(truncated and not artificial_trunc)
         step_rews, step_tel = self.reward_tracker.step(
             state_before, [w_act_0, w_act_1], state_after, terminated, genuine_truncation
         )
@@ -615,20 +684,21 @@ class BombermanMatchEnv:
         stats.p1_stat_gain += step_tel["player_1"]["stat_gain"]
         self._observe_late_tick(state_after)
 
-        # Track newly destroyed bricks and power-up spawns
-        new_bricks = int(np.count_nonzero((state_before.grid == TileType.BRICK) & (state_after.grid == TileType.EMPTY)))
-        if new_bricks > 0:
-            stats.bricks_destroyed += new_bricks
-            spawned_mask = (state_before.powerups == PowerUpType.NONE) & (state_after.powerups != PowerUpType.NONE)
-            if spawned_mask.any():
-                for pval in state_after.powerups[spawned_mask]:
-                    p = int(pval)
-                    if _IS_BUFF[p]:
-                        stats.buffs_spawned += 1
-                        if p == int(PowerUpType.KICK):
-                            stats.kick_spawned += 1
-                    elif _IS_DEBUFF[p]:
-                        stats.debuffs_spawned += 1
+        # Track newly destroyed bricks and power-up spawns (bricks only break to EMPTY when flames are active)
+        if state_after.flame_timer.any():
+            new_bricks = int(np.count_nonzero((state_before.grid == TileType.BRICK) & (state_after.grid == TileType.EMPTY)))
+            if new_bricks > 0:
+                stats.bricks_destroyed += new_bricks
+                spawned_mask = (state_before.powerups == PowerUpType.NONE) & (state_after.powerups != PowerUpType.NONE)
+                if spawned_mask.any():
+                    for pval in state_after.powerups[spawned_mask]:
+                        p = int(pval)
+                        if _IS_BUFF[p]:
+                            stats.buffs_spawned += 1
+                            if p == int(PowerUpType.KICK):
+                                stats.kick_spawned += 1
+                        elif _IS_DEBUFF[p]:
+                            stats.debuffs_spawned += 1
 
         # Track powerups collected (record collected tile per seat so same-tick blasts don't count them as burned)
         collected_0: tuple[int, int] | None = None
@@ -703,8 +773,8 @@ class BombermanMatchEnv:
 
         if terminated or truncated:
             # Determine winner, tie-break metadata and death attribution
-            stats.winner = env_info.get("winner")
-            stats.draw = env_info.get("draw", False)
+            stats.winner = winner
+            stats.draw = draw
             stats.double_ko = bool(not state_after.players[0].alive and not state_after.players[1].alive)
             _, stats.tiebreak = resolve_tiebreak(state_after)
             stats.double_ko_true_trade = is_true_trade(state_after)
@@ -746,7 +816,7 @@ class BombermanMatchEnv:
             tel=(step_tel["player_0"], step_tel["player_1"]),
             terminated=bool(terminated),
             truncated=bool(truncated),
-            env_info=env_info,
+            env_info={"winner": winner, "draw": draw, "truncated": artificial_trunc},
         )
 
     def step(
@@ -754,7 +824,7 @@ class BombermanMatchEnv:
         action_p0: tuple[int, int] | list[int] | np.ndarray,
         action_p1: tuple[int, int] | list[int] | np.ndarray | None = None,
         *,
-        replay_recorder: ReplayRecorder | None = None,
+        replay_recorder: ReplayRecorder | _FastEpisodeBuffer | None = None,
         replay_telemetry: tuple[Any, Any, float, float] | None = None,
     ) -> tuple[
         dict[str, np.ndarray],
@@ -879,16 +949,28 @@ class BombermanMatchEnv:
                     res.tel[1],
                 ))
             if replay_recorder is not None:
-                replay_recorder.record_frame(
-                    state=res.state_before,
-                    actions=[(exec0_move, exec0_bomb), (exec1_move, exec1_bomb)],
-                    action_probs_p0=ap0,
-                    action_probs_p1=ap1,
-                    value_p0=v0_val,
-                    value_p1=v1_val,
-                    rewards_p0=res.tel[0],
-                    rewards_p1=res.tel[1],
-                )
+                if isinstance(replay_recorder, _FastEpisodeBuffer):
+                    replay_recorder.append_tick(
+                        res.state_before,
+                        [(exec0_move, exec0_bomb), (exec1_move, exec1_bomb)],
+                        ap0,
+                        ap1,
+                        v0_val,
+                        v1_val,
+                        res.tel[0],
+                        res.tel[1],
+                    )
+                else:
+                    replay_recorder.record_frame(
+                        state=res.state_before,
+                        actions=[(exec0_move, exec0_bomb), (exec1_move, exec1_bomb)],
+                        action_probs_p0=ap0,
+                        action_probs_p1=ap1,
+                        value_p0=v0_val,
+                        value_p1=v1_val,
+                        rewards_p0=res.tel[0],
+                        rewards_p1=res.tel[1],
+                    )
             total_0 += discount * res.rews[0]
             total_1 += discount * res.rews[1]
             discount *= gamma
@@ -915,20 +997,26 @@ class BombermanMatchEnv:
                 self._audit_policy_deaths()
             match_stats_record = MatchStats(**self._match_stats.__dict__)
             if replay_recorder is not None:
-                replay_recorder.record_frame(
-                    state=self.env.state,
-                    actions=[(0, 0), (0, 0)],
-                    action_probs_p0=None,
-                    action_probs_p1=None,
-                    value_p0=0.0,
-                    value_p1=0.0,
-                    rewards_p0=None,
-                    rewards_p1=None,
-                )
-                replay_recorder.metadata["end_reason"] = _match_end_reason(
-                    match_stats_record, done=True, truncated=bool(truncated)
-                )
-                replay_recorder.metadata["max_episode_ticks"] = int(self.max_episode_ticks)
+                end_reason = _match_end_reason(match_stats_record, done=True, truncated=bool(truncated))
+                if isinstance(replay_recorder, _FastEpisodeBuffer):
+                    replay_recorder.finish(
+                        self.env.state.clone(copy_rng=False),
+                        end_reason=end_reason,
+                        max_episode_ticks=self.max_episode_ticks,
+                    )
+                else:
+                    replay_recorder.record_frame(
+                        state=self.env.state,
+                        actions=[(0, 0), (0, 0)],
+                        action_probs_p0=None,
+                        action_probs_p1=None,
+                        value_p0=0.0,
+                        value_p1=0.0,
+                        rewards_p0=None,
+                        rewards_p1=None,
+                    )
+                    replay_recorder.metadata["end_reason"] = end_reason
+                    replay_recorder.metadata["max_episode_ticks"] = int(self.max_episode_ticks)
             if keep_frames:
                 final_state = self.env.state.clone()
 
@@ -940,7 +1028,7 @@ class BombermanMatchEnv:
                 final_1["critic"] = final_bits[1]
 
             # Auto-reset environment for the next match
-            self.env.reset()
+            self.env.reset_raw()
             self.reward_tracker.reset(self.env.state)
             self.sample_opponent(self.past_checkpoint_paths)
             self._match_stats = MatchStats(heuristic_opponent=self.opponent_type == "heuristic")
@@ -1018,12 +1106,12 @@ class SyncVectorEnv:
             )
             for i in range(num_envs)
         ]
-        self._recorders: list[ReplayRecorder] | None = (
+        self._recorders: list[_FastEpisodeBuffer] | None = (
             [_make_replay_recorder(self._generation, i) for i in range(num_envs)]
             if self.record_replays
             else None
         )
-        self._finished_recorders: list[ReplayRecorder | None] = [None] * num_envs
+        self._finished_recorders: list[_FastEpisodeBuffer | None] = [None] * num_envs
 
     def set_generation(self, generation: int) -> None:
         self._generation = int(generation)
@@ -1235,10 +1323,10 @@ def _worker_fn(
         for j in range(k)
     ]
     generation = int(start_generation)
-    recorders: list[ReplayRecorder] | None = (
+    recorders: list[_FastEpisodeBuffer] | None = (
         [_make_replay_recorder(generation, idxs[j]) for j in range(k)] if record_replays else None
     )
-    finished_recorders: list[ReplayRecorder | None] = [None] * k
+    finished_recorders: list[_FastEpisodeBuffer | None] = [None] * k
 
     # Pre-allocated stacked output buffers sent once per worker per step/reset.
     sp0 = np.empty((k, SPATIAL_CHANNELS, GRID_SIZE, GRID_SIZE), dtype=np.float32)

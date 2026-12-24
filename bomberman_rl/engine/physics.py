@@ -1,6 +1,7 @@
 """Physics simulation: sub-tile movement, corner sliding, bomb kicking, and raycast explosions."""
 
 from __future__ import annotations
+import math
 import numpy as np
 
 from bomberman_rl.engine.config import (
@@ -48,28 +49,39 @@ class BombermanPhysics:
     ) -> None:
         """Advance the simulation by one tick."""
         # 1. Parse actions: list of (move_action, bomb_action) for each player
-        parsed_actions: list[tuple[int, int]] = []
-        for pid in range(len(state.players)):
-            if isinstance(actions, dict):
-                act = actions.get(pid, (MoveAction.NOOP, BombAction.NOOP))
-            elif isinstance(actions, (list, tuple, np.ndarray)):
-                act = actions[pid]
-            else:
-                act = (MoveAction.NOOP, BombAction.NOOP)
-
-            if isinstance(act, (list, tuple, np.ndarray)):
-                m_act = int(act[0])
-                b_act = int(act[1]) if len(act) > 1 else BombAction.NOOP
-            else:
-                # Fallback for discrete single int (0..5)
-                val = int(act)
-                if val == 5:
-                    m_act = MoveAction.NOOP
-                    b_act = BombAction.PLACE_BOMB
+        if (
+            isinstance(actions, (list, tuple))
+            and len(actions) == 2
+            and isinstance(actions[0], tuple)
+            and isinstance(actions[1], tuple)
+        ):
+            parsed_actions = [
+                (int(actions[0][0]), int(actions[0][1])),
+                (int(actions[1][0]), int(actions[1][1])),
+            ]
+        else:
+            parsed_actions = []
+            for pid in range(len(state.players)):
+                if isinstance(actions, dict):
+                    act = actions.get(pid, (MoveAction.NOOP, BombAction.NOOP))
+                elif isinstance(actions, (list, tuple, np.ndarray)):
+                    act = actions[pid]
                 else:
-                    m_act = val
-                    b_act = BombAction.NOOP
-            parsed_actions.append((m_act, b_act))
+                    act = (MoveAction.NOOP, BombAction.NOOP)
+
+                if isinstance(act, (list, tuple, np.ndarray)):
+                    m_act = int(act[0])
+                    b_act = int(act[1]) if len(act) > 1 else BombAction.NOOP
+                else:
+                    # Fallback for discrete single int (0..5)
+                    val = int(act)
+                    if val == 5:
+                        m_act = MoveAction.NOOP
+                        b_act = BombAction.PLACE_BOMB
+                    else:
+                        m_act = val
+                        b_act = BombAction.NOOP
+                parsed_actions.append((m_act, b_act))
 
         # 2. Process bomb placement
         for pid, (m_act, b_act) in enumerate(parsed_actions):
@@ -82,8 +94,8 @@ class BombermanPhysics:
             if active_count >= player.max_bombs:
                 continue
 
-            tr = int(np.floor(player.r))
-            tc = int(np.floor(player.c))
+            tr = math.floor(player.r)
+            tc = math.floor(player.c)
 
             # Tile must be within bounds and not already contain a bomb
             if not (0 <= tr < GRID_SIZE and 0 <= tc < GRID_SIZE):
@@ -111,67 +123,75 @@ class BombermanPhysics:
             state.bombs.append(new_bomb)
 
         # 3. Move rolling bombs
-        for bomb in state.bombs:
-            BombermanPhysics.update_rolling_bomb(bomb, state)
+        if state.bombs:
+            for bomb in state.bombs:
+                if bomb.velocity_r != 0.0 or bomb.velocity_c != 0.0:
+                    BombermanPhysics.update_rolling_bomb(bomb, state)
 
         # 4. Move players (including kicking stationary bombs & corner sliding)
         kick_impulses: list[tuple[BombState, float, float]] = []
         for pid, (m_act, _) in enumerate(parsed_actions):
             player = state.players[pid]
-            if player.alive and m_act != MoveAction.NOOP:
+            if player.alive and m_act != 0:
                 BombermanPhysics.move_player(
-                    player, MoveAction(m_act), state, kick_impulses=kick_impulses
+                    player, m_act, state, kick_impulses=kick_impulses  # type: ignore[arg-type]
                 )
 
         # Resolve accumulated kick impulses (opposing simultaneous kicks cancel out)
-        bomb_net_impulse: dict[int, list[tuple[float, float]]] = {}
-        for b, ir, ic in kick_impulses:
-            bomb_net_impulse.setdefault(b.id, []).append((ir, ic))
+        if kick_impulses:
+            bomb_net_impulse: dict[int, list[tuple[float, float]]] = {}
+            for b, ir, ic in kick_impulses:
+                bomb_net_impulse.setdefault(b.id, []).append((ir, ic))
 
-        for b in state.bombs:
-            if b.id in bomb_net_impulse:
-                impulses = bomb_net_impulse[b.id]
-                total_r = sum(ir for ir, ic in impulses)
-                total_c = sum(ic for ir, ic in impulses)
-                if abs(total_r) < 1e-5:
-                    b.velocity_r = 0.0
-                else:
-                    b.velocity_r = 0.25 if total_r > 0 else -0.25
+            for b in state.bombs:
+                if b.id in bomb_net_impulse:
+                    impulses = bomb_net_impulse[b.id]
+                    total_r = sum(ir for ir, ic in impulses)
+                    total_c = sum(ic for ir, ic in impulses)
+                    if abs(total_r) < 1e-5:
+                        b.velocity_r = 0.0
+                    else:
+                        b.velocity_r = 0.25 if total_r > 0 else -0.25
 
-                if abs(total_c) < 1e-5:
-                    b.velocity_c = 0.0
-                else:
-                    b.velocity_c = 0.25 if total_c > 0 else -0.25
+                    if abs(total_c) < 1e-5:
+                        b.velocity_c = 0.0
+                    else:
+                        b.velocity_c = 0.25 if total_c > 0 else -0.25
 
         # 5. Update bomb pass-through hysteresis
-        for bomb in state.bombs:
-            b_tr, b_tc = bomb.tile
-            to_remove: list[int] = []
-            for pid in bomb.overlapping_players:
-                p = state.players[pid]
-                if not (p.alive and BombermanPhysics.player_overlaps_tile(p, b_tr, b_tc)):
-                    to_remove.append(pid)
-            for pid in to_remove:
-                bomb.overlapping_players.remove(pid)
+        if state.bombs:
+            for bomb in state.bombs:
+                if not bomb.overlapping_players:
+                    continue
+                b_tr, b_tc = bomb.tile
+                to_remove: list[int] = []
+                for pid in bomb.overlapping_players:
+                    p = state.players[pid]
+                    if not (p.alive and BombermanPhysics.player_overlaps_tile(p, b_tr, b_tc)):
+                        to_remove.append(pid)
+                for pid in to_remove:
+                    bomb.overlapping_players.remove(pid)
 
         # 6. Power-up collection
+        powerups = state.powerups
         for player in state.players:
             if not player.alive:
                 continue
-            pr = int(np.floor(player.r))
-            pc = int(np.floor(player.c))
+            pr = math.floor(player.r)
+            pc = math.floor(player.c)
             if 0 <= pr < GRID_SIZE and 0 <= pc < GRID_SIZE:
-                ptype = state.powerups[pr, pc]
-                if ptype != PowerUpType.NONE:
+                ptype = powerups[pr, pc]
+                if ptype != 0:
                     BombermanPhysics.apply_powerup(player, PowerUpType(ptype))
-                    state.powerups[pr, pc] = PowerUpType.NONE
+                    powerups[pr, pc] = PowerUpType.NONE
 
         # 6b. Sudden death: the tile scheduled for the tick this step ends on turns into a pillar
         if state.sudden_death_start is not None and state.tick + 1 >= state.sudden_death_start:
             BombermanPhysics.apply_sudden_death_fill(state)
 
         # 7. Bomb detonations & recursive chain reactions
-        BombermanPhysics.resolve_explosions(state)
+        if state.bombs:
+            BombermanPhysics.resolve_explosions(state)
 
         # 8. Active flame decay & player damage
         BombermanPhysics.update_flames_and_damage(state)
@@ -269,7 +289,7 @@ class BombermanPhysics:
                     return
                 bomb.c += step_dist
             else:
-                tc = int(np.floor(bomb.c - 0.5))
+                tc = math.floor(bomb.c - 0.5)
                 if BombermanPhysics.is_tile_blocked_for_bomb(curr_tr, tc + 1, bomb.id, state):
                     bomb.c = tc + 0.5
                     bomb.velocity_r = 0.0
@@ -297,7 +317,7 @@ class BombermanPhysics:
                     return
                 bomb.c -= step_dist
             else:
-                tc = int(np.ceil(bomb.c - 0.5))
+                tc = math.ceil(bomb.c - 0.5)
                 if BombermanPhysics.is_tile_blocked_for_bomb(curr_tr, tc - 1, bomb.id, state):
                     bomb.c = tc + 0.5
                     bomb.velocity_r = 0.0
@@ -325,7 +345,7 @@ class BombermanPhysics:
                     return
                 bomb.r += step_dist
             else:
-                tr = int(np.floor(bomb.r - 0.5))
+                tr = math.floor(bomb.r - 0.5)
                 if BombermanPhysics.is_tile_blocked_for_bomb(tr + 1, curr_tc, bomb.id, state):
                     bomb.r = tr + 0.5
                     bomb.velocity_r = 0.0
@@ -353,7 +373,7 @@ class BombermanPhysics:
                     return
                 bomb.r -= step_dist
             else:
-                tr = int(np.ceil(bomb.r - 0.5))
+                tr = math.ceil(bomb.r - 0.5)
                 if BombermanPhysics.is_tile_blocked_for_bomb(tr - 1, curr_tc, bomb.id, state):
                     bomb.r = tr + 0.5
                     bomb.velocity_r = 0.0
@@ -375,8 +395,10 @@ class BombermanPhysics:
         """Check if tile (r, c) blocks player movement."""
         if r < 0 or r >= GRID_SIZE or c < 0 or c >= GRID_SIZE:
             return True, None
-        if state.grid[r, c] != TileType.EMPTY:
+        if state.grid[r, c] != 0:
             return True, None
+        if not state.bombs:
+            return False, None
         for b in state.bombs:
             b_tr, b_tc = b.tile
             if b_tr == r and b_tc == c:
@@ -407,8 +429,8 @@ class BombermanPhysics:
                 bomb.velocity_r = ir
                 bomb.velocity_c = ic
 
-        tr = max(0, min(GRID_SIZE - 1, int(np.floor(player.r))))
-        tc = max(0, min(GRID_SIZE - 1, int(np.floor(player.c))))
+        tr = max(0, min(GRID_SIZE - 1, math.floor(player.r)))
+        tc = max(0, min(GRID_SIZE - 1, math.floor(player.c)))
         center_r = tr + 0.5
         center_c = tc + 0.5
 
@@ -428,14 +450,14 @@ class BombermanPhysics:
                     player.r = max(player.r - step_dist, center_r)
                     diff_c = center_c - player.c
                     if abs(diff_c) > 1e-7:
-                        player.c += np.sign(diff_c) * min(step_dist, abs(diff_c))
+                        player.c += (1.0 if diff_c > 0.0 else (-1.0 if diff_c < 0.0 else 0.0)) * min(step_dist, abs(diff_c))
                         if abs(player.c - center_c) < 1e-5:
                             player.c = center_c
                     return
 
             diff_c = center_c - player.c
             if abs(diff_c) > 1e-7:
-                player.c += np.sign(diff_c) * min(step_dist, abs(diff_c))
+                player.c += (1.0 if diff_c > 0.0 else (-1.0 if diff_c < 0.0 else 0.0)) * min(step_dist, abs(diff_c))
                 if abs(player.c - center_c) < 1e-5:
                     player.c = center_c
 
@@ -446,11 +468,11 @@ class BombermanPhysics:
                 return
 
             front_r = max(0.0, target_r - PLAYER_HALF_SIZE)
-            tile_r = max(0, min(GRID_SIZE - 1, int(np.floor(front_r))))
+            tile_r = max(0, min(GRID_SIZE - 1, math.floor(front_r)))
             col_left = max(0.0, player.c - PLAYER_HALF_SIZE)
             col_right = min(float(GRID_SIZE) - 1e-7, player.c + PLAYER_HALF_SIZE)
-            col1 = max(0, min(GRID_SIZE - 1, int(np.floor(col_left))))
-            col2 = max(0, min(GRID_SIZE - 1, int(np.floor(col_right))))
+            col1 = max(0, min(GRID_SIZE - 1, math.floor(col_left)))
+            col2 = max(0, min(GRID_SIZE - 1, math.floor(col_right)))
 
             if col1 == col2:
                 obs, b = BombermanPhysics.is_tile_obstacle_for_player(player, tile_r, col1, state)
@@ -523,14 +545,14 @@ class BombermanPhysics:
                     player.r = min(player.r + step_dist, center_r)
                     diff_c = center_c - player.c
                     if abs(diff_c) > 1e-7:
-                        player.c += np.sign(diff_c) * min(step_dist, abs(diff_c))
+                        player.c += (1.0 if diff_c > 0.0 else (-1.0 if diff_c < 0.0 else 0.0)) * min(step_dist, abs(diff_c))
                         if abs(player.c - center_c) < 1e-5:
                             player.c = center_c
                     return
 
             diff_c = center_c - player.c
             if abs(diff_c) > 1e-7:
-                player.c += np.sign(diff_c) * min(step_dist, abs(diff_c))
+                player.c += (1.0 if diff_c > 0.0 else (-1.0 if diff_c < 0.0 else 0.0)) * min(step_dist, abs(diff_c))
                 if abs(player.c - center_c) < 1e-5:
                     player.c = center_c
 
@@ -541,11 +563,11 @@ class BombermanPhysics:
                 return
 
             front_r = min(float(GRID_SIZE) - 1e-7, target_r + PLAYER_HALF_SIZE)
-            tile_r = max(0, min(GRID_SIZE - 1, int(np.floor(front_r))))
+            tile_r = max(0, min(GRID_SIZE - 1, math.floor(front_r)))
             col_left = max(0.0, player.c - PLAYER_HALF_SIZE)
             col_right = min(float(GRID_SIZE) - 1e-7, player.c + PLAYER_HALF_SIZE)
-            col1 = max(0, min(GRID_SIZE - 1, int(np.floor(col_left))))
-            col2 = max(0, min(GRID_SIZE - 1, int(np.floor(col_right))))
+            col1 = max(0, min(GRID_SIZE - 1, math.floor(col_left)))
+            col2 = max(0, min(GRID_SIZE - 1, math.floor(col_right)))
 
             if col1 == col2:
                 obs, b = BombermanPhysics.is_tile_obstacle_for_player(player, tile_r, col1, state)
@@ -618,14 +640,14 @@ class BombermanPhysics:
                     player.c = max(player.c - step_dist, center_c)
                     diff_r = center_r - player.r
                     if abs(diff_r) > 1e-7:
-                        player.r += np.sign(diff_r) * min(step_dist, abs(diff_r))
+                        player.r += (1.0 if diff_r > 0.0 else (-1.0 if diff_r < 0.0 else 0.0)) * min(step_dist, abs(diff_r))
                         if abs(player.r - center_r) < 1e-5:
                             player.r = center_r
                     return
 
             diff_r = center_r - player.r
             if abs(diff_r) > 1e-7:
-                player.r += np.sign(diff_r) * min(step_dist, abs(diff_r))
+                player.r += (1.0 if diff_r > 0.0 else (-1.0 if diff_r < 0.0 else 0.0)) * min(step_dist, abs(diff_r))
                 if abs(player.r - center_r) < 1e-5:
                     player.r = center_r
 
@@ -636,11 +658,11 @@ class BombermanPhysics:
                 return
 
             front_c = max(0.0, target_c - PLAYER_HALF_SIZE)
-            tile_c = max(0, min(GRID_SIZE - 1, int(np.floor(front_c))))
+            tile_c = max(0, min(GRID_SIZE - 1, math.floor(front_c)))
             row_top = max(0.0, player.r - PLAYER_HALF_SIZE)
             row_bottom = min(float(GRID_SIZE) - 1e-7, player.r + PLAYER_HALF_SIZE)
-            row1 = max(0, min(GRID_SIZE - 1, int(np.floor(row_top))))
-            row2 = max(0, min(GRID_SIZE - 1, int(np.floor(row_bottom))))
+            row1 = max(0, min(GRID_SIZE - 1, math.floor(row_top)))
+            row2 = max(0, min(GRID_SIZE - 1, math.floor(row_bottom)))
 
             if row1 == row2:
                 obs, b = BombermanPhysics.is_tile_obstacle_for_player(player, row1, tile_c, state)
@@ -713,14 +735,14 @@ class BombermanPhysics:
                     player.c = min(player.c + step_dist, center_c)
                     diff_r = center_r - player.r
                     if abs(diff_r) > 1e-7:
-                        player.r += np.sign(diff_r) * min(step_dist, abs(diff_r))
+                        player.r += (1.0 if diff_r > 0.0 else (-1.0 if diff_r < 0.0 else 0.0)) * min(step_dist, abs(diff_r))
                         if abs(player.r - center_r) < 1e-5:
                             player.r = center_r
                     return
 
             diff_r = center_r - player.r
             if abs(diff_r) > 1e-7:
-                player.r += np.sign(diff_r) * min(step_dist, abs(diff_r))
+                player.r += (1.0 if diff_r > 0.0 else (-1.0 if diff_r < 0.0 else 0.0)) * min(step_dist, abs(diff_r))
                 if abs(player.r - center_r) < 1e-5:
                     player.r = center_r
 
@@ -731,11 +753,11 @@ class BombermanPhysics:
                 return
 
             front_c = min(float(GRID_SIZE) - 1e-7, target_c + PLAYER_HALF_SIZE)
-            tile_c = max(0, min(GRID_SIZE - 1, int(np.floor(front_c))))
+            tile_c = max(0, min(GRID_SIZE - 1, math.floor(front_c)))
             row_top = max(0.0, player.r - PLAYER_HALF_SIZE)
             row_bottom = min(float(GRID_SIZE) - 1e-7, player.r + PLAYER_HALF_SIZE)
-            row1 = max(0, min(GRID_SIZE - 1, int(np.floor(row_top))))
-            row2 = max(0, min(GRID_SIZE - 1, int(np.floor(row_bottom))))
+            row1 = max(0, min(GRID_SIZE - 1, math.floor(row_top)))
+            row2 = max(0, min(GRID_SIZE - 1, math.floor(row_bottom)))
 
             if row1 == row2:
                 obs, b = BombermanPhysics.is_tile_obstacle_for_player(player, row1, tile_c, state)
@@ -836,8 +858,8 @@ class BombermanPhysics:
             detonated_ids.add(b.id)
             bits = (1 << b.owner_id) | chain_bits.get(b.id, 0)
 
-            br = int(np.floor(b.r))
-            bc = int(np.floor(b.c))
+            br = math.floor(b.r)
+            bc = math.floor(b.c)
 
             # Flame on bomb center tile
             if 0 <= br < GRID_SIZE and 0 <= bc < GRID_SIZE:
@@ -922,27 +944,30 @@ class BombermanPhysics:
     @staticmethod
     def update_flames_and_damage(state: GameState) -> None:
         """Apply flame damage to players and decrement flame timers."""
+        ft = state.flame_timer
+        has_flames = bool(ft.any())
         # 1. Damage check for each player
         for player in state.players:
             if not player.alive:
                 continue
 
-            pr = int(np.floor(player.r))
-            pc = int(np.floor(player.c))
-
             had_shield = player.shield_timer > 0
             if had_shield:
                 player.shield_timer -= 1
 
-            if 0 <= pr < GRID_SIZE and 0 <= pc < GRID_SIZE:
-                if state.flame_timer[pr, pc] > 0:
-                    if not had_shield:
-                        player.alive = False
-                        player.eliminated_by = ELIMINATED_BY_FLAME
-                        player.elimination_mask = int(state.flame_owner_mask[pr, pc])
+            if has_flames:
+                pr = math.floor(player.r)
+                pc = math.floor(player.c)
+                if 0 <= pr < GRID_SIZE and 0 <= pc < GRID_SIZE:
+                    if ft[pr, pc] > 0:
+                        if not had_shield:
+                            player.alive = False
+                            player.eliminated_by = ELIMINATED_BY_FLAME
+                            player.elimination_mask = int(state.flame_owner_mask[pr, pc])
 
         # 2. Decrement flame timers
-        active_flames = state.flame_timer > 0
-        state.flame_timer[active_flames] -= 1
-        extinguished = (state.flame_timer == 0) & active_flames
-        state.flame_owner_mask[extinguished] = 0
+        if has_flames:
+            active_flames = ft > 0
+            ft[active_flames] -= 1
+            extinguished = (ft == 0) & active_flames
+            state.flame_owner_mask[extinguished] = 0

@@ -399,7 +399,8 @@ class ReplayRecorder:
         self._next_bomb_id: list[int] = []
         self.events: list[GameEvent] = []
 
-        self._prev_state: GameState | None = None
+        self._prev_grid: np.ndarray | None = None
+        self._prev_player_snap: tuple[tuple[Any, ...], tuple[Any, ...]] | None = None
 
     def __len__(self) -> int:
         return self.frames_count
@@ -580,19 +581,24 @@ class ReplayRecorder:
         else:
             self._detect_events(state)
 
-        self._prev_state = state.clone()
+        self._prev_grid = self._grid[-1]
+        self._prev_player_snap = (
+            (p0.alive, p0.shield_timer, p0.max_bombs, p0.blast_radius, p0.speed, p0.can_kick, p0.bomb_pass),
+            (p1.alive, p1.shield_timer, p1.max_bombs, p1.blast_radius, p1.speed, p1.can_kick, p1.bomb_pass),
+        )
         self.frames_count += 1
 
     def _detect_events(self, curr_state: GameState) -> None:
         """Infer discrete events by comparing with previous frame."""
-        if self._prev_state is None:
+        if self._prev_player_snap is None or self._prev_grid is None:
             return
 
         tick = curr_state.tick
+        prev_snap = self._prev_player_snap
 
         # Player deaths
         for pid in (0, 1):
-            if self._prev_state.players[pid].alive and not curr_state.players[pid].alive:
+            if prev_snap[pid][0] and not curr_state.players[pid].alive:
                 self.events.append(
                     GameEvent(
                         tick=tick,
@@ -605,7 +611,7 @@ class ReplayRecorder:
 
         # Shield activations
         for pid in (0, 1):
-            if self._prev_state.players[pid].shield_timer == 0 and curr_state.players[pid].shield_timer > 0:
+            if prev_snap[pid][1] == 0 and curr_state.players[pid].shield_timer > 0:
                 self.events.append(
                     GameEvent(
                         tick=tick,
@@ -618,52 +624,53 @@ class ReplayRecorder:
 
         # Powerup pickups
         for pid in (0, 1):
-            prev_p = self._prev_state.players[pid]
+            _, _, prev_max_bombs, prev_blast, prev_speed, prev_kick, prev_pass = prev_snap[pid]
             curr_p = curr_state.players[pid]
-            if curr_p.max_bombs > prev_p.max_bombs:
+            if curr_p.max_bombs > prev_max_bombs:
                 self.events.append(GameEvent(tick=tick, event_type="powerup_pickup", description=f"P{pid} collected +Bomb", player_id=pid, tile=curr_p.tile))
-            elif curr_p.blast_radius > prev_p.blast_radius:
+            elif curr_p.blast_radius > prev_blast:
                 self.events.append(GameEvent(tick=tick, event_type="powerup_pickup", description=f"P{pid} collected +Blast", player_id=pid, tile=curr_p.tile))
-            elif curr_p.speed > prev_p.speed:
+            elif curr_p.speed > prev_speed:
                 self.events.append(GameEvent(tick=tick, event_type="powerup_pickup", description=f"P{pid} collected +Speed", player_id=pid, tile=curr_p.tile))
-            elif curr_p.can_kick and not prev_p.can_kick:
+            elif curr_p.can_kick and not prev_kick:
                 self.events.append(GameEvent(tick=tick, event_type="powerup_pickup", description=f"P{pid} collected Kick", player_id=pid, tile=curr_p.tile))
-            elif curr_p.bomb_pass and not prev_p.bomb_pass:
+            elif curr_p.bomb_pass and not prev_pass:
                 self.events.append(GameEvent(tick=tick, event_type="powerup_pickup", description=f"P{pid} collected Bomb Pass", player_id=pid, tile=curr_p.tile))
 
         # Brick breaches / destructions, attributed to the owner of the flame
-        bricks_by_owner = [0, 0]
-        bricks_unattributed = 0
-        broken = (self._prev_state.grid == TileType.BRICK) & (curr_state.grid == TileType.EMPTY)
-        for r, c in zip(*np.nonzero(broken)):
-            mask = int(curr_state.flame_owner_mask[r, c])
-            if mask & 1:
-                bricks_by_owner[0] += 1
-            if mask & 2:
-                bricks_by_owner[1] += 1
-            if mask == 0:
-                bricks_unattributed += 1
-        for pid in (0, 1):
-            if bricks_by_owner[pid] > 0:
-                n = bricks_by_owner[pid]
+        broken = (self._prev_grid == TileType.BRICK) & (curr_state.grid == TileType.EMPTY)
+        if broken.any():
+            bricks_by_owner = [0, 0]
+            bricks_unattributed = 0
+            for r, c in zip(*np.nonzero(broken)):
+                mask = int(curr_state.flame_owner_mask[r, c])
+                if mask & 1:
+                    bricks_by_owner[0] += 1
+                if mask & 2:
+                    bricks_by_owner[1] += 1
+                if mask == 0:
+                    bricks_unattributed += 1
+            for pid in (0, 1):
+                if bricks_by_owner[pid] > 0:
+                    n = bricks_by_owner[pid]
+                    self.events.append(
+                        GameEvent(
+                            tick=tick,
+                            event_type="brick_destroyed",
+                            description=f"P{pid} destroyed {n} brick(s)",
+                            player_id=pid,
+                            data={"count": n},
+                        )
+                    )
+            if bricks_unattributed > 0:
                 self.events.append(
                     GameEvent(
                         tick=tick,
                         event_type="brick_destroyed",
-                        description=f"P{pid} destroyed {n} brick(s)",
-                        player_id=pid,
-                        data={"count": n},
+                        description=f"{bricks_unattributed} brick(s) destroyed",
+                        data={"count": bricks_unattributed},
                     )
                 )
-        if bricks_unattributed > 0:
-            self.events.append(
-                GameEvent(
-                    tick=tick,
-                    event_type="brick_destroyed",
-                    description=f"{bricks_unattributed} brick(s) destroyed",
-                    data={"count": bricks_unattributed},
-                )
-            )
 
     def to_episode(self) -> ReplayEpisode:
         """Pack recorded lists into a contiguous ReplayEpisode."""
