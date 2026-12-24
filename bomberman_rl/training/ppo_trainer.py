@@ -310,7 +310,7 @@ class PPOTrainer:
             (self.rollout_steps, buf_envs), dtype=torch.bool, device=self.device
         )
 
-        # Initialize Vectorized Environment
+        # Initialize Vectorized Environment (recording runs inside the workers during training)
         vec_cls = AsyncVectorEnv if use_async else SyncVectorEnv
         self.vec_env = vec_cls(
             num_envs=num_envs,
@@ -323,6 +323,8 @@ class PPOTrainer:
             sudden_death_start=self.sudden_death_start,
             double_ko_tiebreak=self.double_ko_tiebreak,
             stat_reward=self.stat_reward,
+            record_replays=True,
+            start_generation=self.start_generation,
         )
 
     def toggle_telemetry(self, show: bool | None = None) -> bool:
@@ -627,6 +629,7 @@ class PPOTrainer:
         # Escape guidance is a pure function of the generation index
         escape_guidance_prob = escape_guidance_prob_for_generation(generation)
         self.vec_env.set_escape_guidance(escape_guidance_prob)
+        self.vec_env.set_generation(generation)
 
         # Candidate pool of past checkpoints (up to 20 most recent prior to this generation)
         past_checkpoints = self.get_past_checkpoints(max_generation=generation - 1)[-20:]
@@ -780,6 +783,17 @@ class PPOTrainer:
             act_0_np = actions_0.cpu().numpy()
             act_1_np = np.array(act_1_send, dtype=np.int64)
 
+            # Pack per-decision probabilities and values for worker-side replay recording
+            p0_move_np = probs_0["move"].cpu().numpy()
+            p0_bomb_np = probs_0["bomb"].cpu().numpy()
+            p0_probs_np = np.concatenate([p0_move_np, p0_bomb_np], axis=1)
+            p1_probs_send = [
+                np.concatenate([p["move"], p["bomb"]]) if p is not None else None
+                for p in probs_1_list
+            ]
+            v0_np = values_0.cpu().numpy()
+            v1_np = np.asarray(values_1_list, dtype=np.float32)
+
             # Step vectorized environment
             (
                 next_obs_0,
@@ -790,7 +804,11 @@ class PPOTrainer:
                 next_mask_0,
                 next_obs_1,
                 next_mask_1,
-            ) = self.vec_env.step(act_0_np, act_1_np)
+            ) = self.vec_env.step(
+                act_0_np,
+                act_1_np,
+                replay_telemetry=(p0_probs_np, p1_probs_send, v0_np, v1_np),
+            )
 
             dones = terminateds | truncateds
             # Artificial time-limit truncations are folded into the reward as gamma**elapsed_ticks * V(final state),
@@ -877,70 +895,28 @@ class PPOTrainer:
                 if m_stats is not None:
                     self.diagnostics.record_match(m_stats)
 
-            # Record trajectory frames & evaluate finished episodes for interest score
-            p0_move_np = probs_0["move"].cpu().numpy()
-            p0_bomb_np = probs_0["bomb"].cpu().numpy()
-            v0_np = values_0.cpu().numpy()
-
+            # Evaluate finished episodes for interest score / reservoir sampling; fetch from worker only when selected
             for i in range(self.num_envs):
-                # One replay frame per physics tick; the decision's probabilities and values repeat across its ticks
-                v0_val = float(v0_np[i])
-                v1_val = float(values_1_list[i])
-                ap0 = {"move": p0_move_np[i], "bomb": p0_bomb_np[i]}
-                ap1 = probs_1_list[i]
-                for frame_state, frame_actions, tel_0, tel_1 in step_infos[i]["frames"]:
-                    self._episode_trajectories[i].record_frame(
-                        state=frame_state,
-                        actions=list(frame_actions),
-                        action_probs_p0=ap0,
-                        action_probs_p1=ap1,
-                        value_p0=v0_val,
-                        value_p1=v1_val,
-                        rewards_p0=tel_0,
-                        rewards_p1=tel_1,
-                    )
-
                 if dones[i]:
-                    final_st = step_infos[i].get("final_state")
-                    if final_st is not None:
-                        self._episode_trajectories[i].record_frame(
-                            state=final_st,
-                            actions=[(0, 0), (0, 0)],
-                            action_probs_p0=None,
-                            action_probs_p1=None,
-                            value_p0=0.0,
-                            value_p1=0.0,
-                            rewards_p0=None,
-                            rewards_p1=None,
-                        )
-
                     m_stats = step_infos[i].get("match_stats")
                     if m_stats is not None:
-                        end_reason = match_end_reason(m_stats, done=True, truncated=bool(truncateds[i]))
-                        self._episode_trajectories[i].metadata["end_reason"] = end_reason
-                        self._episode_trajectories[i].metadata["max_episode_ticks"] = int(self.max_episode_ticks)
                         score = compute_interest_score(
                             bricks_destroyed=m_stats.bricks_destroyed,
                             powerups_collected=m_stats.powerups_collected,
                             kicks_executed=m_stats.kicks_executed,
                             match_duration_ticks=m_stats.ticks,
                         )
-                        if score > highest_interest_score:
+                        is_best = score > highest_interest_score
+                        if is_best:
                             highest_interest_score = score
-                            best_episode_trajectory = self._episode_trajectories[i].to_episode()
                         finished_episodes += 1
-                        if self._replay_rng.random() * finished_episodes < 1.0:
-                            sample_episode = self._episode_trajectories[i].to_episode()
-
-                    self._episode_trajectories[i] = ReplayRecorder(
-                        metadata={
-                            "fps": 20,
-                            "generation": generation,
-                            "env_idx": i,
-                            "agent_p0": f"policy_gen_{generation:04d}",
-                            "agent_p1": f"policy_gen_{generation:04d}",
-                        }
-                    )
+                        is_sample = (self._replay_rng.random() * finished_episodes) < 1.0
+                        if is_best or is_sample:
+                            ep = self.vec_env.fetch_episode(i)
+                            if is_best:
+                                best_episode_trajectory = ep
+                            if is_sample:
+                                sample_episode = ep
 
             obs_0 = next_obs_0
             mask_0 = next_mask_0
