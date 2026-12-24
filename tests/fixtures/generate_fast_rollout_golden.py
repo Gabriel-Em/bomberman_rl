@@ -202,6 +202,9 @@ def generate_replay_golden() -> dict[str, Any]:
             double_ko_tiebreak=True,
             stat_reward="gain",
         )
+        trainer._last_obs_0, trainer._last_mask_0, trainer._last_obs_1, trainer._last_mask_1, trainer._last_infos = (
+            trainer.vec_env.reset(seed=7)
+        )
         try:
             metrics = trainer.train_generation(0)
         finally:

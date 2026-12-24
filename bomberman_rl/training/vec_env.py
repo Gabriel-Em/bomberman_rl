@@ -31,6 +31,8 @@ from bomberman_rl.engine.physics import BombermanPhysics
 from bomberman_rl.engine.rules import resolve_tiebreak
 from bomberman_rl.rl.observation import (
     ObservationBuilder,
+    SCALAR_DIM,
+    SPATIAL_CHANNELS,
     compute_danger_map,
     flip_action_to_world,
 )
@@ -1210,24 +1212,48 @@ def _worker_fn(
     stat_reward: str = "pbrs",
     record_replays: bool = False,
     return_frames: bool = True,
-    env_idx: int = 0,
+    env_indices: Sequence[int] | None = None,
+    seeds: Sequence[int | None] | None = None,
     start_generation: int = 0,
 ) -> None:
-    env = BombermanMatchEnv(
-        seed=seed,
-        escape_guidance_prob=escape_guidance_prob,
-        max_episode_ticks=max_episode_ticks,
-        gamma=gamma,
-        opponent_mix=opponent_mix,
-        decision_interval=decision_interval,
-        sudden_death_start=sudden_death_start,
-        double_ko_tiebreak=double_ko_tiebreak,
-        stat_reward=stat_reward,
-        return_frames=return_frames,
-    )
+    idxs = (0,) if env_indices is None else tuple(int(i) for i in env_indices)
+    env_seeds = (seed,) if seeds is None else tuple(seeds)
+    k = len(idxs)
+    envs = [
+        BombermanMatchEnv(
+            seed=env_seeds[j],
+            escape_guidance_prob=escape_guidance_prob,
+            max_episode_ticks=max_episode_ticks,
+            gamma=gamma,
+            opponent_mix=opponent_mix,
+            decision_interval=decision_interval,
+            sudden_death_start=sudden_death_start,
+            double_ko_tiebreak=double_ko_tiebreak,
+            stat_reward=stat_reward,
+            return_frames=return_frames,
+        )
+        for j in range(k)
+    ]
     generation = int(start_generation)
-    recorder: ReplayRecorder | None = _make_replay_recorder(generation, env_idx) if record_replays else None
-    finished_recorder: ReplayRecorder | None = None
+    recorders: list[ReplayRecorder] | None = (
+        [_make_replay_recorder(generation, idxs[j]) for j in range(k)] if record_replays else None
+    )
+    finished_recorders: list[ReplayRecorder | None] = [None] * k
+
+    # Pre-allocated stacked output buffers sent once per worker per step/reset.
+    sp0 = np.empty((k, SPATIAL_CHANNELS, GRID_SIZE, GRID_SIZE), dtype=np.float32)
+    sc0 = np.empty((k, SCALAR_DIM), dtype=np.float32)
+    cr0 = np.empty((k, 4), dtype=np.float32)
+    mm0 = np.empty((k, 5), dtype=bool)
+    mb0 = np.empty((k, 2), dtype=bool)
+    sp1 = np.empty((k, SPATIAL_CHANNELS, GRID_SIZE, GRID_SIZE), dtype=np.float32)
+    sc1 = np.empty((k, SCALAR_DIM), dtype=np.float32)
+    cr1 = np.empty((k, 4), dtype=np.float32)
+    mm1 = np.empty((k, 5), dtype=bool)
+    mb1 = np.empty((k, 2), dtype=bool)
+    rews = np.empty(k, dtype=np.float32)
+    terms = np.empty(k, dtype=bool)
+    truncs = np.empty(k, dtype=bool)
 
     while True:
         try:
@@ -1240,30 +1266,81 @@ def _worker_fn(
 
         try:
             if cmd == "reset":
+                local_seeds = data["seeds"]
                 past_checkpoints = data.get("past_checkpoints", None)
-                o0, m0, o1, m1, info = env.reset(seed=data.get("seed", None), past_checkpoint_paths=past_checkpoints)
-                if record_replays:
-                    recorder = _make_replay_recorder(generation, env_idx)
-                    finished_recorder = None
-                pipe.send(("ok", (o0, m0, o1, m1, info)))
+                infos: list[dict[str, Any]] = []
+                for j, env in enumerate(envs):
+                    o0, m0, o1, m1, info = env.reset(seed=local_seeds[j], past_checkpoint_paths=past_checkpoints)
+                    if recorders is not None:
+                        recorders[j] = _make_replay_recorder(generation, idxs[j])
+                        finished_recorders[j] = None
+                    sp0[j] = o0["spatial"]
+                    sc0[j] = o0["scalars"]
+                    cr0[j] = o0["critic"]
+                    mm0[j] = m0["move_mask"]
+                    mb0[j] = m0["bomb_mask"]
+                    sp1[j] = o1["spatial"]
+                    sc1[j] = o1["scalars"]
+                    cr1[j] = o1["critic"]
+                    mm1[j] = m1["move_mask"]
+                    mb1[j] = m1["bomb_mask"]
+                    infos.append(info)
+                pipe.send(("ok", (sp0, sc0, cr0, mm0, mb0, sp1, sc1, cr1, mm1, mb1, infos)))
             elif cmd == "step":
-                act_0, act_1, tel = data
-                result = env.step(act_0, act_1, replay_recorder=recorder, replay_telemetry=tel)
-                if record_replays and (result[2] or result[3]):
-                    finished_recorder = recorder
-                    recorder = _make_replay_recorder(generation, env_idx)
-                pipe.send(("ok", result))
+                acts_0, acts_1, tel_batch = data
+                infos = []
+                p0_p = p1_p = v0_b = v1_b = None
+                if tel_batch is not None:
+                    p0_p, p1_p, v0_b, v1_b = tel_batch
+                for j, env in enumerate(envs):
+                    a0 = acts_0[j]
+                    a1 = acts_1[j] if acts_1 is not None else None
+                    rec = recorders[j] if recorders is not None else None
+                    tel = None
+                    if rec is not None and tel_batch is not None:
+                        tel = (
+                            p0_p[j] if p0_p is not None else None,
+                            p1_p[j] if p1_p is not None else None,
+                            float(v0_b[j]) if v0_b is not None else 0.0,
+                            float(v1_b[j]) if v1_b is not None else 0.0,
+                        )
+                    o0, r0, term, trunc, info, m0, o1, m1 = env.step(
+                        a0, a1, replay_recorder=rec, replay_telemetry=tel
+                    )
+                    if rec is not None and (term or trunc):
+                        finished_recorders[j] = rec
+                        assert recorders is not None
+                        recorders[j] = _make_replay_recorder(generation, idxs[j])
+                    sp0[j] = o0["spatial"]
+                    sc0[j] = o0["scalars"]
+                    cr0[j] = o0["critic"]
+                    mm0[j] = m0["move_mask"]
+                    mb0[j] = m0["bomb_mask"]
+                    sp1[j] = o1["spatial"]
+                    sc1[j] = o1["scalars"]
+                    cr1[j] = o1["critic"]
+                    mm1[j] = m1["move_mask"]
+                    mb1[j] = m1["bomb_mask"]
+                    rews[j] = r0
+                    terms[j] = term
+                    truncs[j] = trunc
+                    infos.append(info)
+                pipe.send(("ok", (sp0, sc0, cr0, rews, terms, truncs, infos, mm0, mb0, sp1, sc1, cr1, mm1, mb1)))
             elif cmd == "set_escape_guidance":
-                env.set_escape_guidance(data)
+                for env in envs:
+                    env.set_escape_guidance(data)
                 pipe.send(("ok", True))
             elif cmd == "set_opponent_pool":
-                env.set_opponent_pool(data)
+                for env in envs:
+                    env.set_opponent_pool(data)
                 pipe.send(("ok", True))
             elif cmd == "set_generation":
                 generation = int(data)
                 pipe.send(("ok", True))
             elif cmd == "fetch_episode":
-                ep = finished_recorder.to_episode() if finished_recorder is not None else None
+                local_idx = int(data)
+                rec = finished_recorders[local_idx]
+                ep = rec.to_episode() if rec is not None else None
                 pipe.send(("ok", ep))
             else:
                 raise ValueError(f"Unknown worker command: {cmd!r}")
@@ -1273,7 +1350,7 @@ def _worker_fn(
 
 
 class AsyncVectorEnv:
-    """Asynchronous multi-process vectorized environment running N parallel matches."""
+    """Asynchronous multi-process vectorized environment running N parallel matches across W workers."""
 
     def __init__(
         self,
@@ -1290,25 +1367,43 @@ class AsyncVectorEnv:
         record_replays: bool = False,
         return_frames: bool | None = None,
         start_generation: int = 0,
+        num_workers: int | None = None,
     ) -> None:
-        self.num_envs = num_envs
+        if num_envs < 1:
+            raise ValueError(f"num_envs must be >= 1, got {num_envs!r}")
+        if num_workers is not None and num_workers < 1:
+            raise ValueError(f"num_workers must be >= 1, got {num_workers!r}")
+        self.num_envs = int(num_envs)
+        self.num_workers = min(self.num_envs, 8) if num_workers is None else min(self.num_envs, int(num_workers))
         self.record_replays = bool(record_replays)
         self.return_frames = (not self.record_replays) if return_frames is None else bool(return_frames)
         self.closed = False
         self.pipes: list[mp.connection.Connection] = []
         self.workers: list[mp.Process] = []
+        self._worker_slices: list[tuple[int, int]] = []
+        self._env_to_worker: list[tuple[int, int]] = []
 
         ctx = mp.get_context("forkserver" if "forkserver" in mp.get_all_start_methods() else "spawn")
 
-        for i in range(num_envs):
+        base, rem = divmod(self.num_envs, self.num_workers)
+        offset = 0
+        for w in range(self.num_workers):
+            count = base + (1 if w < rem else 0)
+            start, end = offset, offset + count
+            self._worker_slices.append((start, end))
+            for local_i in range(count):
+                self._env_to_worker.append((w, local_i))
+            offset = end
+
+            env_indices = tuple(range(start, end))
+            w_seeds = tuple(None if seed is None else seed + idx for idx in env_indices)
             parent_pipe, child_pipe = mp.Pipe()
-            w_seed = None if seed is None else seed + i
             proc = ctx.Process(
                 target=_worker_fn,
                 args=(
-                    child_pipe, w_seed, escape_guidance_prob, max_episode_ticks, gamma, opponent_mix,
+                    child_pipe, w_seeds[0], escape_guidance_prob, max_episode_ticks, gamma, opponent_mix,
                     decision_interval, sudden_death_start, double_ko_tiebreak, stat_reward,
-                    self.record_replays, self.return_frames, i, int(start_generation),
+                    self.record_replays, self.return_frames, env_indices, w_seeds, int(start_generation),
                 ),
                 daemon=True,
             )
@@ -1333,8 +1428,9 @@ class AsyncVectorEnv:
             self._recv_worker(idx)
 
     def fetch_episode(self, env_idx: int) -> ReplayEpisode | None:
-        self.pipes[env_idx].send(("fetch_episode", None))
-        return self._recv_worker(env_idx)
+        worker_idx, local_idx = self._env_to_worker[env_idx]
+        self.pipes[worker_idx].send(("fetch_episode", local_idx))
+        return self._recv_worker(worker_idx)
 
     def set_escape_guidance(self, prob: float) -> None:
         for pipe in self.pipes:
@@ -1362,43 +1458,49 @@ class AsyncVectorEnv:
     ]:
         if seeds is not None and len(seeds) != self.num_envs:
             raise ValueError(f"Expected {self.num_envs} seeds, got {len(seeds)}")
-        for i, pipe in enumerate(self.pipes):
-            s = seeds[i] if seeds is not None else (None if seed is None else seed + i)
-            pipe.send(("reset", {"seed": s, "past_checkpoints": past_checkpoint_paths}))
+        for w, pipe in enumerate(self.pipes):
+            start, end = self._worker_slices[w]
+            if seeds is not None:
+                local_seeds = list(seeds[start:end])
+            else:
+                local_seeds = [None if seed is None else seed + idx for idx in range(start, end)]
+            pipe.send(("reset", {"seeds": local_seeds, "past_checkpoints": past_checkpoint_paths}))
 
-        results = [self._recv_worker(i) for i in range(len(self.pipes))]
-        obs_p0_spatial = [r[0]["spatial"] for r in results]
-        obs_p0_scalars = [r[0]["scalars"] for r in results]
-        obs_p0_critic = [r[0]["critic"] for r in results]
-        masks_p0_move = [r[1]["move_mask"] for r in results]
-        masks_p0_bomb = [r[1]["bomb_mask"] for r in results]
+        results = [self._recv_worker(w) for w in range(len(self.pipes))]
+        if len(results) == 1:
+            sp0, sc0, cr0, mm0, mb0, sp1, sc1, cr1, mm1, mb1, infos = results[0]
+            return (
+                {"spatial": sp0, "scalars": sc0, "critic": cr0},
+                {"move_mask": mm0, "bomb_mask": mb0},
+                {"spatial": sp1, "scalars": sc1, "critic": cr1},
+                {"move_mask": mm1, "bomb_mask": mb1},
+                infos,
+            )
 
-        obs_p1_spatial = [r[2]["spatial"] for r in results]
-        obs_p1_scalars = [r[2]["scalars"] for r in results]
-        obs_p1_critic = [r[2]["critic"] for r in results]
-        masks_p1_move = [r[3]["move_mask"] for r in results]
-        masks_p1_bomb = [r[3]["bomb_mask"] for r in results]
-        infos = [r[4] for r in results]
-
-        obs_0 = {
-            "spatial": np.stack(obs_p0_spatial, axis=0),
-            "scalars": np.stack(obs_p0_scalars, axis=0),
-            "critic": np.stack(obs_p0_critic, axis=0),
-        }
-        mask_0 = {
-            "move_mask": np.stack(masks_p0_move, axis=0),
-            "bomb_mask": np.stack(masks_p0_bomb, axis=0),
-        }
-        obs_1 = {
-            "spatial": np.stack(obs_p1_spatial, axis=0),
-            "scalars": np.stack(obs_p1_scalars, axis=0),
-            "critic": np.stack(obs_p1_critic, axis=0),
-        }
-        mask_1 = {
-            "move_mask": np.stack(masks_p1_move, axis=0),
-            "bomb_mask": np.stack(masks_p1_bomb, axis=0),
-        }
-        return obs_0, mask_0, obs_1, mask_1, infos
+        infos: list[dict[str, Any]] = []
+        for r in results:
+            infos.extend(r[10])
+        return (
+            {
+                "spatial": np.concatenate([r[0] for r in results], axis=0),
+                "scalars": np.concatenate([r[1] for r in results], axis=0),
+                "critic": np.concatenate([r[2] for r in results], axis=0),
+            },
+            {
+                "move_mask": np.concatenate([r[3] for r in results], axis=0),
+                "bomb_mask": np.concatenate([r[4] for r in results], axis=0),
+            },
+            {
+                "spatial": np.concatenate([r[5] for r in results], axis=0),
+                "scalars": np.concatenate([r[6] for r in results], axis=0),
+                "critic": np.concatenate([r[7] for r in results], axis=0),
+            },
+            {
+                "move_mask": np.concatenate([r[8] for r in results], axis=0),
+                "bomb_mask": np.concatenate([r[9] for r in results], axis=0),
+            },
+            infos,
+        )
 
     def step(
         self,
@@ -1419,65 +1521,60 @@ class AsyncVectorEnv:
         if replay_telemetry is not None:
             p0_probs_batch, p1_probs_batch, v0_batch, v1_batch = replay_telemetry
 
-        for i, pipe in enumerate(self.pipes):
-            act_0 = actions_p0[i]
-            act_1 = actions_p1[i] if actions_p1 is not None else None
-            tel = None
+        for w, pipe in enumerate(self.pipes):
+            start, end = self._worker_slices[w]
+            a0_slice = actions_p0[start:end]
+            a1_slice = actions_p1[start:end] if actions_p1 is not None else None
+            tel_slice = None
             if self.record_replays and replay_telemetry is not None:
-                ap0 = p0_probs_batch[i] if p0_probs_batch is not None else None
-                ap1 = p1_probs_batch[i] if p1_probs_batch is not None else None
-                v0 = float(v0_batch[i]) if v0_batch is not None else 0.0
-                v1 = float(v1_batch[i]) if v1_batch is not None else 0.0
-                tel = (ap0, ap1, v0, v1)
-            pipe.send(("step", (act_0, act_1, tel)))
+                tel_slice = (
+                    p0_probs_batch[start:end] if p0_probs_batch is not None else None,
+                    p1_probs_batch[start:end] if p1_probs_batch is not None else None,
+                    v0_batch[start:end] if v0_batch is not None else None,
+                    v1_batch[start:end] if v1_batch is not None else None,
+                )
+            pipe.send(("step", (a0_slice, a1_slice, tel_slice)))
 
-        results = [self._recv_worker(i) for i in range(len(self.pipes))]
+        results = [self._recv_worker(w) for w in range(len(self.pipes))]
+        if len(results) == 1:
+            sp0, sc0, cr0, rews, terms, truncs, infos, mm0, mb0, sp1, sc1, cr1, mm1, mb1 = results[0]
+            return (
+                {"spatial": sp0, "scalars": sc0, "critic": cr0},
+                rews,
+                terms,
+                truncs,
+                infos,
+                {"move_mask": mm0, "bomb_mask": mb0},
+                {"spatial": sp1, "scalars": sc1, "critic": cr1},
+                {"move_mask": mm1, "bomb_mask": mb1},
+            )
 
-        obs_p0_spatial = [r[0]["spatial"] for r in results]
-        obs_p0_scalars = [r[0]["scalars"] for r in results]
-        obs_p0_critic = [r[0]["critic"] for r in results]
-        rewards = [r[1] for r in results]
-        terminateds = [r[2] for r in results]
-        truncateds = [r[3] for r in results]
-        infos = [r[4] for r in results]
-
-        masks_p0_move = [r[5]["move_mask"] for r in results]
-        masks_p0_bomb = [r[5]["bomb_mask"] for r in results]
-
-        obs_p1_spatial = [r[6]["spatial"] for r in results]
-        obs_p1_scalars = [r[6]["scalars"] for r in results]
-        obs_p1_critic = [r[6]["critic"] for r in results]
-
-        masks_p1_move = [r[7]["move_mask"] for r in results]
-        masks_p1_bomb = [r[7]["bomb_mask"] for r in results]
-
-        obs_0 = {
-            "spatial": np.stack(obs_p0_spatial, axis=0),
-            "scalars": np.stack(obs_p0_scalars, axis=0),
-            "critic": np.stack(obs_p0_critic, axis=0),
-        }
-        mask_0 = {
-            "move_mask": np.stack(masks_p0_move, axis=0),
-            "bomb_mask": np.stack(masks_p0_bomb, axis=0),
-        }
-        obs_1 = {
-            "spatial": np.stack(obs_p1_spatial, axis=0),
-            "scalars": np.stack(obs_p1_scalars, axis=0),
-            "critic": np.stack(obs_p1_critic, axis=0),
-        }
-        mask_1 = {
-            "move_mask": np.stack(masks_p1_move, axis=0),
-            "bomb_mask": np.stack(masks_p1_bomb, axis=0),
-        }
+        infos: list[dict[str, Any]] = []
+        for r in results:
+            infos.extend(r[6])
         return (
-            obs_0,
-            np.array(rewards, dtype=np.float32),
-            np.array(terminateds, dtype=bool),
-            np.array(truncateds, dtype=bool),
+            {
+                "spatial": np.concatenate([r[0] for r in results], axis=0),
+                "scalars": np.concatenate([r[1] for r in results], axis=0),
+                "critic": np.concatenate([r[2] for r in results], axis=0),
+            },
+            np.concatenate([r[3] for r in results], axis=0),
+            np.concatenate([r[4] for r in results], axis=0),
+            np.concatenate([r[5] for r in results], axis=0),
             infos,
-            mask_0,
-            obs_1,
-            mask_1,
+            {
+                "move_mask": np.concatenate([r[7] for r in results], axis=0),
+                "bomb_mask": np.concatenate([r[8] for r in results], axis=0),
+            },
+            {
+                "spatial": np.concatenate([r[9] for r in results], axis=0),
+                "scalars": np.concatenate([r[10] for r in results], axis=0),
+                "critic": np.concatenate([r[11] for r in results], axis=0),
+            },
+            {
+                "move_mask": np.concatenate([r[12] for r in results], axis=0),
+                "bomb_mask": np.concatenate([r[13] for r in results], axis=0),
+            },
         )
 
     def close(self) -> None:

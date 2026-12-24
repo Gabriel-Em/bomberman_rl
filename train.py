@@ -32,6 +32,13 @@ def _parse_opponent_mix(text: str) -> tuple[float, float, float, float]:
         raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
+def _positive_int(text: str) -> int:
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"must be >= 1, got {value}")
+    return value
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Train 1v1 Bomberman via Multi-Process Vectorized Self-Play PPO."
@@ -49,6 +56,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=int,
         default=8,
         help="Number of parallel environment games on CPU (default: 8)",
+    )
+    parser.add_argument(
+        "--num-workers",
+        type=_positive_int,
+        default=None,
+        help="Number of worker processes for AsyncVectorEnv (default: min(num_envs, 8))",
     )
     parser.add_argument(
         "--rollout-steps",
@@ -241,6 +254,7 @@ def main() -> int:
 
     trainer = PPOTrainer(
         num_envs=args.num_envs,
+        num_workers=args.num_workers,
         rollout_steps=args.rollout_steps,
         total_generations=args.total_generations,
         learning_rate=args.lr,

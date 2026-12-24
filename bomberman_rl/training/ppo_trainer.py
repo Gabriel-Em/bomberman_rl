@@ -178,9 +178,13 @@ class PPOTrainer:
         sudden_death_start: int | None = None,
         double_ko_tiebreak: bool = False,
         stat_reward: str = "pbrs",
+        num_workers: int | None = None,
     ) -> None:
+        if num_workers is not None and num_workers < 1:
+            raise ValueError(f"num_workers must be >= 1, got {num_workers!r}")
         self.device = torch.device(device)
         self.num_envs = num_envs
+        self.num_workers = min(num_envs, 8) if num_workers is None else int(num_workers)
         self.rollout_steps = rollout_steps
         self.total_generations = total_generations
         self.start_generation = start_generation
@@ -311,8 +315,7 @@ class PPOTrainer:
         )
 
         # Initialize Vectorized Environment (recording runs inside the workers during training)
-        vec_cls = AsyncVectorEnv if use_async else SyncVectorEnv
-        self.vec_env = vec_cls(
+        vec_kwargs: dict[str, Any] = dict(
             num_envs=num_envs,
             seed=seed,
             escape_guidance_prob=escape_guidance_prob_for_generation(start_generation),
@@ -326,6 +329,11 @@ class PPOTrainer:
             record_replays=True,
             start_generation=self.start_generation,
         )
+        if use_async:
+            vec_kwargs["num_workers"] = self.num_workers
+            self.vec_env: SyncVectorEnv | AsyncVectorEnv = AsyncVectorEnv(**vec_kwargs)
+        else:
+            self.vec_env = SyncVectorEnv(**vec_kwargs)
 
     def toggle_telemetry(self, show: bool | None = None) -> bool:
         """Toggle showing/hiding telemetry table during training."""
