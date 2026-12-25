@@ -1,0 +1,530 @@
+{
+  "replay": {
+    "files": [
+      "gen_0000_sample_time_limit.npz",
+      "gen_0000_score_0.8.npz"
+    ],
+    "hashes": {
+      "gen_0000_sample_time_limit.npz": {
+        "action_probs_p0": "e086374f5551c2d6790cf6eb2e49826d7755f93028340aa205a0ae9aad6f4078",
+        "action_probs_p1": "83b92d389282f9cceb7511bcfdcf19010cb5b8c1b3e276fb377f44cb06bf37f0",
+        "actions": "212b95044f40b467eba6d5199b8b983f78abea159438625bdbfcdf4b501537ac",
+        "bomb_blast_radius": "d10005d250ce4416e8c52cbe473503ad5a58c146088b721fa63fd4f096dc2e51",
+        "bomb_count": "679780774d1bdc61306d13bc070f3d9467104e2d8a88fe6e47a7f415b374f548",
+        "bomb_id": "570bf4b839f9dfe4ea6b98f748547014a763c176dac49cc739e4491bf95f5a59",
+        "bomb_overlapping_mask": "5b27ee94b8d036d98e81253d307c3d34217837883c0fa3813a6e1c24a14e31e8",
+        "bomb_owner_id": "5b27ee94b8d036d98e81253d307c3d34217837883c0fa3813a6e1c24a14e31e8",
+        "bomb_pos": "ef123c6d89437fc8a0c41ec63c12ae987dcd66e1996245e5c6c2d6ebfebdcb4f",
+        "bomb_timer": "d10005d250ce4416e8c52cbe473503ad5a58c146088b721fa63fd4f096dc2e51",
+        "bomb_velocity": "ef123c6d89437fc8a0c41ec63c12ae987dcd66e1996245e5c6c2d6ebfebdcb4f",
+        "critic_values": "55e7116c499ff7ba08991aea642eafad6482b345819f94045f76d36b602f0eb5",
+        "cumulative_rewards_p0": "c8302f99416d3ca1c802c2e92191d811adb58f0b35acd202fa40e6ec6287442d",
+        "cumulative_rewards_p1": "c8302f99416d3ca1c802c2e92191d811adb58f0b35acd202fa40e6ec6287442d",
+        "events_json": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+        "flame_owner_mask": "e9faaec4d12ba57e752fbb6c0483e48283256f161f2d04439e7236bcac828d86",
+        "flame_timer": "86366a1fc2876271bbd91a485997e64ca0ee01e27c4421d62572420d46017d81",
+        "grid": "a1027b37af454722e8be975ae4abf94fd9d7ac0df4ded2c7ea5ba6dd28d42ad2",
+        "metadata_json": "43b069f4d35e9772ea108a67142d0212d0a8fa221bd7fe3981aa478fa54301a3",
+        "next_bomb_id": "066dc8dbeae2eb20faed3028188f76597a06fb8d0c87e40bba3fae993d3200f0",
+        "player_alive": "dc854a9007f6c6ae9734664f91fb0b554a8769d69c5c1417921fdfa1748946ea",
+        "player_blast_radius": "edb6647f73d8be68d0ad0eaa66a7f54566327ff120c505875018df58be514cf5",
+        "player_bomb_pass": "67f689e0e8defac0c64399729d9ef411c602703c402fabc4a421efc231bf2540",
+        "player_can_kick": "67f689e0e8defac0c64399729d9ef411c602703c402fabc4a421efc231bf2540",
+        "player_max_bombs": "edb6647f73d8be68d0ad0eaa66a7f54566327ff120c505875018df58be514cf5",
+        "player_pos": "205d8cdfdd3996295243809c90ec81b2b380e442f4c6e538f23c6e2f1ced7546",
+        "player_shield_timer": "df52a008f8b74827cf1fdd119a0f912d1f21c9a4b7f27f5055526aea98c5a06f",
+        "player_speed": "5727e7f563ccfaa99a98c84bdf6f8ded14527856c32763e5062275ad4301630f",
+        "powerup_spawn_tick": "8a4c2bcc551adacdc85c0251e4eea15bf26a231721029a0bbef623de87f0f6d7",
+        "powerups": "e9faaec4d12ba57e752fbb6c0483e48283256f161f2d04439e7236bcac828d86",
+        "rewards_p0": "c8302f99416d3ca1c802c2e92191d811adb58f0b35acd202fa40e6ec6287442d",
+        "rewards_p1": "c8302f99416d3ca1c802c2e92191d811adb58f0b35acd202fa40e6ec6287442d",
+        "ticks": "c46eef486c455fb257b048364f5b681faef2214b90c9ceab29b00cf1a03dd48a",
+        "total_ticks": "8bf5fbe63d9acabfbc498ae94c0818166f11b9e6316ef361d279e5e9e63bfa1f"
+      },
+      "gen_0000_score_0.8.npz": {
+        "action_probs_p0": "e086374f5551c2d6790cf6eb2e49826d7755f93028340aa205a0ae9aad6f4078",
+        "action_probs_p1": "83b92d389282f9cceb7511bcfdcf19010cb5b8c1b3e276fb377f44cb06bf37f0",
+        "actions": "212b95044f40b467eba6d5199b8b983f78abea159438625bdbfcdf4b501537ac",
+        "bomb_blast_radius": "d10005d250ce4416e8c52cbe473503ad5a58c146088b721fa63fd4f096dc2e51",
+        "bomb_count": "679780774d1bdc61306d13bc070f3d9467104e2d8a88fe6e47a7f415b374f548",
+        "bomb_id": "570bf4b839f9dfe4ea6b98f748547014a763c176dac49cc739e4491bf95f5a59",
+        "bomb_overlapping_mask": "5b27ee94b8d036d98e81253d307c3d34217837883c0fa3813a6e1c24a14e31e8",
+        "bomb_owner_id": "5b27ee94b8d036d98e81253d307c3d34217837883c0fa3813a6e1c24a14e31e8",
+        "bomb_pos": "ef123c6d89437fc8a0c41ec63c12ae987dcd66e1996245e5c6c2d6ebfebdcb4f",
+        "bomb_timer": "d10005d250ce4416e8c52cbe473503ad5a58c146088b721fa63fd4f096dc2e51",
+        "bomb_velocity": "ef123c6d89437fc8a0c41ec63c12ae987dcd66e1996245e5c6c2d6ebfebdcb4f",
+        "critic_values": "55e7116c499ff7ba08991aea642eafad6482b345819f94045f76d36b602f0eb5",
+        "cumulative_rewards_p0": "c8302f99416d3ca1c802c2e92191d811adb58f0b35acd202fa40e6ec6287442d",
+        "cumulative_rewards_p1": "c8302f99416d3ca1c802c2e92191d811adb58f0b35acd202fa40e6ec6287442d",
+        "events_json": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+        "flame_owner_mask": "e9faaec4d12ba57e752fbb6c0483e48283256f161f2d04439e7236bcac828d86",
+        "flame_timer": "86366a1fc2876271bbd91a485997e64ca0ee01e27c4421d62572420d46017d81",
+        "grid": "a1027b37af454722e8be975ae4abf94fd9d7ac0df4ded2c7ea5ba6dd28d42ad2",
+        "metadata_json": "43b069f4d35e9772ea108a67142d0212d0a8fa221bd7fe3981aa478fa54301a3",
+        "next_bomb_id": "066dc8dbeae2eb20faed3028188f76597a06fb8d0c87e40bba3fae993d3200f0",
+        "player_alive": "dc854a9007f6c6ae9734664f91fb0b554a8769d69c5c1417921fdfa1748946ea",
+        "player_blast_radius": "edb6647f73d8be68d0ad0eaa66a7f54566327ff120c505875018df58be514cf5",
+        "player_bomb_pass": "67f689e0e8defac0c64399729d9ef411c602703c402fabc4a421efc231bf2540",
+        "player_can_kick": "67f689e0e8defac0c64399729d9ef411c602703c402fabc4a421efc231bf2540",
+        "player_max_bombs": "edb6647f73d8be68d0ad0eaa66a7f54566327ff120c505875018df58be514cf5",
+        "player_pos": "205d8cdfdd3996295243809c90ec81b2b380e442f4c6e538f23c6e2f1ced7546",
+        "player_shield_timer": "df52a008f8b74827cf1fdd119a0f912d1f21c9a4b7f27f5055526aea98c5a06f",
+        "player_speed": "5727e7f563ccfaa99a98c84bdf6f8ded14527856c32763e5062275ad4301630f",
+        "powerup_spawn_tick": "8a4c2bcc551adacdc85c0251e4eea15bf26a231721029a0bbef623de87f0f6d7",
+        "powerups": "e9faaec4d12ba57e752fbb6c0483e48283256f161f2d04439e7236bcac828d86",
+        "rewards_p0": "c8302f99416d3ca1c802c2e92191d811adb58f0b35acd202fa40e6ec6287442d",
+        "rewards_p1": "c8302f99416d3ca1c802c2e92191d811adb58f0b35acd202fa40e6ec6287442d",
+        "ticks": "c46eef486c455fb257b048364f5b681faef2214b90c9ceab29b00cf1a03dd48a",
+        "total_ticks": "8bf5fbe63d9acabfbc498ae94c0818166f11b9e6316ef361d279e5e9e63bfa1f"
+      }
+    },
+    "highest_interest_score": 0.8
+  },
+  "trajectory": {
+    "matches": {
+      "1000": {
+        "chains": 0,
+        "fill_death": true,
+        "hash": "59b6d59ac5d460e47685d407fb39b1e10d72b0e36c1a24decbfba2a09fb0c659",
+        "kicks": 0,
+        "steps": 87,
+        "ticks": 690
+      },
+      "1001": {
+        "chains": 0,
+        "fill_death": true,
+        "hash": "24c31da4aa079f7ce31ad3ea0e1c67d18d4caca1fd103f8e203abea014d1317b",
+        "kicks": 0,
+        "steps": 83,
+        "ticks": 660
+      },
+      "1002": {
+        "chains": 0,
+        "fill_death": true,
+        "hash": "8a168817c1812f2d2cd8d92d8929433077f45bd96b9abed64d63c22ed61e1a17",
+        "kicks": 0,
+        "steps": 87,
+        "ticks": 690
+      },
+      "1003": {
+        "chains": 1,
+        "fill_death": true,
+        "hash": "44df0c69e9c305b0b548329c6273d2eb42d29bb016519299e422c9a327dad973",
+        "kicks": 0,
+        "steps": 83,
+        "ticks": 660
+      },
+      "1004": {
+        "chains": 1,
+        "fill_death": true,
+        "hash": "21cd93f68bdc6b876bed97dc205581b56cb1abd78fbd2e3221a00fb9a4aea211",
+        "kicks": 0,
+        "steps": 90,
+        "ticks": 720
+      },
+      "1005": {
+        "chains": 2,
+        "fill_death": true,
+        "hash": "690de510d557b86a2ff1e5b351baa73d61eadddbbc626d8e3d00538c709a3cfc",
+        "kicks": 4,
+        "steps": 87,
+        "ticks": 690
+      },
+      "1006": {
+        "chains": 0,
+        "fill_death": true,
+        "hash": "13292da992dff8fb8160dbb411822f9afdd1c403e4a3786d6dd84d607bb3ed3f",
+        "kicks": 0,
+        "steps": 83,
+        "ticks": 660
+      },
+      "1007": {
+        "chains": 0,
+        "fill_death": true,
+        "hash": "fb510ee5f28cf36e06aeda4701535b6caba9f3ca48cd55d4969e9d2a478795d9",
+        "kicks": 0,
+        "steps": 34,
+        "ticks": 270
+      },
+      "1008": {
+        "chains": 0,
+        "fill_death": true,
+        "hash": "49a5cb7a24d79f648cd63d2f744eedcc210c8ef3c32685781bfb0b32d9706109",
+        "kicks": 0,
+        "steps": 42,
+        "ticks": 330
+      },
+      "1009": {
+        "chains": 0,
+        "fill_death": true,
+        "hash": "1bc7f6d3fa424d906adb3ccd770a767eb95c222d0148833dad63775ecfb0b101",
+        "kicks": 0,
+        "steps": 90,
+        "ticks": 720
+      },
+      "1010": {
+        "chains": 1,
+        "fill_death": true,
+        "hash": "a3bda7be13c83b151a887eb4bc466a6d7459de227027f293cc4fb2675582b6a4",
+        "kicks": 0,
+        "steps": 87,
+        "ticks": 690
+      },
+      "1011": {
+        "chains": 1,
+        "fill_death": true,
+        "hash": "b0457bc801aa2c5011f59a3b5a52069d48f92c4c8ea2f57f463ca00f02dccafe",
+        "kicks": 0,
+        "steps": 83,
+        "ticks": 660
+      },
+      "1012": {
+        "chains": 3,
+        "fill_death": true,
+        "hash": "b152eda302a8e322131a78ddf8eed03445f3e6c6ffe8d17e8a725d18483de9bc",
+        "kicks": 0,
+        "steps": 42,
+        "ticks": 330
+      },
+      "1013": {
+        "chains": 1,
+        "fill_death": true,
+        "hash": "f2905f6724bae1d8b560d7cfae9cbd2cbaadc3ba4ed4d41b9d98e2ea6eef1e43",
+        "kicks": 0,
+        "steps": 87,
+        "ticks": 690
+      },
+      "1014": {
+        "chains": 0,
+        "fill_death": true,
+        "hash": "8df2119547559f3720f80cb82ab661ec00d6253a5d9db1e3018c7e687bbe781d",
+        "kicks": 0,
+        "steps": 109,
+        "ticks": 870
+      },
+      "1015": {
+        "chains": 2,
+        "fill_death": true,
+        "hash": "15f971fd4c6e695f4d4002eb61c627310633c70f531e48186eb07db09404b24c",
+        "kicks": 0,
+        "steps": 42,
+        "ticks": 330
+      },
+      "1016": {
+        "chains": 0,
+        "fill_death": true,
+        "hash": "db319a16d5730e50fd535eeb5633d31553a86a8c2ac4a7c1291e8fc429b5b2c3",
+        "kicks": 0,
+        "steps": 34,
+        "ticks": 270
+      },
+      "1017": {
+        "chains": 1,
+        "fill_death": false,
+        "hash": "25ab130ca20edbf66553a3049b50453f4eed85736d971def7b4c25494352e618",
+        "kicks": 0,
+        "steps": 34,
+        "ticks": 270
+      },
+      "1018": {
+        "chains": 0,
+        "fill_death": true,
+        "hash": "4c2a65202cdb2ccaad1540fe50e8e101da2463cf157721bc381ae16cbf5209ab",
+        "kicks": 0,
+        "steps": 90,
+        "ticks": 720
+      },
+      "1019": {
+        "chains": 0,
+        "fill_death": true,
+        "hash": "ed46e7c640b5273d2d24dca7337bdcab5291c66c545ecb8ee7badc087f1c62d1",
+        "kicks": 0,
+        "steps": 38,
+        "ticks": 300
+      },
+      "1020": {
+        "chains": 1,
+        "fill_death": false,
+        "hash": "48f9eaf63ed9516c107135b5f5a429125f678443b39b60db0b3d925209ad7e6d",
+        "kicks": 0,
+        "steps": 30,
+        "ticks": 240
+      },
+      "1021": {
+        "chains": 0,
+        "fill_death": true,
+        "hash": "611a5480463beb14a5b5a954aeb4de49ad2ab1278d3f8be2872f99dbbee0713f",
+        "kicks": 0,
+        "steps": 83,
+        "ticks": 660
+      },
+      "1022": {
+        "chains": 0,
+        "fill_death": true,
+        "hash": "89ca2616568980e3a07bddd56a55a505964d2cb26150f5355e10c881b182f6dd",
+        "kicks": 0,
+        "steps": 83,
+        "ticks": 660
+      },
+      "1023": {
+        "chains": 0,
+        "fill_death": true,
+        "hash": "d2e3396fc2b807dab2984c16bc8fab115c65144f79f9416e47d3fbf4c676a47a",
+        "kicks": 0,
+        "steps": 113,
+        "ticks": 900
+      },
+      "1024": {
+        "chains": 1,
+        "fill_death": true,
+        "hash": "712ecf5ee7debc335fe2b1e587448f1d4c5eb0c884c6431af87d06af49edab03",
+        "kicks": 0,
+        "steps": 83,
+        "ticks": 660
+      },
+      "1025": {
+        "chains": 3,
+        "fill_death": true,
+        "hash": "025afd4e6a1629223c20cb142cadb7736373b2910727ce8f79559f1c3765bbb3",
+        "kicks": 0,
+        "steps": 94,
+        "ticks": 750
+      },
+      "1026": {
+        "chains": 1,
+        "fill_death": true,
+        "hash": "f973b4c0117d8ec7504100e2cd0c7527e935798ee2cb49d22f876cc2e0fedd42",
+        "kicks": 0,
+        "steps": 34,
+        "ticks": 270
+      },
+      "1027": {
+        "chains": 0,
+        "fill_death": true,
+        "hash": "114838785f159c40176dd0c565a42bdbb460a036c2cdb691a56f12af922509d1",
+        "kicks": 0,
+        "steps": 83,
+        "ticks": 660
+      },
+      "1028": {
+        "chains": 0,
+        "fill_death": true,
+        "hash": "d9e54077e930f647de239d750fc3b699eee8a082c432d816c8dd037c337d2d40",
+        "kicks": 0,
+        "steps": 38,
+        "ticks": 300
+      },
+      "1029": {
+        "chains": 1,
+        "fill_death": true,
+        "hash": "930d9fb8b816c203a29fdbd42c4669e046a044bdbb971f0d92da0df3cc21fec9",
+        "kicks": 0,
+        "steps": 87,
+        "ticks": 690
+      },
+      "1030": {
+        "chains": 0,
+        "fill_death": true,
+        "hash": "7e6b8bf90035e148901eddeeffb1d1ee0ca3216e978df0b06af43b7a7a119d1f",
+        "kicks": 0,
+        "steps": 83,
+        "ticks": 660
+      },
+      "1031": {
+        "chains": 1,
+        "fill_death": true,
+        "hash": "3ef2499426484694a6bb096f98b9614024f9d880e615faf8379a66f7f1f97bf8",
+        "kicks": 0,
+        "steps": 34,
+        "ticks": 270
+      },
+      "1032": {
+        "chains": 0,
+        "fill_death": true,
+        "hash": "2943b745e9a0fba341f3e7563996039d6c81d40105013d83bdbbce7e70460cd7",
+        "kicks": 0,
+        "steps": 34,
+        "ticks": 270
+      },
+      "1033": {
+        "chains": 0,
+        "fill_death": true,
+        "hash": "f59ecfa957001f8e3e1679f6e49d973d5017c8b137e80752446a3764da4e271e",
+        "kicks": 0,
+        "steps": 87,
+        "ticks": 690
+      },
+      "1034": {
+        "chains": 1,
+        "fill_death": true,
+        "hash": "c2d0b2f1df5b628321f28bffb9d783222bc26fb0b12ec123b483d8d4ae9894f0",
+        "kicks": 0,
+        "steps": 87,
+        "ticks": 690
+      },
+      "1035": {
+        "chains": 1,
+        "fill_death": true,
+        "hash": "52dc2881a1e466aef89933c9bdf0a37461fd425490b30a206435996ffbba6b78",
+        "kicks": 0,
+        "steps": 83,
+        "ticks": 660
+      },
+      "1036": {
+        "chains": 3,
+        "fill_death": true,
+        "hash": "cdc311b4ae13b050838766a2cf814126141df046752304fad97650678de65544",
+        "kicks": 0,
+        "steps": 90,
+        "ticks": 720
+      },
+      "1037": {
+        "chains": 0,
+        "fill_death": true,
+        "hash": "db5089f1a26a1b43647b7a4936a2a68a40b77726fff17ccd6744bfdb1c8d550b",
+        "kicks": 0,
+        "steps": 87,
+        "ticks": 690
+      },
+      "1038": {
+        "chains": 0,
+        "fill_death": true,
+        "hash": "827db69035e36d9efd4da67ea9576c5e5ac76be5d71d2533c3262b34887aedf6",
+        "kicks": 0,
+        "steps": 87,
+        "ticks": 690
+      },
+      "1039": {
+        "chains": 0,
+        "fill_death": true,
+        "hash": "76d188204f5af1fdd65b24bfdea30c8da62ab04f2fec53564a27ec479b03f9a0",
+        "kicks": 0,
+        "steps": 42,
+        "ticks": 330
+      },
+      "1040": {
+        "chains": 3,
+        "fill_death": true,
+        "hash": "9d02682bc2d96164401f9947294bf308d3096e8d5637fedd17d93ed96e14323d",
+        "kicks": 0,
+        "steps": 120,
+        "ticks": 960
+      },
+      "1041": {
+        "chains": 1,
+        "fill_death": true,
+        "hash": "cb21bd09a1af7ab4ded38b947b2c846f253d9aadc6b9ec8b2ce43a3fb1e9e60c",
+        "kicks": 0,
+        "steps": 42,
+        "ticks": 330
+      },
+      "1042": {
+        "chains": 0,
+        "fill_death": true,
+        "hash": "89be908bc31faaf372186f3bee9490eb8166b84921be593e40c319b247d504f5",
+        "kicks": 0,
+        "steps": 38,
+        "ticks": 300
+      },
+      "1043": {
+        "chains": 0,
+        "fill_death": true,
+        "hash": "6aec92f3b2e1e50787d793a6274c941fa6768b7b2dab6a1c150da8c52f8b5a80",
+        "kicks": 0,
+        "steps": 38,
+        "ticks": 300
+      },
+      "1044": {
+        "chains": 0,
+        "fill_death": false,
+        "hash": "abd39f0fb8ca4c40404506927d1038ac8ab8047855755910cba5d3b0227180d0",
+        "kicks": 0,
+        "steps": 28,
+        "ticks": 220
+      },
+      "1045": {
+        "chains": 0,
+        "fill_death": true,
+        "hash": "cd4452229faad0207286d849aacf78af5b4d852d6a2987f80c23a74010b74f08",
+        "kicks": 0,
+        "steps": 38,
+        "ticks": 300
+      },
+      "1046": {
+        "chains": 0,
+        "fill_death": true,
+        "hash": "b1b50eae5b912abf12dd09616b0729af8c912185f054ef8c46c94e93974e4471",
+        "kicks": 0,
+        "steps": 87,
+        "ticks": 690
+      },
+      "1047": {
+        "chains": 0,
+        "fill_death": true,
+        "hash": "12cd62b35c8d062ceabc7066a6be5c6be66188aac140ba70bdf6431d22d1bf7d",
+        "kicks": 0,
+        "steps": 34,
+        "ticks": 270
+      }
+    },
+    "max_episode_ticks": 1200,
+    "seeds": [
+      1000,
+      1001,
+      1002,
+      1003,
+      1004,
+      1005,
+      1006,
+      1007,
+      1008,
+      1009,
+      1010,
+      1011,
+      1012,
+      1013,
+      1014,
+      1015,
+      1016,
+      1017,
+      1018,
+      1019,
+      1020,
+      1021,
+      1022,
+      1023,
+      1024,
+      1025,
+      1026,
+      1027,
+      1028,
+      1029,
+      1030,
+      1031,
+      1032,
+      1033,
+      1034,
+      1035,
+      1036,
+      1037,
+      1038,
+      1039,
+      1040,
+      1041,
+      1042,
+      1043,
+      1044,
+      1045,
+      1046,
+      1047
+    ],
+    "sudden_death_start": 240,
+    "summary": {
+      "num_matches": 48,
+      "total_chains": 30,
+      "total_fill_deaths": 45,
+      "total_kicks": 4,
+      "total_sd_matches": 47
+    }
+  }
+}

@@ -10,6 +10,7 @@ default 70% / 20% / 10%):
 from __future__ import annotations
 import math
 import multiprocessing as mp
+import traceback
 from typing import Any, Callable, NamedTuple, Sequence
 import numpy as np
 import torch
@@ -30,6 +31,8 @@ from bomberman_rl.engine.physics import BombermanPhysics
 from bomberman_rl.engine.rules import resolve_tiebreak
 from bomberman_rl.rl.observation import (
     ObservationBuilder,
+    SCALAR_DIM,
+    SPATIAL_CHANNELS,
     compute_danger_map,
     flip_action_to_world,
 )
@@ -44,6 +47,7 @@ from bomberman_rl.rl.action_filter import (
     movement_model_diverges,
     prune_committed_fatal_actions,
 )
+from bomberman_rl.replays.recorder import ReplayEpisode, ReplayRecorder
 from bomberman_rl.rl.lookahead import inert_opponent_survives
 from bomberman_rl.rl.rule_bot import RuleBot
 from bomberman_rl.rl.threats import placement_dooms
@@ -108,6 +112,92 @@ _IS_BUFF: tuple[bool, ...] = tuple(
 _IS_DEBUFF: tuple[bool, ...] = tuple(
     i in {int(p) for p in DEBUFF_TYPES} for i in range(_NUM_POWERUP_TYPES)
 )
+
+
+def _match_end_reason(stats: MatchStats, *, done: bool = True, truncated: bool = False) -> str:
+    """Return the replay ``end_reason`` metadata label for a match."""
+    if not done:
+        return "time_limit"
+    if stats.winner == 0:
+        return "tiebreak_p0" if stats.tiebreak > 0 else "win_p0"
+    if stats.winner == 1:
+        return "tiebreak_p1" if stats.tiebreak > 0 else "win_p1"
+    if truncated or stats.timeout:
+        return "time_limit"
+    return "double_ko"
+
+
+class _FastEpisodeBuffer:
+    """Lightweight worker-side episode frame buffer.
+
+    Retains already-cloned pre-tick ``GameState`` snapshots and per-decision telemetry without
+    running ``ReplayRecorder.record_frame`` during the rollout. Materializes an identical
+    ``ReplayEpisode`` lazily via ``ReplayRecorder`` only when the episode is actually selected
+    as the generation's best-score or reservoir-sample replay.
+    """
+
+    __slots__ = ("metadata", "frames", "final_state")
+
+    def __init__(self, metadata: dict[str, Any]) -> None:
+        self.metadata = metadata
+        self.frames: list[tuple[GameState, list[tuple[int, int]], Any, Any, float, float, dict[str, float], dict[str, float]]] = []
+        self.final_state: GameState | None = None
+
+    def append_tick(
+        self,
+        state: GameState,
+        actions: list[tuple[int, int]],
+        ap0: Any,
+        ap1: Any,
+        v0: float,
+        v1: float,
+        tel0: dict[str, float],
+        tel1: dict[str, float],
+    ) -> None:
+        self.frames.append((state, actions, ap0, ap1, v0, v1, tel0, tel1))
+
+    def finish(self, final_state: GameState, end_reason: str, max_episode_ticks: int) -> None:
+        self.final_state = final_state
+        self.metadata["end_reason"] = end_reason
+        self.metadata["max_episode_ticks"] = int(max_episode_ticks)
+
+    def to_episode(self) -> ReplayEpisode:
+        rec = ReplayRecorder(metadata=dict(self.metadata))
+        for state, actions, ap0, ap1, v0, v1, tel0, tel1 in self.frames:
+            rec.record_frame(
+                state=state,
+                actions=actions,
+                action_probs_p0=ap0,
+                action_probs_p1=ap1,
+                value_p0=v0,
+                value_p1=v1,
+                rewards_p0=tel0,
+                rewards_p1=tel1,
+            )
+        if self.final_state is not None:
+            rec.record_frame(
+                state=self.final_state,
+                actions=[(0, 0), (0, 0)],
+                action_probs_p0=None,
+                action_probs_p1=None,
+                value_p0=0.0,
+                value_p1=0.0,
+                rewards_p0=None,
+                rewards_p1=None,
+            )
+        return rec.to_episode()
+
+
+def _make_replay_recorder(generation: int, env_idx: int) -> _FastEpisodeBuffer:
+    return _FastEpisodeBuffer(
+        metadata={
+            "fps": 20,
+            "generation": int(generation),
+            "env_idx": int(env_idx),
+            "agent_p0": f"policy_gen_{int(generation):04d}",
+            "agent_p1": f"policy_gen_{int(generation):04d}",
+        }
+    )
 
 
 class TickResult(NamedTuple):
@@ -256,6 +346,7 @@ class BombermanMatchEnv:
         double_ko_tiebreak: bool = False,
         stat_reward: str = "pbrs",
         seat0_heuristic: bool = False,
+        return_frames: bool = True,
     ) -> None:
         """``audit_deaths`` keeps, per policy seat, a clone of the state and the executed action of its latest
         non-doomed decision, and classifies each policy-seat death as unforced when that action was already
@@ -274,6 +365,7 @@ class BombermanMatchEnv:
         self._late_tick = None if sudden_death_start is None else sudden_death_start + FILL_LAST_OFFSET - 60
         self.double_ko_tiebreak = bool(double_ko_tiebreak)
         self.seat0_heuristic = bool(seat0_heuristic)
+        self.return_frames = bool(return_frames)
         self.env = BombermanEnv(
             seed=seed,
             max_ticks=max_episode_ticks,
@@ -352,7 +444,7 @@ class BombermanMatchEnv:
         if past_checkpoint_paths is not None:
             self.past_checkpoint_paths = list(past_checkpoint_paths)
 
-        self.env.reset(seed=seed)
+        self.env.reset_raw(seed=seed)
         self.reward_tracker.reset(self.env.state)
         self.sample_opponent(self.past_checkpoint_paths)
         self._match_stats = MatchStats(heuristic_opponent=self.opponent_type == "heuristic")
@@ -425,16 +517,18 @@ class BombermanMatchEnv:
         """Compute the (2, 4) ego-frame critic bits without modifying match statistics."""
         rows = None
         flame_end = next_threat = None
+        pending = has_pending_threat(state)
         doomed = [False, False]
         masks: list[dict[str, np.ndarray]] = []
+        place_caches: list[dict[str, Any]] = [{}, {}]
         for seat in (0, 1):
             base = self.action_filter.get_action_mask(state, seat, ego_perspective=True, danger_map=danger)
-            if rows is None and has_pending_threat(state):
+            if rows is None and pending:
                 rows = commitment_rows(state, danger)
                 flame_end, next_threat = _flame_lifetime_tables(state)
             pruned_masks, _, seat_doom = prune_committed_fatal_actions(
                 state, seat, base, danger, self.decision_interval, ego_perspective=True, rows=rows,
-                flame_end=flame_end, next_threat=next_threat,
+                flame_end=flame_end, next_threat=next_threat, place_cache=place_caches[seat],
             )
             doomed[seat] = seat_doom
             if (seat == 1 and self.opponent_type == "heuristic") or (seat == 0 and self.seat0_heuristic):
@@ -447,9 +541,11 @@ class BombermanMatchEnv:
         for seat in (0, 1):
             opp = 1 - seat
             if both_alive and not doomed[opp]:
+                pc = place_caches[seat]
                 kill_op[seat] = placement_dooms(
                     state, seat, self.action_filter, self.decision_interval, masks[seat],
-                    danger=danger, opp_is_doomed=False
+                    danger=danger, opp_is_doomed=False,
+                    hyp_state=pc.get("state"), hyp_danger=pc.get("danger"), hyp_rows=pc.get("rows"),
                 )
 
         return np.array([
@@ -470,14 +566,16 @@ class BombermanMatchEnv:
         masks: list[dict[str, np.ndarray]] = []
         rows = None
         flame_end = next_threat = None
+        pending = has_pending_threat(state)
+        place_caches: list[dict[str, Any]] = [{}, {}]
         for seat in (0, 1):
             base = self.action_filter.get_action_mask(state, seat, ego_perspective=True, danger_map=danger)
-            if rows is None and has_pending_threat(state):
+            if rows is None and pending:
                 rows = commitment_rows(state, danger)
                 flame_end, next_threat = _flame_lifetime_tables(state)
             pruned_masks, pruned, doomed = prune_committed_fatal_actions(
                 state, seat, base, danger, self.decision_interval, ego_perspective=True, rows=rows,
-                flame_end=flame_end, next_threat=next_threat,
+                flame_end=flame_end, next_threat=next_threat, place_cache=place_caches[seat],
             )
             self._doomed[seat] = doomed
             if (seat == 1 and self.opponent_type == "heuristic") or (seat == 0 and self.seat0_heuristic):
@@ -499,9 +597,11 @@ class BombermanMatchEnv:
             opp = 1 - seat
             if both_alive and not self._doomed[opp]:
                 if masks[seat]["bomb_mask"][int(BombAction.PLACE_BOMB)] > 0:
+                    pc = place_caches[seat]
                     kill_op[seat] = placement_dooms(
                         state, seat, self.action_filter, self.decision_interval, masks[seat],
-                        danger=danger, opp_is_doomed=False
+                        danger=danger, opp_is_doomed=False,
+                        hyp_state=pc.get("state"), hyp_danger=pc.get("danger"), hyp_rows=pc.get("rows"),
                     )
 
         self._critic_bits[0, 0] = float(self._doomed[0])
@@ -569,11 +669,11 @@ class BombermanMatchEnv:
     def _tick(self, w_act_0: tuple[int, int], w_act_1: tuple[int, int]) -> TickResult:
         """Advance the physics by one tick: rewards, per-tick match statistics and, when the episode
         ends on this tick, winner and death attribution."""
-        state_before = self.env.state.clone()
-        _, _, terminated, truncated, env_info = self.env.step([w_act_0, w_act_1])
+        state_before = self.env.state.clone(copy_rng=self.return_frames)
+        terminated, truncated, winner, draw, artificial_trunc = self.env.step_raw(w_act_0, w_act_1)
         state_after = self.env.state
 
-        genuine_truncation = bool(truncated and not env_info.get("truncated", False))
+        genuine_truncation = bool(truncated and not artificial_trunc)
         step_rews, step_tel = self.reward_tracker.step(
             state_before, [w_act_0, w_act_1], state_after, terminated, genuine_truncation
         )
@@ -584,20 +684,21 @@ class BombermanMatchEnv:
         stats.p1_stat_gain += step_tel["player_1"]["stat_gain"]
         self._observe_late_tick(state_after)
 
-        # Track newly destroyed bricks and power-up spawns
-        new_bricks = int(np.count_nonzero((state_before.grid == TileType.BRICK) & (state_after.grid == TileType.EMPTY)))
-        if new_bricks > 0:
-            stats.bricks_destroyed += new_bricks
-            spawned_mask = (state_before.powerups == PowerUpType.NONE) & (state_after.powerups != PowerUpType.NONE)
-            if spawned_mask.any():
-                for pval in state_after.powerups[spawned_mask]:
-                    p = int(pval)
-                    if _IS_BUFF[p]:
-                        stats.buffs_spawned += 1
-                        if p == int(PowerUpType.KICK):
-                            stats.kick_spawned += 1
-                    elif _IS_DEBUFF[p]:
-                        stats.debuffs_spawned += 1
+        # Track newly destroyed bricks and power-up spawns (bricks only break to EMPTY when flames are active)
+        if state_after.flame_timer.any():
+            new_bricks = int(np.count_nonzero((state_before.grid == TileType.BRICK) & (state_after.grid == TileType.EMPTY)))
+            if new_bricks > 0:
+                stats.bricks_destroyed += new_bricks
+                spawned_mask = (state_before.powerups == PowerUpType.NONE) & (state_after.powerups != PowerUpType.NONE)
+                if spawned_mask.any():
+                    for pval in state_after.powerups[spawned_mask]:
+                        p = int(pval)
+                        if _IS_BUFF[p]:
+                            stats.buffs_spawned += 1
+                            if p == int(PowerUpType.KICK):
+                                stats.kick_spawned += 1
+                        elif _IS_DEBUFF[p]:
+                            stats.debuffs_spawned += 1
 
         # Track powerups collected (record collected tile per seat so same-tick blasts don't count them as burned)
         collected_0: tuple[int, int] | None = None
@@ -672,8 +773,8 @@ class BombermanMatchEnv:
 
         if terminated or truncated:
             # Determine winner, tie-break metadata and death attribution
-            stats.winner = env_info.get("winner")
-            stats.draw = env_info.get("draw", False)
+            stats.winner = winner
+            stats.draw = draw
             stats.double_ko = bool(not state_after.players[0].alive and not state_after.players[1].alive)
             _, stats.tiebreak = resolve_tiebreak(state_after)
             stats.double_ko_true_trade = is_true_trade(state_after)
@@ -715,13 +816,16 @@ class BombermanMatchEnv:
             tel=(step_tel["player_0"], step_tel["player_1"]),
             terminated=bool(terminated),
             truncated=bool(truncated),
-            env_info=env_info,
+            env_info={"winner": winner, "draw": draw, "truncated": artificial_trunc},
         )
 
     def step(
         self,
         action_p0: tuple[int, int] | list[int] | np.ndarray,
         action_p1: tuple[int, int] | list[int] | np.ndarray | None = None,
+        *,
+        replay_recorder: ReplayRecorder | _FastEpisodeBuffer | None = None,
+        replay_telemetry: tuple[Any, Any, float, float] | None = None,
     ) -> tuple[
         dict[str, np.ndarray],
         float,
@@ -805,7 +909,13 @@ class BombermanMatchEnv:
         total_0 = total_1 = 0.0
         tel_sum_0: dict[str, float] = {}
         tel_sum_1: dict[str, float] = {}
+        keep_frames = self.return_frames
         frames: list[tuple[GameState, tuple[tuple[int, int], tuple[int, int]], dict[str, float], dict[str, float]]] = []
+        elapsed_ticks = 0
+        ap0 = ap1 = None
+        v0_val = v1_val = 0.0
+        if replay_recorder is not None and replay_telemetry is not None:
+            ap0, ap1, v0_val, v1_val = replay_telemetry
         res: TickResult | None = None
 
         for j in range(self.decision_interval):
@@ -830,12 +940,37 @@ class BombermanMatchEnv:
                 (exec0_move, exec0_bomb),
                 flip_action_to_world((exec1_move, exec1_bomb), 1),
             )
-            frames.append((
-                res.state_before,
-                ((exec0_move, exec0_bomb), (exec1_move, exec1_bomb)),
-                res.tel[0],
-                res.tel[1],
-            ))
+            elapsed_ticks += 1
+            if keep_frames:
+                frames.append((
+                    res.state_before,
+                    ((exec0_move, exec0_bomb), (exec1_move, exec1_bomb)),
+                    res.tel[0],
+                    res.tel[1],
+                ))
+            if replay_recorder is not None:
+                if isinstance(replay_recorder, _FastEpisodeBuffer):
+                    replay_recorder.append_tick(
+                        res.state_before,
+                        [(exec0_move, exec0_bomb), (exec1_move, exec1_bomb)],
+                        ap0,
+                        ap1,
+                        v0_val,
+                        v1_val,
+                        res.tel[0],
+                        res.tel[1],
+                    )
+                else:
+                    replay_recorder.record_frame(
+                        state=res.state_before,
+                        actions=[(exec0_move, exec0_bomb), (exec1_move, exec1_bomb)],
+                        action_probs_p0=ap0,
+                        action_probs_p1=ap1,
+                        value_p0=v0_val,
+                        value_p1=v1_val,
+                        rewards_p0=res.tel[0],
+                        rewards_p1=res.tel[1],
+                    )
             total_0 += discount * res.rews[0]
             total_1 += discount * res.rews[1]
             discount *= gamma
@@ -861,7 +996,29 @@ class BombermanMatchEnv:
             if self.audit_deaths:
                 self._audit_policy_deaths()
             match_stats_record = MatchStats(**self._match_stats.__dict__)
-            final_state = self.env.state.clone()
+            if replay_recorder is not None:
+                end_reason = _match_end_reason(match_stats_record, done=True, truncated=bool(truncated))
+                if isinstance(replay_recorder, _FastEpisodeBuffer):
+                    replay_recorder.finish(
+                        self.env.state.clone(copy_rng=False),
+                        end_reason=end_reason,
+                        max_episode_ticks=self.max_episode_ticks,
+                    )
+                else:
+                    replay_recorder.record_frame(
+                        state=self.env.state,
+                        actions=[(0, 0), (0, 0)],
+                        action_probs_p0=None,
+                        action_probs_p1=None,
+                        value_p0=0.0,
+                        value_p1=0.0,
+                        rewards_p0=None,
+                        rewards_p1=None,
+                    )
+                    replay_recorder.metadata["end_reason"] = end_reason
+                    replay_recorder.metadata["max_episode_ticks"] = int(self.max_episode_ticks)
+            if keep_frames:
+                final_state = self.env.state.clone()
 
             if bool(env_info.get("truncated", False)):
                 final_0, final_1 = self.obs_builder.build_both(self.env.state, copy=True)
@@ -871,7 +1028,7 @@ class BombermanMatchEnv:
                 final_1["critic"] = final_bits[1]
 
             # Auto-reset environment for the next match
-            self.env.reset()
+            self.env.reset_raw()
             self.reward_tracker.reset(self.env.state)
             self.sample_opponent(self.past_checkpoint_paths)
             self._match_stats = MatchStats(heuristic_opponent=self.opponent_type == "heuristic")
@@ -886,7 +1043,7 @@ class BombermanMatchEnv:
         obs_0["critic"] = self._critic_bits[0].copy()
         obs_1["critic"] = self._critic_bits[1].copy()
 
-        info = {
+        info: dict[str, Any] = {
             "opponent_type": self.opponent_type,
             "opponent_checkpoint": self.opponent_checkpoint_path,
             "is_p1_learning": bool(self.opponent_type == "latest"),
@@ -895,10 +1052,7 @@ class BombermanMatchEnv:
             "p0_reward": float(total_0),
             "p1_reward": float(total_1),
             "tick": self.env.state.tick,
-            "elapsed_ticks": len(frames),
-            "frames": frames,
-            "state_before": frames[0][0],
-            "final_state": final_state,
+            "elapsed_ticks": elapsed_ticks,
             "final_obs_0": final_0,
             "final_obs_1": final_1,
             "step_rewards_p0": tel_sum_0,
@@ -906,6 +1060,10 @@ class BombermanMatchEnv:
             "action_0": action_p0,
             "action_1": action_p1,
         }
+        if keep_frames:
+            info["frames"] = frames
+            info["state_before"] = frames[0][0]
+            info["final_state"] = final_state
 
         return obs_0, float(total_0), terminated, truncated, info, mask_0, obs_1, mask_1
 
@@ -925,8 +1083,15 @@ class SyncVectorEnv:
         sudden_death_start: int | None = None,
         double_ko_tiebreak: bool = False,
         stat_reward: str = "pbrs",
+        record_replays: bool = False,
+        return_frames: bool | None = None,
+        start_generation: int = 0,
     ) -> None:
         self.num_envs = num_envs
+        self.record_replays = bool(record_replays)
+        # In-process SyncVectorEnv has no IPC pipe, so keep frames/states by default for in-process callers and tests.
+        self.return_frames = True if return_frames is None else bool(return_frames)
+        self._generation = int(start_generation)
         self.envs = [
             BombermanMatchEnv(
                 seed=None if seed is None else seed + i,
@@ -938,9 +1103,25 @@ class SyncVectorEnv:
                 sudden_death_start=sudden_death_start,
                 double_ko_tiebreak=double_ko_tiebreak,
                 stat_reward=stat_reward,
+                return_frames=self.return_frames,
             )
             for i in range(num_envs)
         ]
+        self._recorders: list[_FastEpisodeBuffer] | None = (
+            [_make_replay_recorder(self._generation, i) for i in range(num_envs)]
+            if self.record_replays
+            else None
+        )
+        self._finished_recorders: list[_FastEpisodeBuffer | None] = [None] * num_envs
+
+    def set_generation(self, generation: int) -> None:
+        self._generation = int(generation)
+
+    def fetch_episode(self, env_idx: int) -> ReplayEpisode | None:
+        rec = self._finished_recorders[env_idx]
+        if rec is None:
+            return None
+        return rec.to_episode()
 
     def set_escape_guidance(self, prob: float) -> None:
         for env in self.envs:
@@ -954,6 +1135,7 @@ class SyncVectorEnv:
         self,
         seed: int | None = None,
         past_checkpoint_paths: list[str] | None = None,
+        seeds: Sequence[int | None] | None = None,
     ) -> tuple[
         dict[str, np.ndarray],
         dict[str, np.ndarray],
@@ -967,9 +1149,15 @@ class SyncVectorEnv:
         masks_p1_move, masks_p1_bomb = [], []
         infos = []
 
+        if seeds is not None and len(seeds) != self.num_envs:
+            raise ValueError(f"Expected {self.num_envs} seeds, got {len(seeds)}")
+
         for i, env in enumerate(self.envs):
-            s = None if seed is None else seed + i
+            s = seeds[i] if seeds is not None else (None if seed is None else seed + i)
             o0, m0, o1, m1, info = env.reset(seed=s, past_checkpoint_paths=past_checkpoint_paths)
+            if self._recorders is not None:
+                self._recorders[i] = _make_replay_recorder(self._generation, i)
+                self._finished_recorders[i] = None
             obs_p0_spatial.append(o0["spatial"])
             obs_p0_scalars.append(o0["scalars"])
             obs_p0_critic.append(o0["critic"])
@@ -1007,6 +1195,7 @@ class SyncVectorEnv:
         self,
         actions_p0: np.ndarray | list[Any],
         actions_p1: np.ndarray | list[Any] | None = None,
+        replay_telemetry: tuple[Any, Any, Any, Any] | None = None,
     ) -> tuple[
         dict[str, np.ndarray],
         np.ndarray,
@@ -1026,10 +1215,28 @@ class SyncVectorEnv:
         truncateds = []
         infos = []
 
+        p0_probs_batch = p1_probs_batch = v0_batch = v1_batch = None
+        if replay_telemetry is not None:
+            p0_probs_batch, p1_probs_batch, v0_batch, v1_batch = replay_telemetry
+
         for i, env in enumerate(self.envs):
             act_0 = actions_p0[i]
             act_1 = actions_p1[i] if actions_p1 is not None else None
-            o0, r0, term, trunc, info, m0, o1, m1 = env.step(act_0, act_1)
+            rec = self._recorders[i] if self._recorders is not None else None
+            tel = None
+            if rec is not None and replay_telemetry is not None:
+                ap0 = p0_probs_batch[i] if p0_probs_batch is not None else None
+                ap1 = p1_probs_batch[i] if p1_probs_batch is not None else None
+                v0 = float(v0_batch[i]) if v0_batch is not None else 0.0
+                v1 = float(v1_batch[i]) if v1_batch is not None else 0.0
+                tel = (ap0, ap1, v0, v1)
+            o0, r0, term, trunc, info, m0, o1, m1 = env.step(
+                act_0, act_1, replay_recorder=rec, replay_telemetry=tel
+            )
+            if rec is not None and (term or trunc):
+                self._finished_recorders[i] = rec
+                assert self._recorders is not None
+                self._recorders[i] = _make_replay_recorder(self._generation, i)
 
             obs_p0_spatial.append(o0["spatial"])
             obs_p0_scalars.append(o0["scalars"])
@@ -1092,45 +1299,147 @@ def _worker_fn(
     sudden_death_start: int | None = None,
     double_ko_tiebreak: bool = False,
     stat_reward: str = "pbrs",
+    record_replays: bool = False,
+    return_frames: bool = True,
+    env_indices: Sequence[int] | None = None,
+    seeds: Sequence[int | None] | None = None,
+    start_generation: int = 0,
 ) -> None:
-    env = BombermanMatchEnv(
-        seed=seed,
-        escape_guidance_prob=escape_guidance_prob,
-        max_episode_ticks=max_episode_ticks,
-        gamma=gamma,
-        opponent_mix=opponent_mix,
-        decision_interval=decision_interval,
-        sudden_death_start=sudden_death_start,
-        double_ko_tiebreak=double_ko_tiebreak,
-        stat_reward=stat_reward,
+    idxs = (0,) if env_indices is None else tuple(int(i) for i in env_indices)
+    env_seeds = (seed,) if seeds is None else tuple(seeds)
+    k = len(idxs)
+    envs = [
+        BombermanMatchEnv(
+            seed=env_seeds[j],
+            escape_guidance_prob=escape_guidance_prob,
+            max_episode_ticks=max_episode_ticks,
+            gamma=gamma,
+            opponent_mix=opponent_mix,
+            decision_interval=decision_interval,
+            sudden_death_start=sudden_death_start,
+            double_ko_tiebreak=double_ko_tiebreak,
+            stat_reward=stat_reward,
+            return_frames=return_frames,
+        )
+        for j in range(k)
+    ]
+    generation = int(start_generation)
+    recorders: list[_FastEpisodeBuffer] | None = (
+        [_make_replay_recorder(generation, idxs[j]) for j in range(k)] if record_replays else None
     )
+    finished_recorders: list[_FastEpisodeBuffer | None] = [None] * k
+
+    # Pre-allocated stacked output buffers sent once per worker per step/reset.
+    sp0 = np.empty((k, SPATIAL_CHANNELS, GRID_SIZE, GRID_SIZE), dtype=np.float32)
+    sc0 = np.empty((k, SCALAR_DIM), dtype=np.float32)
+    cr0 = np.empty((k, 4), dtype=np.float32)
+    mm0 = np.empty((k, 5), dtype=bool)
+    mb0 = np.empty((k, 2), dtype=bool)
+    sp1 = np.empty((k, SPATIAL_CHANNELS, GRID_SIZE, GRID_SIZE), dtype=np.float32)
+    sc1 = np.empty((k, SCALAR_DIM), dtype=np.float32)
+    cr1 = np.empty((k, 4), dtype=np.float32)
+    mm1 = np.empty((k, 5), dtype=bool)
+    mb1 = np.empty((k, 2), dtype=bool)
+    rews = np.empty(k, dtype=np.float32)
+    terms = np.empty(k, dtype=bool)
+    truncs = np.empty(k, dtype=bool)
+
     while True:
         try:
             cmd, data = pipe.recv()
         except EOFError:
             break
 
-        if cmd == "reset":
-            past_checkpoints = data.get("past_checkpoints", None)
-            o0, m0, o1, m1, info = env.reset(seed=data.get("seed", None), past_checkpoint_paths=past_checkpoints)
-            pipe.send((o0, m0, o1, m1, info))
-        elif cmd == "step":
-            act_0, act_1 = data
-            result = env.step(act_0, act_1)
-            pipe.send(result)
-        elif cmd == "set_escape_guidance":
-            env.set_escape_guidance(data)
-            pipe.send(True)
-        elif cmd == "set_opponent_pool":
-            env.set_opponent_pool(data)
-            pipe.send(True)
-        elif cmd == "close":
+        if cmd == "close":
             break
+
+        try:
+            if cmd == "reset":
+                local_seeds = data["seeds"]
+                past_checkpoints = data.get("past_checkpoints", None)
+                infos: list[dict[str, Any]] = []
+                for j, env in enumerate(envs):
+                    o0, m0, o1, m1, info = env.reset(seed=local_seeds[j], past_checkpoint_paths=past_checkpoints)
+                    if recorders is not None:
+                        recorders[j] = _make_replay_recorder(generation, idxs[j])
+                        finished_recorders[j] = None
+                    sp0[j] = o0["spatial"]
+                    sc0[j] = o0["scalars"]
+                    cr0[j] = o0["critic"]
+                    mm0[j] = m0["move_mask"]
+                    mb0[j] = m0["bomb_mask"]
+                    sp1[j] = o1["spatial"]
+                    sc1[j] = o1["scalars"]
+                    cr1[j] = o1["critic"]
+                    mm1[j] = m1["move_mask"]
+                    mb1[j] = m1["bomb_mask"]
+                    infos.append(info)
+                pipe.send(("ok", (sp0, sc0, cr0, mm0, mb0, sp1, sc1, cr1, mm1, mb1, infos)))
+            elif cmd == "step":
+                acts_0, acts_1, tel_batch = data
+                infos = []
+                p0_p = p1_p = v0_b = v1_b = None
+                if tel_batch is not None:
+                    p0_p, p1_p, v0_b, v1_b = tel_batch
+                for j, env in enumerate(envs):
+                    a0 = acts_0[j]
+                    a1 = acts_1[j] if acts_1 is not None else None
+                    rec = recorders[j] if recorders is not None else None
+                    tel = None
+                    if rec is not None and tel_batch is not None:
+                        tel = (
+                            p0_p[j] if p0_p is not None else None,
+                            p1_p[j] if p1_p is not None else None,
+                            float(v0_b[j]) if v0_b is not None else 0.0,
+                            float(v1_b[j]) if v1_b is not None else 0.0,
+                        )
+                    o0, r0, term, trunc, info, m0, o1, m1 = env.step(
+                        a0, a1, replay_recorder=rec, replay_telemetry=tel
+                    )
+                    if rec is not None and (term or trunc):
+                        finished_recorders[j] = rec
+                        assert recorders is not None
+                        recorders[j] = _make_replay_recorder(generation, idxs[j])
+                    sp0[j] = o0["spatial"]
+                    sc0[j] = o0["scalars"]
+                    cr0[j] = o0["critic"]
+                    mm0[j] = m0["move_mask"]
+                    mb0[j] = m0["bomb_mask"]
+                    sp1[j] = o1["spatial"]
+                    sc1[j] = o1["scalars"]
+                    cr1[j] = o1["critic"]
+                    mm1[j] = m1["move_mask"]
+                    mb1[j] = m1["bomb_mask"]
+                    rews[j] = r0
+                    terms[j] = term
+                    truncs[j] = trunc
+                    infos.append(info)
+                pipe.send(("ok", (sp0, sc0, cr0, rews, terms, truncs, infos, mm0, mb0, sp1, sc1, cr1, mm1, mb1)))
+            elif cmd == "set_escape_guidance":
+                for env in envs:
+                    env.set_escape_guidance(data)
+                pipe.send(("ok", True))
+            elif cmd == "set_opponent_pool":
+                for env in envs:
+                    env.set_opponent_pool(data)
+                pipe.send(("ok", True))
+            elif cmd == "set_generation":
+                generation = int(data)
+                pipe.send(("ok", True))
+            elif cmd == "fetch_episode":
+                local_idx = int(data)
+                rec = finished_recorders[local_idx]
+                ep = rec.to_episode() if rec is not None else None
+                pipe.send(("ok", ep))
+            else:
+                raise ValueError(f"Unknown worker command: {cmd!r}")
+        except Exception:
+            pipe.send(("err", traceback.format_exc()))
     pipe.close()
 
 
 class AsyncVectorEnv:
-    """Asynchronous multi-process vectorized environment running N parallel matches."""
+    """Asynchronous multi-process vectorized environment running N parallel matches across W workers."""
 
     def __init__(
         self,
@@ -1144,22 +1453,46 @@ class AsyncVectorEnv:
         sudden_death_start: int | None = None,
         double_ko_tiebreak: bool = False,
         stat_reward: str = "pbrs",
+        record_replays: bool = False,
+        return_frames: bool | None = None,
+        start_generation: int = 0,
+        num_workers: int | None = None,
     ) -> None:
-        self.num_envs = num_envs
+        if num_envs < 1:
+            raise ValueError(f"num_envs must be >= 1, got {num_envs!r}")
+        if num_workers is not None and num_workers < 1:
+            raise ValueError(f"num_workers must be >= 1, got {num_workers!r}")
+        self.num_envs = int(num_envs)
+        self.num_workers = min(self.num_envs, 8) if num_workers is None else min(self.num_envs, int(num_workers))
+        self.record_replays = bool(record_replays)
+        self.return_frames = (not self.record_replays) if return_frames is None else bool(return_frames)
         self.closed = False
         self.pipes: list[mp.connection.Connection] = []
         self.workers: list[mp.Process] = []
+        self._worker_slices: list[tuple[int, int]] = []
+        self._env_to_worker: list[tuple[int, int]] = []
 
         ctx = mp.get_context("forkserver" if "forkserver" in mp.get_all_start_methods() else "spawn")
 
-        for i in range(num_envs):
+        base, rem = divmod(self.num_envs, self.num_workers)
+        offset = 0
+        for w in range(self.num_workers):
+            count = base + (1 if w < rem else 0)
+            start, end = offset, offset + count
+            self._worker_slices.append((start, end))
+            for local_i in range(count):
+                self._env_to_worker.append((w, local_i))
+            offset = end
+
+            env_indices = tuple(range(start, end))
+            w_seeds = tuple(None if seed is None else seed + idx for idx in env_indices)
             parent_pipe, child_pipe = mp.Pipe()
-            w_seed = None if seed is None else seed + i
             proc = ctx.Process(
                 target=_worker_fn,
                 args=(
-                    child_pipe, w_seed, escape_guidance_prob, max_episode_ticks, gamma, opponent_mix,
+                    child_pipe, w_seeds[0], escape_guidance_prob, max_episode_ticks, gamma, opponent_mix,
                     decision_interval, sudden_death_start, double_ko_tiebreak, stat_reward,
+                    self.record_replays, self.return_frames, env_indices, w_seeds, int(start_generation),
                 ),
                 daemon=True,
             )
@@ -1168,22 +1501,43 @@ class AsyncVectorEnv:
             self.pipes.append(parent_pipe)
             self.workers.append(proc)
 
+    def _recv_worker(self, worker_idx: int) -> Any:
+        try:
+            status, payload = self.pipes[worker_idx].recv()
+        except EOFError as exc:
+            raise RuntimeError(f"Worker {worker_idx} exited unexpectedly") from exc
+        if status == "err":
+            raise RuntimeError(f"Worker {worker_idx} raised an exception:\n{payload}")
+        return payload
+
+    def set_generation(self, generation: int) -> None:
+        for pipe in self.pipes:
+            pipe.send(("set_generation", int(generation)))
+        for idx in range(len(self.pipes)):
+            self._recv_worker(idx)
+
+    def fetch_episode(self, env_idx: int) -> ReplayEpisode | None:
+        worker_idx, local_idx = self._env_to_worker[env_idx]
+        self.pipes[worker_idx].send(("fetch_episode", local_idx))
+        return self._recv_worker(worker_idx)
+
     def set_escape_guidance(self, prob: float) -> None:
         for pipe in self.pipes:
             pipe.send(("set_escape_guidance", prob))
-        for pipe in self.pipes:
-            pipe.recv()
+        for idx in range(len(self.pipes)):
+            self._recv_worker(idx)
 
     def set_opponent_pool(self, past_checkpoint_paths: list[str] | None) -> None:
         for pipe in self.pipes:
             pipe.send(("set_opponent_pool", past_checkpoint_paths))
-        for pipe in self.pipes:
-            pipe.recv()
+        for idx in range(len(self.pipes)):
+            self._recv_worker(idx)
 
     def reset(
         self,
         seed: int | None = None,
         past_checkpoint_paths: list[str] | None = None,
+        seeds: Sequence[int | None] | None = None,
     ) -> tuple[
         dict[str, np.ndarray],
         dict[str, np.ndarray],
@@ -1191,48 +1545,57 @@ class AsyncVectorEnv:
         dict[str, np.ndarray],
         list[dict[str, Any]],
     ]:
-        for i, pipe in enumerate(self.pipes):
-            s = None if seed is None else seed + i
-            pipe.send(("reset", {"seed": s, "past_checkpoints": past_checkpoint_paths}))
+        if seeds is not None and len(seeds) != self.num_envs:
+            raise ValueError(f"Expected {self.num_envs} seeds, got {len(seeds)}")
+        for w, pipe in enumerate(self.pipes):
+            start, end = self._worker_slices[w]
+            if seeds is not None:
+                local_seeds = list(seeds[start:end])
+            else:
+                local_seeds = [None if seed is None else seed + idx for idx in range(start, end)]
+            pipe.send(("reset", {"seeds": local_seeds, "past_checkpoints": past_checkpoint_paths}))
 
-        results = [pipe.recv() for pipe in self.pipes]
-        obs_p0_spatial = [r[0]["spatial"] for r in results]
-        obs_p0_scalars = [r[0]["scalars"] for r in results]
-        obs_p0_critic = [r[0]["critic"] for r in results]
-        masks_p0_move = [r[1]["move_mask"] for r in results]
-        masks_p0_bomb = [r[1]["bomb_mask"] for r in results]
+        results = [self._recv_worker(w) for w in range(len(self.pipes))]
+        if len(results) == 1:
+            sp0, sc0, cr0, mm0, mb0, sp1, sc1, cr1, mm1, mb1, infos = results[0]
+            return (
+                {"spatial": sp0, "scalars": sc0, "critic": cr0},
+                {"move_mask": mm0, "bomb_mask": mb0},
+                {"spatial": sp1, "scalars": sc1, "critic": cr1},
+                {"move_mask": mm1, "bomb_mask": mb1},
+                infos,
+            )
 
-        obs_p1_spatial = [r[2]["spatial"] for r in results]
-        obs_p1_scalars = [r[2]["scalars"] for r in results]
-        obs_p1_critic = [r[2]["critic"] for r in results]
-        masks_p1_move = [r[3]["move_mask"] for r in results]
-        masks_p1_bomb = [r[3]["bomb_mask"] for r in results]
-        infos = [r[4] for r in results]
-
-        obs_0 = {
-            "spatial": np.stack(obs_p0_spatial, axis=0),
-            "scalars": np.stack(obs_p0_scalars, axis=0),
-            "critic": np.stack(obs_p0_critic, axis=0),
-        }
-        mask_0 = {
-            "move_mask": np.stack(masks_p0_move, axis=0),
-            "bomb_mask": np.stack(masks_p0_bomb, axis=0),
-        }
-        obs_1 = {
-            "spatial": np.stack(obs_p1_spatial, axis=0),
-            "scalars": np.stack(obs_p1_scalars, axis=0),
-            "critic": np.stack(obs_p1_critic, axis=0),
-        }
-        mask_1 = {
-            "move_mask": np.stack(masks_p1_move, axis=0),
-            "bomb_mask": np.stack(masks_p1_bomb, axis=0),
-        }
-        return obs_0, mask_0, obs_1, mask_1, infos
+        infos: list[dict[str, Any]] = []
+        for r in results:
+            infos.extend(r[10])
+        return (
+            {
+                "spatial": np.concatenate([r[0] for r in results], axis=0),
+                "scalars": np.concatenate([r[1] for r in results], axis=0),
+                "critic": np.concatenate([r[2] for r in results], axis=0),
+            },
+            {
+                "move_mask": np.concatenate([r[3] for r in results], axis=0),
+                "bomb_mask": np.concatenate([r[4] for r in results], axis=0),
+            },
+            {
+                "spatial": np.concatenate([r[5] for r in results], axis=0),
+                "scalars": np.concatenate([r[6] for r in results], axis=0),
+                "critic": np.concatenate([r[7] for r in results], axis=0),
+            },
+            {
+                "move_mask": np.concatenate([r[8] for r in results], axis=0),
+                "bomb_mask": np.concatenate([r[9] for r in results], axis=0),
+            },
+            infos,
+        )
 
     def step(
         self,
         actions_p0: np.ndarray | list[Any],
         actions_p1: np.ndarray | list[Any] | None = None,
+        replay_telemetry: tuple[Any, Any, Any, Any] | None = None,
     ) -> tuple[
         dict[str, np.ndarray],
         np.ndarray,
@@ -1243,58 +1606,64 @@ class AsyncVectorEnv:
         dict[str, np.ndarray],
         dict[str, np.ndarray],
     ]:
-        for i, pipe in enumerate(self.pipes):
-            act_0 = actions_p0[i]
-            act_1 = actions_p1[i] if actions_p1 is not None else None
-            pipe.send(("step", (act_0, act_1)))
+        p0_probs_batch = p1_probs_batch = v0_batch = v1_batch = None
+        if replay_telemetry is not None:
+            p0_probs_batch, p1_probs_batch, v0_batch, v1_batch = replay_telemetry
 
-        results = [pipe.recv() for pipe in self.pipes]
+        for w, pipe in enumerate(self.pipes):
+            start, end = self._worker_slices[w]
+            a0_slice = actions_p0[start:end]
+            a1_slice = actions_p1[start:end] if actions_p1 is not None else None
+            tel_slice = None
+            if self.record_replays and replay_telemetry is not None:
+                tel_slice = (
+                    p0_probs_batch[start:end] if p0_probs_batch is not None else None,
+                    p1_probs_batch[start:end] if p1_probs_batch is not None else None,
+                    v0_batch[start:end] if v0_batch is not None else None,
+                    v1_batch[start:end] if v1_batch is not None else None,
+                )
+            pipe.send(("step", (a0_slice, a1_slice, tel_slice)))
 
-        obs_p0_spatial = [r[0]["spatial"] for r in results]
-        obs_p0_scalars = [r[0]["scalars"] for r in results]
-        obs_p0_critic = [r[0]["critic"] for r in results]
-        rewards = [r[1] for r in results]
-        terminateds = [r[2] for r in results]
-        truncateds = [r[3] for r in results]
-        infos = [r[4] for r in results]
+        results = [self._recv_worker(w) for w in range(len(self.pipes))]
+        if len(results) == 1:
+            sp0, sc0, cr0, rews, terms, truncs, infos, mm0, mb0, sp1, sc1, cr1, mm1, mb1 = results[0]
+            return (
+                {"spatial": sp0, "scalars": sc0, "critic": cr0},
+                rews,
+                terms,
+                truncs,
+                infos,
+                {"move_mask": mm0, "bomb_mask": mb0},
+                {"spatial": sp1, "scalars": sc1, "critic": cr1},
+                {"move_mask": mm1, "bomb_mask": mb1},
+            )
 
-        masks_p0_move = [r[5]["move_mask"] for r in results]
-        masks_p0_bomb = [r[5]["bomb_mask"] for r in results]
-
-        obs_p1_spatial = [r[6]["spatial"] for r in results]
-        obs_p1_scalars = [r[6]["scalars"] for r in results]
-        obs_p1_critic = [r[6]["critic"] for r in results]
-
-        masks_p1_move = [r[7]["move_mask"] for r in results]
-        masks_p1_bomb = [r[7]["bomb_mask"] for r in results]
-
-        obs_0 = {
-            "spatial": np.stack(obs_p0_spatial, axis=0),
-            "scalars": np.stack(obs_p0_scalars, axis=0),
-            "critic": np.stack(obs_p0_critic, axis=0),
-        }
-        mask_0 = {
-            "move_mask": np.stack(masks_p0_move, axis=0),
-            "bomb_mask": np.stack(masks_p0_bomb, axis=0),
-        }
-        obs_1 = {
-            "spatial": np.stack(obs_p1_spatial, axis=0),
-            "scalars": np.stack(obs_p1_scalars, axis=0),
-            "critic": np.stack(obs_p1_critic, axis=0),
-        }
-        mask_1 = {
-            "move_mask": np.stack(masks_p1_move, axis=0),
-            "bomb_mask": np.stack(masks_p1_bomb, axis=0),
-        }
+        infos: list[dict[str, Any]] = []
+        for r in results:
+            infos.extend(r[6])
         return (
-            obs_0,
-            np.array(rewards, dtype=np.float32),
-            np.array(terminateds, dtype=bool),
-            np.array(truncateds, dtype=bool),
+            {
+                "spatial": np.concatenate([r[0] for r in results], axis=0),
+                "scalars": np.concatenate([r[1] for r in results], axis=0),
+                "critic": np.concatenate([r[2] for r in results], axis=0),
+            },
+            np.concatenate([r[3] for r in results], axis=0),
+            np.concatenate([r[4] for r in results], axis=0),
+            np.concatenate([r[5] for r in results], axis=0),
             infos,
-            mask_0,
-            obs_1,
-            mask_1,
+            {
+                "move_mask": np.concatenate([r[7] for r in results], axis=0),
+                "bomb_mask": np.concatenate([r[8] for r in results], axis=0),
+            },
+            {
+                "spatial": np.concatenate([r[9] for r in results], axis=0),
+                "scalars": np.concatenate([r[10] for r in results], axis=0),
+                "critic": np.concatenate([r[11] for r in results], axis=0),
+            },
+            {
+                "move_mask": np.concatenate([r[12] for r in results], axis=0),
+                "bomb_mask": np.concatenate([r[13] for r in results], axis=0),
+            },
         )
 
     def close(self) -> None:
@@ -1306,7 +1675,12 @@ class AsyncVectorEnv:
                 pipe.send(("close", None))
             except Exception:
                 pass
+            try:
+                pipe.close()
+            except Exception:
+                pass
         for proc in self.workers:
-            proc.join(timeout=1.0)
+            proc.join(timeout=2.0)
             if proc.is_alive():
                 proc.terminate()
+                proc.join(timeout=1.0)

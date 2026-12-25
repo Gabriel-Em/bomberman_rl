@@ -121,7 +121,9 @@ def compute_danger_map(state: GameState, out: np.ndarray | None = None) -> np.nd
         danger_map.fill(0.0)
 
     # Active flame tiles are immediately lethal (0 ticks to impact)
-    danger_map[state.flame_timer > 0] = 1.0
+    has_flames = bool(state.flame_timer.any())
+    if has_flames:
+        danger_map[state.flame_timer > 0] = 1.0
 
     fill = state.fill_countdown(BOMB_TIMER)
     if fill is not None:
@@ -134,23 +136,29 @@ def compute_danger_map(state: GameState, out: np.ndarray | None = None) -> np.nd
 
     # Multi-wave chain-reaction event simulation
     # Track the earliest explosion tick each tile experiences
-    curr_grid = state.grid.copy()
-    bomb_timers = {b.id: int(b.timer) for b in state.bombs}
+    curr_grid = state.grid.ravel().tolist()
+    bombs = state.bombs
+    bomb_timers = {b.id: int(b.timer) for b in bombs}
     if fill is not None:
         # A bomb on a tile that is filled before its fuse ends explodes at the fill
-        for b in state.bombs:
+        for b in bombs:
             tr, tc = b.tile
             if 0 <= tr < GRID_SIZE and 0 <= tc < GRID_SIZE:
                 left = int(fill[tr, tc])
                 if 0 < left < bomb_timers[b.id]:
                     bomb_timers[b.id] = left
     detonated_ids: set[int] = set()
-    tile_earliest_tick: dict[tuple[int, int], int] = {}
+    tile_earliest_tick: dict[int, int] = {}
+    n_bombs = len(bombs)
+    pillar = int(TileType.PILLAR)
+    brick = int(TileType.BRICK)
+    empty = int(TileType.EMPTY)
+    overlap_fn = BombermanPhysics.bomb_overlaps_tile
 
-    while len(detonated_ids) < len(state.bombs):
+    while len(detonated_ids) < n_bombs:
         # Find undetonated bomb with minimum remaining timer
         min_timer = None
-        for b in state.bombs:
+        for b in bombs:
             if b.id not in detonated_ids:
                 t = bomb_timers[b.id]
                 if min_timer is None or t < min_timer:
@@ -160,78 +168,97 @@ def compute_danger_map(state: GameState, out: np.ndarray | None = None) -> np.nd
             break
 
         event_tick = min_timer
-        wave = [b for b in state.bombs if b.id not in detonated_ids and bomb_timers[b.id] <= event_tick]
+        wave = [b for b in bombs if b.id not in detonated_ids and bomb_timers[b.id] <= event_tick]
         for b in wave:
             detonated_ids.add(b.id)
 
-        destroyed_in_this_wave: set[tuple[int, int]] = set()
+        destroyed_in_this_wave: set[int] = set()
 
         while wave:
             b = wave.pop(0)
-            br = int(np.floor(b.r))
-            bc = int(np.floor(b.c))
+            br = math.floor(b.r)
+            bc = math.floor(b.c)
 
             # Bomb center tile is in blast path
             if 0 <= br < GRID_SIZE and 0 <= bc < GRID_SIZE:
-                prev = tile_earliest_tick.get((br, bc), 9999)
+                cidx = br * GRID_SIZE + bc
+                prev = tile_earliest_tick.get(cidx, 9999)
                 if event_tick < prev:
-                    tile_earliest_tick[(br, bc)] = event_tick
+                    tile_earliest_tick[cidx] = event_tick
 
                 # Center tile overlap: trigger any other undetonated bomb overlapping center tile
-                for other_b in state.bombs:
-                    if other_b.id not in detonated_ids:
-                        if BombermanPhysics.bomb_overlaps_tile(other_b, br, bc):
+                if len(detonated_ids) < n_bombs:
+                    for other_b in bombs:
+                        if other_b.id not in detonated_ids and overlap_fn(other_b, br, bc):
                             detonated_ids.add(other_b.id)
                             bomb_timers[other_b.id] = event_tick
                             wave.append(other_b)
 
                 # Raycast along 4 cardinal directions
-                for dr, dc in [(-1, 0), (1, 0), (0, -1), (0, 1)]:
-                    for step in range(1, b.blast_radius + 1):
-                        rr = br + dr * step
-                        cc = bc + dc * step
+                rad = b.blast_radius
+                for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                    rr = br
+                    cc = bc
+                    for _ in range(rad):
+                        rr += dr
+                        cc += dc
 
                         if rr < 0 or rr >= GRID_SIZE or cc < 0 or cc >= GRID_SIZE:
                             break
 
-                        if curr_grid[rr, cc] == TileType.PILLAR:
-                            # Pillars stop ray, no flame on pillar
+                        idx = rr * GRID_SIZE + cc
+                        cell = curr_grid[idx]
+                        if cell == pillar:
                             break
 
-                        prev_t = tile_earliest_tick.get((rr, cc), 9999)
+                        prev_t = tile_earliest_tick.get(idx, 9999)
                         if event_tick < prev_t:
-                            tile_earliest_tick[(rr, cc)] = event_tick
+                            tile_earliest_tick[idx] = event_tick
 
-                        if (rr, cc) in destroyed_in_this_wave:
-                            # Brick hit earlier on this wave stops ray penetration
+                        if idx in destroyed_in_this_wave:
                             break
 
-                        if curr_grid[rr, cc] == TileType.BRICK:
-                            # Brick stops ray and is scheduled for destruction after wave
-                            destroyed_in_this_wave.add((rr, cc))
+                        if cell == brick:
+                            destroyed_in_this_wave.add(idx)
                             break
 
-                        # Tile is passable: check if another undetonated bomb is hit
-                        for other_b in state.bombs:
-                            if other_b.id not in detonated_ids:
-                                if BombermanPhysics.bomb_overlaps_tile(other_b, rr, cc):
+                        if len(detonated_ids) < n_bombs:
+                            for other_b in bombs:
+                                if other_b.id not in detonated_ids and overlap_fn(other_b, rr, cc):
                                     detonated_ids.add(other_b.id)
                                     bomb_timers[other_b.id] = event_tick
                                     wave.append(other_b)
 
         # After the wave finishes, destroyed bricks become empty for future waves
-        for rr, cc in destroyed_in_this_wave:
-            curr_grid[rr, cc] = TileType.EMPTY
+        for idx in destroyed_in_this_wave:
+            curr_grid[idx] = empty
 
     # Populate danger map from tile_earliest_tick
-    for (r, c), ticks in tile_earliest_tick.items():
-        danger = max(1.0 - (float(ticks) / float(BOMB_TIMER)), 1.0 / float(BOMB_TIMER))
-        if danger > danger_map[r, c]:
-            danger_map[r, c] = danger
+    inv_bt = 1.0 / float(BOMB_TIMER)
+    flat_danger = danger_map.ravel()
+    for idx, ticks in tile_earliest_tick.items():
+        dval = 1.0 - float(ticks) * inv_bt
+        if dval < inv_bt:
+            dval = inv_bt
+        if dval > flat_danger[idx]:
+            flat_danger[idx] = dval
 
     # Preserve 1.0 for active flames
-    danger_map[state.flame_timer > 0] = 1.0
+    if has_flames:
+        danger_map[state.flame_timer > 0] = 1.0
     return danger_map
+
+
+_NEIGHBORS_81: tuple[tuple[int, ...], ...] = tuple(
+    tuple(
+        nr * GRID_SIZE + nc
+        for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1))
+        for nr, nc in ((idx // GRID_SIZE + dr, idx % GRID_SIZE + dc),)
+        if 0 <= nr < GRID_SIZE and 0 <= nc < GRID_SIZE
+    )
+    for idx in range(GRID_SIZE * GRID_SIZE)
+)
+_REACH_VALUES: tuple[float, ...] = tuple(np.float32(1.0 - float(d) / 8.0) for d in range(9))
 
 
 def compute_reachable_safe_tiles(
@@ -271,26 +298,39 @@ def compute_reachable_safe_tiles(
 
     eff_grid = state.grid if grid is None else grid
     eff_flames = state.flame_timer if flame_timer is None else flame_timer
-    eff_bomb_tiles = {b.tile for b in state.bombs} if bomb_tiles is None else bomb_tiles
+    walkable = ((eff_grid == TileType.EMPTY) & (eff_flames == 0)).ravel().tolist()
+    if not player.bomb_pass:
+        if bomb_tiles is None:
+            for b in state.bombs:
+                br, bc = b.tile
+                if 0 <= br < GRID_SIZE and 0 <= bc < GRID_SIZE:
+                    walkable[br * GRID_SIZE + bc] = False
+        else:
+            for br, bc in bomb_tiles:
+                if 0 <= br < GRID_SIZE and 0 <= bc < GRID_SIZE:
+                    walkable[br * GRID_SIZE + bc] = False
 
-    queue: deque[tuple[int, int, int]] = deque([(pr, pc, 0)])
-    visited: set[tuple[int, int]] = {(pr, pc)}
-    flood_map[pr, pc] = 1.0
+    start_idx = pr * GRID_SIZE + pc
+    visited = [False] * (GRID_SIZE * GRID_SIZE)
+    visited[start_idx] = True
+    flat_out = flood_map.ravel()
+    flat_out[start_idx] = 1.0
+
+    # BFS over flat 0..80 indices
+    queue: deque[tuple[int, int]] = deque([(start_idx, 0)])
+    neighbors = _NEIGHBORS_81
+    reach_vals = _REACH_VALUES
 
     while queue:
-        r, c, dist = queue.popleft()
-        if dist >= 8:
-            continue
-
-        for dr, dc in [(-1, 0), (1, 0), (0, -1), (0, 1)]:
-            nr, nc = r + dr, c + dc
-            if 0 <= nr < GRID_SIZE and 0 <= nc < GRID_SIZE and (nr, nc) not in visited:
-                if eff_grid[nr, nc] == TileType.EMPTY and eff_flames[nr, nc] == 0:
-                    if player.bomb_pass or ((nr, nc) not in eff_bomb_tiles):
-                        visited.add((nr, nc))
-                        next_dist = dist + 1
-                        flood_map[nr, nc] = 1.0 - (float(next_dist) / 8.0)
-                        queue.append((nr, nc, next_dist))
+        idx, dist = queue.popleft()
+        next_dist = dist + 1
+        val = reach_vals[next_dist]
+        for nidx in neighbors[idx]:
+            if not visited[nidx] and walkable[nidx]:
+                visited[nidx] = True
+                flat_out[nidx] = val
+                if next_dist < 8:
+                    queue.append((nidx, next_dist))
 
     return flood_map
 

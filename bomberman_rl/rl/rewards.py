@@ -167,43 +167,84 @@ class RewardTracker:
         ``actions`` is accepted for call-site compatibility and does not affect rewards.
         """
         done = bool(terminated or truncated)
-        logs = (PlayerRewardLog(), PlayerRewardLog())
+        win_0 = win_1 = loss_0 = loss_1 = draw_0 = draw_1 = 0.0
+        brick_0 = brick_1 = pbrs_0 = pbrs_1 = gain_0 = gain_1 = 0.0
 
-        destroyed = (state_before.grid == TileType.BRICK) & (state_after.grid == TileType.EMPTY)
-        if destroyed.any():
-            owners = state_after.flame_owner_mask[destroyed]
-            for pid in (0, 1):
-                logs[pid].brick_destruction = BRICK_REWARD * int(np.count_nonzero(owners & (1 << pid)))
+        # Only flames with an owner bit can pay brick destruction reward.
+        if state_after.flame_owner_mask.any():
+            destroyed = (state_before.grid == TileType.BRICK) & (state_after.grid == TileType.EMPTY)
+            if destroyed.any():
+                owners = state_after.flame_owner_mask[destroyed]
+                brick_0 = BRICK_REWARD * int(np.count_nonzero(owners & 1))
+                brick_1 = BRICK_REWARD * int(np.count_nonzero(owners & 2))
 
+        p0, p1 = state_after.players
+        prev_pot = self.prev_potentials
         if self._gain:
-            for pid in (0, 1):
-                phi_next = compute_gain_potential(state_after.players[pid])
-                logs[pid].stat_gain = phi_next - self.prev_potentials[pid]
-                self.prev_potentials[pid] = phi_next
+            phi0 = compute_gain_potential(p0)
+            gain_0 = phi0 - prev_pot[0]
+            prev_pot[0] = phi0
+            phi1 = compute_gain_potential(p1)
+            gain_1 = phi1 - prev_pot[1]
+            prev_pot[1] = phi1
         else:
-            for pid in (0, 1):
-                phi_next = 0.0 if done else compute_pbrs_potential(state_after.players[pid])
-                logs[pid].pbrs_stats = self.gamma * phi_next - self.prev_potentials[pid]
-                self.prev_potentials[pid] = phi_next
+            g = self.gamma
+            phi0 = 0.0 if done else compute_pbrs_potential(p0)
+            pbrs_0 = g * phi0 - prev_pot[0]
+            prev_pot[0] = phi0
+            phi1 = 0.0 if done else compute_pbrs_potential(p1)
+            pbrs_1 = g * phi1 - prev_pot[1]
+            prev_pot[1] = phi1
 
         if done:
             winner = resolve_winner(state_after)
             if winner == 0:
-                logs[0].win, logs[1].loss = TERMINAL_WIN, TERMINAL_LOSS
+                win_0, loss_1 = TERMINAL_WIN, TERMINAL_LOSS
             elif winner == 1:
-                logs[1].win, logs[0].loss = TERMINAL_WIN, TERMINAL_LOSS
+                win_1, loss_0 = TERMINAL_WIN, TERMINAL_LOSS
             else:
-                logs[0].draw = TERMINAL_DRAW
-                logs[1].draw = TERMINAL_DRAW
+                draw_0 = draw_1 = TERMINAL_DRAW
 
-        rewards: dict[str, float] = {}
-        telemetry: dict[str, dict[str, float]] = {}
-        for pid in (0, 1):
-            log = logs[pid]
-            log.total = log.win + log.loss + log.draw + log.brick_destruction + log.pbrs_stats + log.stat_gain
-            episode_log = self.episode_logs[pid]
-            for name in REWARD_COMPONENTS:
-                setattr(episode_log, name, getattr(episode_log, name) + getattr(log, name))
-            rewards[f"player_{pid}"] = float(log.total)
-            telemetry[f"player_{pid}"] = log.as_dict()
+        tot_0 = win_0 + loss_0 + draw_0 + brick_0 + pbrs_0 + gain_0
+        tot_1 = win_1 + loss_1 + draw_1 + brick_1 + pbrs_1 + gain_1
+
+        ep0 = self.episode_logs[0]
+        ep0.win += win_0
+        ep0.loss += loss_0
+        ep0.draw += draw_0
+        ep0.brick_destruction += brick_0
+        ep0.pbrs_stats += pbrs_0
+        ep0.stat_gain += gain_0
+        ep0.total += tot_0
+
+        ep1 = self.episode_logs[1]
+        ep1.win += win_1
+        ep1.loss += loss_1
+        ep1.draw += draw_1
+        ep1.brick_destruction += brick_1
+        ep1.pbrs_stats += pbrs_1
+        ep1.stat_gain += gain_1
+        ep1.total += tot_1
+
+        rewards = {"player_0": float(tot_0), "player_1": float(tot_1)}
+        telemetry = {
+            "player_0": {
+                "win": float(win_0),
+                "loss": float(loss_0),
+                "draw": float(draw_0),
+                "brick_destruction": float(brick_0),
+                "pbrs_stats": float(pbrs_0),
+                "stat_gain": float(gain_0),
+                "total": float(tot_0),
+            },
+            "player_1": {
+                "win": float(win_1),
+                "loss": float(loss_1),
+                "draw": float(draw_1),
+                "brick_destruction": float(brick_1),
+                "pbrs_stats": float(pbrs_1),
+                "stat_gain": float(gain_1),
+                "total": float(tot_1),
+            },
+        }
         return rewards, telemetry

@@ -966,6 +966,7 @@ def prune_committed_fatal_actions(
     share_memo: bool = True,
     flame_end: list[list[int]] | None = None,
     next_threat: list[list[int]] | None = None,
+    place_cache: dict[str, Any] | None = None,
 ) -> tuple[dict[str, np.ndarray], bool, bool]:
     """Remove from ``masks`` every legal action that is fatal once committed for a whole decision.
 
@@ -1006,7 +1007,7 @@ def prune_committed_fatal_actions(
 
     flip = ego_perspective and player_id == 1
     k = decision_interval
-    reach = int(np.ceil(k * player.speed * DT)) + 1
+    reach = math.ceil(k * player.speed * DT) + 1
 
     if rows is None:
         rows = commitment_rows(state, danger_map)
@@ -1070,7 +1071,12 @@ def prune_committed_fatal_actions(
             )
             hypothetical = copy.copy(state)
             hypothetical.bombs = state.bombs + [placed]
-            rows_place = commitment_rows(hypothetical, compute_danger_map(hypothetical))
+            hyp_danger = compute_danger_map(hypothetical)
+            rows_place = commitment_rows(hypothetical, hyp_danger)
+            if place_cache is not None:
+                place_cache["state"] = hypothetical
+                place_cache["danger"] = hyp_danger
+                place_cache["rows"] = rows_place
             next_threat_place: list[list[int]] | None = None
             if flame_end is not None:
                 hyp_no_flame = copy.copy(hypothetical)

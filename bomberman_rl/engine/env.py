@@ -142,6 +142,38 @@ class BombermanEnv(gym.Env):
         info = self._get_info(winner=None, draw=False)
         return obs, info
 
+    def step_raw(
+        self,
+        p0_act: tuple[int, int],
+        p1_act: tuple[int, int],
+    ) -> tuple[bool, bool, int | None, bool, bool]:
+        """Advance physics by one tick without building the Gymnasium observation dict.
+
+        Returns ``(terminated, truncated, winner, draw, artificial_truncation)``.
+        """
+        BombermanPhysics.step(self.state, [p0_act, p1_act])
+        p0, p1 = self.state.players
+        terminated = not (p0.alive and p1.alive)
+        truncated = not terminated and self.state.tick >= self.max_ticks
+        winner: int | None = None
+        draw = False
+        if terminated:
+            winner = resolve_winner(self.state)
+            draw = winner is None
+        elif truncated:
+            draw = True
+        artificial_truncation = truncated and self.max_ticks < MAX_TICKS
+        return terminated, truncated, winner, draw, artificial_truncation
+
+    def reset_raw(self, seed: int | None = None) -> None:
+        """Reset game state without building the Gymnasium observation dict."""
+        super().reset(seed=seed)
+        self.state = GameState.create_initial(
+            seed,
+            self.sudden_death_start,
+            double_ko_tiebreak=self.double_ko_tiebreak,
+        )
+
     def step(
         self,
         actions: dict[str | int, Any] | list[Any] | tuple[Any, ...],

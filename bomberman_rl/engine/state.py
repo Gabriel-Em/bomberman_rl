@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 from dataclasses import dataclass, field
+import math
 import numpy as np
 
 from bomberman_rl.engine.config import (
@@ -43,7 +44,7 @@ class PlayerState:
 
     @property
     def tile(self) -> tuple[int, int]:
-        return int(np.floor(self.r)), int(np.floor(self.c))
+        return math.floor(self.r), math.floor(self.c)
 
     def clone(self) -> PlayerState:
         return PlayerState(
@@ -76,7 +77,7 @@ class BombState:
 
     @property
     def tile(self) -> tuple[int, int]:
-        return int(np.floor(self.r)), int(np.floor(self.c))
+        return math.floor(self.r), math.floor(self.c)
 
     def clone(self) -> BombState:
         return BombState(
@@ -177,10 +178,13 @@ class GameState:
         remaining = FILL_TICK_OFFSET + np.int32(self.sudden_death_start - self.tick)
         return np.where((remaining > 0) & (remaining <= horizon), remaining, 0).astype(np.int32, copy=False)
 
-    def clone(self) -> GameState:
-        bg = type(self.rng.bit_generator)()
-        bg.state = self.rng.bit_generator.state
-        rng = np.random.Generator(bg)
+    def clone(self, *, copy_rng: bool = True) -> GameState:
+        if copy_rng:
+            bg = type(self.rng.bit_generator)()
+            bg.state = self.rng.bit_generator.state
+            rng = np.random.Generator(bg)
+        else:
+            rng = self.rng
         return GameState(
             grid=self.grid.copy(),
             powerups=self.powerups.copy(),
