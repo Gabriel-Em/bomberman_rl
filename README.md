@@ -162,7 +162,7 @@ python train.py --sync --num-envs 4
 | `--sudden-death-start` | `int` | `2400` | Tick of the first sudden-death fill event of every match (`-1` disables sudden death). See Sudden Death. |
 | `--double-ko-tiebreak` | `{on,off}` | `on` | Resolve same-tick double eliminations by self-elimination then upgrade level. See Double-KO Tie-Break. |
 | `--stat-reward` | `{gain,pbrs}` | `gain` | Stat shaping of the reward. `gain` pays the first step of each stat without discount or terminal payback; `pbrs` is the potential-based shaping. See Reward Function. |
-| `--seed` | `int` | `42` | Global random seed. `train.py` seeds PyTorch and NumPy via `seed_everything(seed)`, and each environment derives its match-seed stream from `(seed, env_idx)` via `np.random.SeedSequence` (independent of `--num-workers`). A resumed run does not continue the random stream of the previous run. |
+| `--seed` | `int` | `42` | Global random seed. `train.py` seeds PyTorch and NumPy via `seed_everything(seed)`, and each environment derives the match seeds of every generation from `(seed, env_idx, generation)` via `np.random.SeedSequence` (independent of `--num-workers`), so a resumed run plays new boards. A resumed run does not continue the random stream of the previous run. |
 
 ### Self-Play & Checkpointing Workflow
 

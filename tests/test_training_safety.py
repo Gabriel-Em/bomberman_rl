@@ -221,6 +221,27 @@ def test_different_seeds_and_no_shared_boards_across_envs_or_matches() -> None:
     assert rand_a != rand_b
 
 
+@pytest.mark.parametrize("num_workers", [None, 1, 2])
+def test_boards_follow_the_generation_so_a_resumed_run_does_not_repeat_the_first_ones(num_workers: int | None) -> None:
+    """The boards of a generation depend on seed and generation, not on when the environments were built."""
+    def boards_from(generation: int, played_before: int = 0) -> list[bytes]:
+        kwargs: dict[str, Any] = dict(num_envs=3, seed=42, max_episode_ticks=16, opponent_mix=(1.0, 0.0, 0.0, 0.0))
+        venv = SyncVectorEnv(**kwargs) if num_workers is None else AsyncVectorEnv(num_workers=num_workers, **kwargs)
+        try:
+            for _ in range(played_before):
+                venv.reset()
+            venv.set_generation(generation)
+            return [venv.reset()[0]["spatial"][i, 2].tobytes() for _ in range(2) for i in range(3)]
+        finally:
+            if num_workers is not None:
+                venv.close()
+
+    first = boards_from(0)
+    resumed = boards_from(50)
+    assert len(set(first + resumed)) == 12
+    assert boards_from(50, played_before=3) == resumed
+
+
 def test_run_settings_json_complete_and_second_start_adds_second_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -156,7 +156,7 @@ class PPOTrainer:
 
     Does not mutate the global NumPy or PyTorch RNGs; callers who want a repeatable run must
     call ``seed_everything(seed)`` before constructing ``PPOTrainer(seed=seed)``. Match board
-    seeds are derived independently per environment from ``(seed, env_idx)`` via
+    seeds are derived independently per environment from ``(seed, env_idx, generation)`` via
     ``np.random.SeedSequence`` (or OS entropy when ``seed`` is ``None``).
     """
 

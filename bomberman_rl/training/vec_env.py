@@ -329,6 +329,14 @@ class HeuristicOpponent:
         return (move_act, bomb_act)
 
 
+def match_seed_sequence(run_seed: int, env_idx: int, generation: int) -> np.random.SeedSequence:
+    """Source of the match seeds that environment ``env_idx`` draws during ``generation`` of a run.
+
+    The generation is part of the entropy so that a resumed run plays new boards instead of those of generation 0.
+    """
+    return np.random.SeedSequence([int(run_seed), int(env_idx), int(generation)])
+
+
 class BombermanMatchEnv:
     """Single match environment encapsulating physics, ego-obs, rewards, and telemetry."""
 
@@ -439,6 +447,10 @@ class BombermanMatchEnv:
             self.opponent_type = "rule_bot"
             self.opponent_checkpoint_path = None
         return self.opponent_type
+
+    def set_match_seed_sequence(self, match_seed_seq: np.random.SeedSequence) -> None:
+        """Draw the seeds of all following matches without an explicit seed from ``match_seed_seq``."""
+        self._match_seed_rng = np.random.default_rng(match_seed_seq)
 
     def _next_match_seed(self) -> int | None:
         if self._match_seed_rng is None:
@@ -1108,6 +1120,7 @@ class SyncVectorEnv:
         # In-process SyncVectorEnv has no IPC pipe, so keep frames/states by default for in-process callers and tests.
         self.return_frames = True if return_frames is None else bool(return_frames)
         self._generation = int(start_generation)
+        self._run_seed = seed
         self.envs = [
             BombermanMatchEnv(
                 seed=None if seed is None else seed + i,
@@ -1120,7 +1133,7 @@ class SyncVectorEnv:
                 double_ko_tiebreak=double_ko_tiebreak,
                 stat_reward=stat_reward,
                 return_frames=self.return_frames,
-                match_seed_seq=None if seed is None else np.random.SeedSequence([int(seed), i]),
+                match_seed_seq=None if seed is None else match_seed_sequence(seed, i, start_generation),
             )
             for i in range(num_envs)
         ]
@@ -1133,6 +1146,9 @@ class SyncVectorEnv:
 
     def set_generation(self, generation: int) -> None:
         self._generation = int(generation)
+        if self._run_seed is not None:
+            for i, env in enumerate(self.envs):
+                env.set_match_seed_sequence(match_seed_sequence(self._run_seed, i, self._generation))
 
     def fetch_episode(self, env_idx: int) -> ReplayEpisode | None:
         rec = self._finished_recorders[env_idx]
@@ -1338,7 +1354,9 @@ def _worker_fn(
             double_ko_tiebreak=double_ko_tiebreak,
             stat_reward=stat_reward,
             return_frames=return_frames,
-            match_seed_seq=None if run_seed is None else np.random.SeedSequence([int(run_seed), idxs[j]]),
+            match_seed_seq=(
+                None if run_seed is None else match_seed_sequence(run_seed, idxs[j], start_generation)
+            ),
         )
         for j in range(k)
     ]
@@ -1444,6 +1462,9 @@ def _worker_fn(
                 pipe.send(("ok", True))
             elif cmd == "set_generation":
                 generation = int(data)
+                if run_seed is not None:
+                    for idx, env in zip(idxs, envs):
+                        env.set_match_seed_sequence(match_seed_sequence(run_seed, idx, generation))
                 pipe.send(("ok", True))
             elif cmd == "fetch_episode":
                 local_idx = int(data)
