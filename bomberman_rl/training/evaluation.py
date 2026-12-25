@@ -9,11 +9,13 @@ still occur.
 """
 
 from __future__ import annotations
+import random
+import time
 from typing import Any, Sequence
 import numpy as np
 import torch
 
-from bomberman_rl.engine.config import FILL_LAST_OFFSET, MAX_TICKS, BombAction
+from bomberman_rl.engine.config import FILL_LAST_OFFSET, MAX_TICKS, SUDDEN_DEATH_START_TICK, BombAction
 from bomberman_rl.rl.observation import compute_danger_map
 from bomberman_rl.rl.rule_bot import MaskedRandomBot, RuleBot
 from bomberman_rl.rl.threats import placement_dooms
@@ -803,6 +805,9 @@ def evaluate_swapped_matchup(
             "draw": draws / total,
             "win": wins / total,
             "loss": losses / total,
+            "wins": int(wins),
+            "losses": int(losses),
+            "draws": int(draws),
             "margin": margin,
             "margin_se": margin_se,
             "seeds": float(num_seeds),
@@ -819,3 +824,79 @@ def evaluate_swapped_matchup(
         }
     )
     return summary
+
+
+def run_ladder_evaluation(
+    subject: str | ActorCriticNetwork,
+    opponents: Sequence[tuple[str | ActorCriticNetwork, str]],
+    *,
+    num_seeds: int = 64,
+    seed: int = 0,
+    max_episode_ticks: int = MAX_TICKS,
+    device: str = "cpu",
+    greedy: bool = False,
+    greedy_move: bool = False,
+    sudden_death_start: int | None = SUDDEN_DEATH_START_TICK,
+    double_ko_tiebreak: bool = True,
+    batch_size: int = 32,
+) -> list[dict[str, Any]]:
+    """Run a fixed-seed swapped-seat ladder without perturbing global Python, NumPy, or PyTorch RNG state."""
+    dev = torch.device(device)
+    cuda_devices = [dev] if dev.type == "cuda" else []
+    py_state = random.getstate()
+    np_state = np.random.get_state()
+    subj_was_training = subject.training if isinstance(subject, ActorCriticNetwork) else False
+
+    rows: list[dict[str, Any]] = []
+    try:
+        with torch.random.fork_rng(devices=cuda_devices), torch.no_grad():
+            for opp_player, opp_label in opponents:
+                t0 = time.perf_counter()
+                res = evaluate_swapped_matchup(
+                    subject,
+                    opp_player,
+                    num_seeds=num_seeds,
+                    seed=seed,
+                    max_episode_ticks=max_episode_ticks,
+                    device=device,
+                    greedy=greedy,
+                    greedy_move=greedy_move,
+                    sudden_death_start=sudden_death_start,
+                    double_ko_tiebreak=double_ko_tiebreak,
+                    batch_size=batch_size,
+                )
+                elapsed = time.perf_counter() - t0
+                rows.append(
+                    {
+                        "opponent": opp_label,
+                        "seeds": int(num_seeds),
+                        "matches": int(num_seeds * 2),
+                        "wins": int(res["wins"]),
+                        "losses": int(res["losses"]),
+                        "draws": int(res["draws"]),
+                        "win": float(res["win"]),
+                        "loss": float(res["loss"]),
+                        "draw": float(res["draw"]),
+                        "margin": float(res["margin"]),
+                        "margin_se": float(res["margin_se"]),
+                        "standard_error": float(res["margin_se"]),
+                        "before_sudden_death": float(res["before_sudden_death"]),
+                        "subject_items_per_match": float(res["subject_items_per_match"]),
+                        "opponent_items_per_match": float(res["opponent_items_per_match"]),
+                        "subject_buffs_per_match": float(res["subject_buffs_per_match"]),
+                        "subject_debuffs_per_match": float(res["subject_debuffs_per_match"]),
+                        "opponent_buffs_per_match": float(res["opponent_buffs_per_match"]),
+                        "opponent_debuffs_per_match": float(res["opponent_debuffs_per_match"]),
+                        "subject_bombs_per_match": float(res["subject_bombs_per_match"]),
+                        "opponent_bombs_per_match": float(res["opponent_bombs_per_match"]),
+                        "mean_ticks": float(res["mean_ticks"]),
+                        "seconds": float(elapsed),
+                    }
+                )
+    finally:
+        if isinstance(subject, ActorCriticNetwork):
+            subject.train(subj_was_training)
+        np.random.set_state(np_state)
+        random.setstate(py_state)
+
+    return rows

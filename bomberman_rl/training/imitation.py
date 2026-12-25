@@ -10,8 +10,10 @@ Saved artifacts match the checkpoint layout expected by ``PPOTrainer.load_checkp
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
+import shutil
 import time
 from typing import Any, Sequence
 
@@ -270,6 +272,7 @@ def collect(
     batch_size: int = 16,
     greedy_models: bool = False,
     output_path: str | None = None,
+    label_with_rule_bot: bool = True,
 ) -> tuple[dict[str, np.ndarray], dict[str, Any]]:
     """Collect RuleBot-labeled decision transitions and exact discounted returns across match pairings.
 
@@ -399,17 +402,21 @@ def collect(
                                 continue
                             obs_s = obs_seats[k][s]
                             mask_s = mask_seats[k][s]
-                            opp_doomed = bool(obs_s["critic"][1] > 0.5)
-                            lbl = label_bots[k][s].act(
-                                state,
-                                s,
-                                mask_s,
-                                danger=danger,
-                                action_filter=env.action_filter,
-                                decision_interval=decision_interval,
-                                opp_is_doomed=opp_doomed,
-                            )
-                            lbls[s] = (int(lbl[0]), int(lbl[1]))
+                            seat_kind = p0_kind if s == 0 else p1_kind
+                            if label_with_rule_bot or seat_kind == "rule_bot":
+                                opp_doomed = bool(obs_s["critic"][1] > 0.5)
+                                lbl = label_bots[k][s].act(
+                                    state,
+                                    s,
+                                    mask_s,
+                                    danger=danger,
+                                    action_filter=env.action_filter,
+                                    decision_interval=decision_interval,
+                                    opp_is_doomed=opp_doomed,
+                                )
+                                lbls[s] = (int(lbl[0]), int(lbl[1]))
+                            else:
+                                lbls[s] = (int(MoveAction.NOOP), int(BombAction.NOOP))
                             traj_spatial[k][s].append(obs_s["spatial"].copy())
                             traj_scalars[k][s].append(obs_s["scalars"].copy())
                             traj_bits[k][s].append(obs_s["critic"].copy())
@@ -916,6 +923,238 @@ def fit(
         "quantization_error": dataset_meta.get("quantization_error", {}),
         "seconds": round(time.perf_counter() - t_start, 2),
         "actor_history": actor_history,
+        "critic_history": critic_history,
+    }
+
+    summary_path = os.path.join(output_dir, "fit_summary.json")
+    with open(summary_path, "w", encoding="utf-8") as fh:
+        json.dump(summary, fh, indent=2)
+        fh.write("\n")
+
+    return summary
+
+
+def fit_linear_critic_baseline(
+    data: dict[str, np.ndarray],
+    train_idx: np.ndarray,
+    val_idx: np.ndarray,
+    *,
+    ridge: float = 1e-4,
+) -> dict[str, Any]:
+    """Fit a ridge-regularized linear value baseline on ``[scalars, bits, 1]`` and report held-out metrics."""
+    def _features(idx: np.ndarray) -> np.ndarray:
+        sc = data["scalars"][idx].astype(np.float64)
+        bt = data["bits"][idx].astype(np.float64)
+        ones = np.ones((len(idx), 1), dtype=np.float64)
+        return np.concatenate([sc, bt, ones], axis=1)
+
+    x_tr = _features(train_idx)
+    y_tr = data["returns"][train_idx].astype(np.float64)
+    x_va = _features(val_idx)
+    y_va = data["returns"][val_idx].astype(np.float64)
+
+    d = x_tr.shape[1]
+    reg = np.eye(d, dtype=np.float64) * float(ridge)
+    reg[-1, -1] = 0.0  # Do not regularize intercept
+    w = np.linalg.solve(x_tr.T @ x_tr + reg, x_tr.T @ y_tr)
+
+    pred_tr = x_tr @ w
+    pred_va = x_va @ w
+    diff_tr = y_tr - pred_tr
+    diff_va = y_va - pred_va
+    var_tr = float(np.var(y_tr))
+    var_va = float(np.var(y_va))
+    return {
+        "ridge": float(ridge),
+        "train_samples": int(len(train_idx)),
+        "val_samples": int(len(val_idx)),
+        "train_mse": float(np.mean(diff_tr * diff_tr)),
+        "train_explained_variance": float(1.0 - float(np.var(diff_tr)) / var_tr) if var_tr > 1e-12 else 0.0,
+        "val_mse": float(np.mean(diff_va * diff_va)),
+        "val_rmse": float(np.sqrt(float(np.mean(diff_va * diff_va)))),
+        "val_explained_variance": float(1.0 - float(np.var(diff_va)) / var_va) if var_va > 1e-12 else 0.0,
+        "weights": [float(v) for v in w],
+    }
+
+
+def fit_critic_only(
+    dataset: dict[str, np.ndarray] | str | Sequence[str],
+    actor_checkpoint_path: str,
+    output_dir: str,
+    *,
+    val_fraction: float = 0.15,
+    seed: int = 0,
+    epochs: int = 20,
+    patience: int = 5,
+    batch_size: int = 512,
+    lr: float = 3e-4,
+    weight_decay: float = 1e-4,
+    max_grad_norm: float = 1.0,
+    device: str = "cpu",
+    init_critic_path: str | None = None,
+    generation: int = 0,
+    train_idx: np.ndarray | None = None,
+    val_idx: np.ndarray | None = None,
+    verbose: bool = True,
+) -> dict[str, Any]:
+    """Fit only ``CriticNetwork`` on returns while copying ``actor_checkpoint_path`` byte-identically."""
+    if not os.path.isfile(actor_checkpoint_path):
+        raise FileNotFoundError(f"Actor checkpoint not found: {actor_checkpoint_path}")
+    if epochs < 1:
+        raise ValueError(f"epochs must be >= 1, got {epochs!r}")
+    if patience < 1:
+        raise ValueError(f"patience must be >= 1, got {patience!r}")
+    if batch_size < 1:
+        raise ValueError(f"batch_size must be >= 1, got {batch_size!r}")
+
+    t_start = time.perf_counter()
+    if isinstance(dataset, dict):
+        data = dataset
+        dataset_meta: dict[str, Any] = {}
+    else:
+        data, dataset_meta = load_imitation_dataset(dataset)
+
+    if train_idx is None or val_idx is None:
+        train_idx, val_idx = split_by_match_id(data["match_id"], val_fraction=val_fraction, seed=seed)
+    else:
+        train_idx = np.asarray(train_idx, dtype=np.int64)
+        val_idx = np.asarray(val_idx, dtype=np.int64)
+        if not set(data["match_id"][train_idx].tolist()).isdisjoint(set(data["match_id"][val_idx].tolist())):
+            raise ValueError("train_idx and val_idx must not share any match_id")
+
+    train_matches = int(len(np.unique(data["match_id"][train_idx])))
+    val_matches = int(len(np.unique(data["match_id"][val_idx])))
+
+    linear_baseline = fit_linear_critic_baseline(data, train_idx, val_idx)
+
+    torch_device = torch.device(device)
+    cuda_devices = [torch_device] if torch_device.type == "cuda" else []
+    rng = np.random.default_rng(seed)
+
+    with torch.random.fork_rng(devices=cuda_devices):
+        torch.manual_seed(int(seed))
+        critic = CriticNetwork().to(torch_device)
+        if init_critic_path is not None:
+            payload = torch.load(init_critic_path, map_location=torch_device)
+            sd = payload["critic"] if isinstance(payload, dict) and "critic" in payload else payload
+            critic.load_state_dict(sd, strict=True)
+
+        critic_opt = torch.optim.AdamW(critic.parameters(), lr=float(lr), weight_decay=float(weight_decay))
+        critic_sched = torch.optim.lr_scheduler.ReduceLROnPlateau(
+            critic_opt, mode="min", factor=0.5, patience=max(1, patience // 2)
+        )
+
+        best_critic_val_mse = float("inf")
+        best_critic_state = copy.deepcopy(critic.state_dict())
+        best_critic_epoch = 0
+        critic_bad_epochs = 0
+        critic_history: list[dict[str, Any]] = []
+
+        for epoch in range(1, epochs + 1):
+            ep_t0 = time.perf_counter()
+            critic.train()
+            perm = train_idx[rng.permutation(len(train_idx))]
+            for start in range(0, len(perm), batch_size):
+                idx = perm[start : start + batch_size]
+                sp = torch.as_tensor(data["spatial"][idx], dtype=torch.float32, device=torch_device)
+                sc = torch.as_tensor(data["scalars"][idx], dtype=torch.float32, device=torch_device)
+                bt = torch.as_tensor(data["bits"][idx], dtype=torch.float32, device=torch_device)
+                ret = torch.as_tensor(data["returns"][idx], dtype=torch.float32, device=torch_device)
+
+                critic_opt.zero_grad(set_to_none=True)
+                pred = critic(sp, sc, bt)
+                c_loss = F.mse_loss(pred, ret)
+                c_loss.backward()
+                if max_grad_norm > 0.0:
+                    torch.nn.utils.clip_grad_norm_(critic.parameters(), max_grad_norm)
+                critic_opt.step()
+
+            val_c = _eval_critic_split(critic, data, val_idx, batch_size, torch_device)
+            critic_sched.step(val_c["mse"])
+            ep_sec = time.perf_counter() - ep_t0
+
+            critic_history.append(
+                {
+                    "epoch": epoch,
+                    "lr": float(critic_opt.param_groups[0]["lr"]),
+                    "val_mse": val_c["mse"],
+                    "val_rmse": val_c["rmse"],
+                    "val_explained_variance": val_c["explained_variance"],
+                    "seconds": round(ep_sec, 2),
+                }
+            )
+
+            if val_c["mse"] < best_critic_val_mse - 1e-6:
+                best_critic_val_mse = val_c["mse"]
+                best_critic_state = copy.deepcopy(critic.state_dict())
+                best_critic_epoch = epoch
+                critic_bad_epochs = 0
+            else:
+                critic_bad_epochs += 1
+
+            if verbose:
+                print(
+                    f"[critic ep {epoch:02d}/{epochs}] val_mse={val_c['mse']:.5f} "
+                    f"val_rmse={val_c['rmse']:.4f} val_ev={val_c['explained_variance']:.4f} ({ep_sec:.1f}s)",
+                    flush=True,
+                )
+
+            if critic_bad_epochs >= patience:
+                break
+
+        critic.load_state_dict(best_critic_state)
+        final_train_critic = _eval_critic_split(critic, data, train_idx, batch_size, torch_device)
+        final_val_critic = _eval_critic_split(critic, data, val_idx, batch_size, torch_device)
+
+    os.makedirs(output_dir, exist_ok=True)
+    actor_ckpt_path = os.path.join(output_dir, f"checkpoint_gen_{int(generation):04d}.pt")
+    critic_ckpt_path = os.path.join(output_dir, f"critic_gen_{int(generation):04d}.pt")
+    critic_latest_path = os.path.join(output_dir, "critic_latest.pt")
+
+    if os.path.abspath(actor_checkpoint_path) != os.path.abspath(actor_ckpt_path):
+        shutil.copy2(actor_checkpoint_path, actor_ckpt_path)
+
+    h_actor = hashlib.sha256()
+    with open(actor_ckpt_path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h_actor.update(chunk)
+    actor_sha = h_actor.hexdigest()
+
+    torch.save(critic.state_dict(), critic_ckpt_path)
+    fresh_ppo_critic_opt = torch.optim.Adam(critic.parameters(), lr=3e-4, eps=1e-5, foreach=True)
+    torch.save(
+        {
+            "generation": int(generation),
+            "critic": critic.state_dict(),
+            "optimizer": fresh_ppo_critic_opt.state_dict(),
+        },
+        critic_latest_path,
+    )
+
+    summary: dict[str, Any] = {
+        "output_dir": output_dir,
+        "source_actor_checkpoint": os.path.abspath(actor_checkpoint_path),
+        "actor_checkpoint": actor_ckpt_path,
+        "actor_sha256": actor_sha,
+        "critic_checkpoint": critic_ckpt_path,
+        "critic_latest": critic_latest_path,
+        "generation": int(generation),
+        "seed": int(seed),
+        "val_fraction": float(val_fraction),
+        "train_samples": int(len(train_idx)),
+        "val_samples": int(len(val_idx)),
+        "train_matches": train_matches,
+        "val_matches": val_matches,
+        "best_critic_epoch": best_critic_epoch,
+        "train_critic_mse": final_train_critic["mse"],
+        "train_critic_explained_variance": final_train_critic["explained_variance"],
+        "val_critic_mse": final_val_critic["mse"],
+        "val_critic_rmse": final_val_critic["rmse"],
+        "val_critic_explained_variance": final_val_critic["explained_variance"],
+        "critic_bit_weights": [float(w) for w in critic.bit_head.weight.detach().cpu().reshape(-1)],
+        "linear_baseline": linear_baseline,
+        "quantization_error": dataset_meta.get("quantization_error", {}),
+        "seconds": round(time.perf_counter() - t_start, 2),
         "critic_history": critic_history,
     }
 

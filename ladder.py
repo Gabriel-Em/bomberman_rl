@@ -18,7 +18,7 @@ import time
 from typing import Any
 
 from bomberman_rl.engine.config import MAX_TICKS, SUDDEN_DEATH_START_TICK
-from bomberman_rl.training.evaluation import SCRIPTED_PLAYERS, evaluate_swapped_matchup
+from bomberman_rl.training.evaluation import SCRIPTED_PLAYERS, run_ladder_evaluation
 from bomberman_rl.training.network import ActorCriticNetwork
 from evaluate import load_policy, resolve_checkpoint
 
@@ -150,45 +150,19 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Seeds:   {args.seeds} ({args.seeds * 2} matches per opponent, seats swapped, starting seed {args.seed})")
     print(f"Sudden death: {'off' if sudden_death_start is None else f'from tick {sudden_death_start}'}")
 
-    rows: list[dict[str, Any]] = []
-    for opp_player, opp_label in opponents:
-        t0 = time.perf_counter()
-        res = evaluate_swapped_matchup(
-            subject,
-            opp_player,
-            num_seeds=args.seeds,
-            seed=args.seed,
-            max_episode_ticks=max_ticks,
-            device=args.device,
-            greedy=args.greedy,
-            greedy_move=args.greedy_move,
-            sudden_death_start=sudden_death_start,
-            double_ko_tiebreak=double_ko_tiebreak,
-            batch_size=args.batch_size,
-        )
-        elapsed = time.perf_counter() - t0
-        row = {
-            "opponent": opp_label,
-            "seeds": int(args.seeds),
-            "matches": int(args.seeds * 2),
-            "win": float(res["win"]),
-            "loss": float(res["loss"]),
-            "draw": float(res["draw"]),
-            "margin": float(res["margin"]),
-            "margin_se": float(res["margin_se"]),
-            "before_sudden_death": float(res["before_sudden_death"]),
-            "subject_items_per_match": float(res["subject_items_per_match"]),
-            "opponent_items_per_match": float(res["opponent_items_per_match"]),
-            "subject_buffs_per_match": float(res["subject_buffs_per_match"]),
-            "subject_debuffs_per_match": float(res["subject_debuffs_per_match"]),
-            "opponent_buffs_per_match": float(res["opponent_buffs_per_match"]),
-            "opponent_debuffs_per_match": float(res["opponent_debuffs_per_match"]),
-            "subject_bombs_per_match": float(res["subject_bombs_per_match"]),
-            "opponent_bombs_per_match": float(res["opponent_bombs_per_match"]),
-            "mean_ticks": float(res["mean_ticks"]),
-            "seconds": float(elapsed),
-        }
-        rows.append(row)
+    rows = run_ladder_evaluation(
+        subject,
+        opponents,
+        num_seeds=args.seeds,
+        seed=args.seed,
+        max_episode_ticks=max_ticks,
+        device=args.device,
+        greedy=args.greedy,
+        greedy_move=args.greedy_move,
+        sudden_death_start=sudden_death_start,
+        double_ko_tiebreak=double_ko_tiebreak,
+        batch_size=args.batch_size,
+    )
 
     print(format_ladder_table(rows))
 

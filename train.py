@@ -17,6 +17,7 @@ from bomberman_rl.training import (
     archive_training_data,
     clean_training_data,
     seed_everything,
+    validate_init_from_dir,
 )
 from bomberman_rl.training.vec_env import DEFAULT_OPPONENT_MIX, normalize_opponent_mix
 
@@ -41,6 +42,13 @@ def _positive_int(text: str) -> int:
     value = int(text)
     if value < 1:
         raise argparse.ArgumentTypeError(f"must be >= 1, got {value}")
+    return value
+
+
+def _non_negative_int(text: str) -> int:
+    value = int(text)
+    if value < 0:
+        raise argparse.ArgumentTypeError(f"must be >= 0, got {value}")
     return value
 
 
@@ -132,6 +140,37 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=str,
         default=None,
         help="Resume training from checkpoint file path or 'latest'. Without --resume, non-empty checkpoint/replay folders stop with an error unless --archive-first or --reset-checkpoints is passed (default: None)",
+    )
+    parser.add_argument(
+        "--init-from",
+        type=str,
+        default=None,
+        help="Initialize a fresh run (gen 0, empty optimizers) from actor and critic weights in DIR. "
+        "Cannot be combined with --resume (default: None)",
+    )
+    parser.add_argument(
+        "--ladder-every",
+        type=_non_negative_int,
+        default=0,
+        help="Evaluate current policy on fixed swapped-seat ladder after every N-th generation; 0 disables (default: 0)",
+    )
+    parser.add_argument(
+        "--ladder-opponents",
+        nargs="*",
+        default=[],
+        help="Additional opponent checkpoint files evaluated alongside rule_bot during --ladder-every",
+    )
+    parser.add_argument(
+        "--ladder-seeds",
+        type=_positive_int,
+        default=64,
+        help="Number of seeds per opponent in the in-training ladder (default: 64)",
+    )
+    parser.add_argument(
+        "--ladder-seed",
+        type=int,
+        default=0,
+        help="Starting seed for the in-training ladder (default: 0)",
     )
     parser.add_argument(
         "--archive-first",
@@ -238,17 +277,29 @@ def _get_git_commit(repo_dir: str | None = None) -> str | None:
         return None
 
 
-def save_run_settings(args: argparse.Namespace, repo_dir: str | None = None) -> str:
+def save_run_settings(
+    args: argparse.Namespace,
+    repo_dir: str | None = None,
+    init_from_info: dict[str, object] | None = None,
+) -> str:
     """Write all CLI arguments and git commit to a unique JSON file in ``checkpoint_dir``, never overwriting."""
     os.makedirs(args.checkpoint_dir, exist_ok=True)
     serialized_args: dict[str, object] = {}
     for k, v in vars(args).items():
         serialized_args[k] = list(v) if isinstance(v, tuple) else v
-    payload = {
+    payload: dict[str, object] = {
         "started_at": datetime.now().isoformat(timespec="microseconds"),
         "git_commit": _get_git_commit(repo_dir),
         "args": serialized_args,
     }
+    if init_from_info is not None:
+        payload["init_from"] = {
+            "dir": init_from_info["dir"],
+            "actor_path": init_from_info["actor_path"],
+            "actor_sha256": init_from_info["actor_sha256"],
+            "critic_path": init_from_info["critic_path"],
+            "critic_sha256": init_from_info["critic_sha256"],
+        }
     ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     base_name = f"{RUN_SETTINGS_PREFIX}{ts}"
     suffix = 0
@@ -273,6 +324,8 @@ def prepare_training_dirs(args: argparse.Namespace) -> None:
     snapshot so the active checkpoint pool stays loadable; ``--reset-checkpoints`` clears
     ``args.resume`` and removes previous artifacts.
     """
+    if getattr(args, "init_from", None) is not None and args.resume is not None:
+        raise ValueError("--init-from and --resume cannot be used together.")
     if args.resume is None:
         if args.archive_first:
             res = archive_training_data(
@@ -327,8 +380,11 @@ def prepare_training_dirs(args: argparse.Namespace) -> None:
 
 def main() -> int:
     args = parse_args()
+    if args.init_from is not None and args.resume is not None:
+        raise ValueError("--init-from and --resume cannot be used together.")
+    init_from_info = validate_init_from_dir(args.init_from) if args.init_from is not None else None
     prepare_training_dirs(args)
-    save_run_settings(args)
+    save_run_settings(args, init_from_info=init_from_info)
     seed_everything(args.seed)
 
     trainer = PPOTrainer(
@@ -354,9 +410,16 @@ def main() -> int:
         double_ko_tiebreak=(args.double_ko_tiebreak == "on"),
         stat_reward=args.stat_reward,
         opponent_mix=args.opponent_mix,
+        ladder_every=args.ladder_every,
+        ladder_opponents=args.ladder_opponents,
+        ladder_seeds=args.ladder_seeds,
+        ladder_seed=args.ladder_seed,
     )
 
-    if args.resume is not None:
+    if args.init_from is not None:
+        trainer.init_from_dir(args.init_from)
+        print(f"Initialized fresh run from '{args.init_from}'. Starting at Generation 0000.")
+    elif args.resume is not None:
         start_gen = trainer.load_checkpoint(args.resume)
         print(f"Resumed model checkpoint '{args.resume}'. Starting at Generation {start_gen:04d}.")
 

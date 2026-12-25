@@ -11,10 +11,12 @@ Features:
 
 from __future__ import annotations
 import glob
+import hashlib
 import json
 import math
 import os
 import re
+import shutil
 import time
 from datetime import datetime
 from typing import Any, Sequence
@@ -25,12 +27,14 @@ import torch.optim as optim
 
 from bomberman_rl.engine.config import (
     MAX_TICKS,
+    SUDDEN_DEATH_START_TICK,
     MoveAction,
     BombAction,
 )
 from bomberman_rl.rl.observation import SPATIAL_CHANNELS, SCALAR_DIM
 from bomberman_rl.rl.rewards import DEFAULT_GAMMA
 from bomberman_rl.replays.recorder import ReplayRecorder, ReplayEpisode, cleanup_replays
+from bomberman_rl.training.evaluation import SCRIPTED_PLAYERS, run_ladder_evaluation
 from bomberman_rl.training.network import (
     ActorCriticNetwork,
     BOMB_PLACE,
@@ -73,6 +77,140 @@ def seed_everything(seed: int | None) -> None:
     torch.manual_seed(s)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(s)
+
+
+def sha256_file(path: str) -> str:
+    """Compute the SHA-256 hex digest of a file."""
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def resolve_init_from_dir(init_dir: str) -> dict[str, Any]:
+    """Locate the actor and critic checkpoint files in ``init_dir`` and compute their SHA-256 digests."""
+    if not os.path.isdir(init_dir):
+        raise FileNotFoundError(f"--init-from directory does not exist: {init_dir}")
+
+    abs_dir = os.path.abspath(init_dir)
+    actor_candidates: list[tuple[int, str]] = []
+    for path in sorted(glob.glob(os.path.join(abs_dir, "checkpoint_gen_*.pt"))):
+        m = re.search(r"checkpoint_gen_(\d+)\.pt$", os.path.basename(path))
+        if m:
+            actor_candidates.append((int(m.group(1)), path))
+    if not actor_candidates:
+        raise FileNotFoundError(
+            f"No actor checkpoint ('checkpoint_gen_*.pt') found in --init-from directory '{init_dir}'."
+        )
+    actor_gen, actor_path = actor_candidates[-1]
+
+    critic_gen_path = os.path.join(abs_dir, f"critic_gen_{actor_gen:04d}.pt")
+    critic_latest_path = os.path.join(abs_dir, "critic_latest.pt")
+    if os.path.isfile(critic_gen_path):
+        critic_path = critic_gen_path
+    elif os.path.isfile(critic_latest_path):
+        critic_path = critic_latest_path
+    else:
+        raise FileNotFoundError(
+            f"No critic checkpoint ('critic_gen_{actor_gen:04d}.pt' or 'critic_latest.pt') found in "
+            f"--init-from directory '{init_dir}'."
+        )
+
+    return {
+        "dir": abs_dir,
+        "generation": actor_gen,
+        "actor_path": actor_path,
+        "critic_path": critic_path,
+        "actor_sha256": sha256_file(actor_path),
+        "critic_sha256": sha256_file(critic_path),
+    }
+
+
+def _extract_critic_state_dict(
+    payload: Any,
+    critic_path: str,
+    expected_generation: int | None = None,
+) -> dict[str, Any]:
+    if not isinstance(payload, dict):
+        raise ValueError(f"Critic checkpoint '{critic_path}' is not a dict/state_dict.")
+    if "critic" in payload and isinstance(payload["critic"], dict):
+        if expected_generation is not None and "generation" in payload:
+            if int(payload["generation"]) != int(expected_generation):
+                raise ValueError(
+                    f"Critic checkpoint '{critic_path}' has generation {payload['generation']}, "
+                    f"expected {expected_generation}."
+                )
+        state_dict = payload["critic"]
+    else:
+        state_dict = payload
+    if "bit_head.weight" not in state_dict:
+        raise ValueError(f"Critic checkpoint '{critic_path}' is missing required 'bit_head.weight'.")
+    return state_dict
+
+
+def validate_init_from_dir(init_dir: str) -> dict[str, Any]:
+    """Validate that ``init_dir`` contains loadable actor and critic checkpoints with matching shapes."""
+    info = resolve_init_from_dir(init_dir)
+    with torch.random.fork_rng():
+        actor_sd = torch.load(info["actor_path"], map_location="cpu")
+        if not isinstance(actor_sd, dict):
+            raise ValueError(f"Actor checkpoint '{info['actor_path']}' is not a state_dict.")
+        ActorCriticNetwork().load_state_dict(actor_sd, strict=True)
+
+        critic_payload = torch.load(info["critic_path"], map_location="cpu")
+        critic_sd = _extract_critic_state_dict(
+            critic_payload, info["critic_path"], expected_generation=info["generation"]
+        )
+        CriticNetwork().load_state_dict(critic_sd, strict=True)
+    return info
+
+
+def update_best_rule_bot_checkpoint(
+    checkpoint_dir: str,
+    generation: int,
+    checkpoint_path: str,
+    ladder_rows: Sequence[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Update ``best_checkpoint.pt`` and ``best_checkpoint.json`` if this generation beats the best rule_bot margin."""
+    rule_bot_row = next((r for r in ladder_rows if r.get("opponent") == "rule_bot"), None)
+    if rule_bot_row is None:
+        return None
+
+    margin = float(rule_bot_row["margin"])
+    meta_path = os.path.join(checkpoint_dir, "best_checkpoint.json")
+    best_pt_path = os.path.join(checkpoint_dir, "best_checkpoint.pt")
+
+    prev_margin: float | None = None
+    if os.path.isfile(meta_path):
+        with open(meta_path, "r", encoding="utf-8") as fh:
+            prev_meta = json.load(fh)
+        prev_margin = float(prev_meta["margin"])
+
+    if prev_margin is not None and margin <= prev_margin:
+        return None
+
+    tmp_pt = best_pt_path + ".tmp"
+    shutil.copy2(checkpoint_path, tmp_pt)
+    os.replace(tmp_pt, best_pt_path)
+
+    record = {
+        "generation": int(generation),
+        "opponent": "rule_bot",
+        "margin": margin,
+        "standard_error": float(rule_bot_row.get("standard_error", rule_bot_row.get("margin_se", 0.0))),
+        "wins": int(rule_bot_row.get("wins", 0)),
+        "losses": int(rule_bot_row.get("losses", 0)),
+        "draws": int(rule_bot_row.get("draws", 0)),
+        "seeds": int(rule_bot_row.get("seeds", 0)),
+        "checkpoint": os.path.basename(checkpoint_path),
+    }
+    tmp_meta = meta_path + ".tmp"
+    with open(tmp_meta, "w", encoding="utf-8") as fh:
+        json.dump(record, fh, indent=2, sort_keys=True)
+        fh.write("\n")
+    os.replace(tmp_meta, meta_path)
+    return record
 
 
 def escape_guidance_prob_for_generation(generation: int) -> float:
@@ -196,12 +334,33 @@ class PPOTrainer:
         double_ko_tiebreak: bool = False,
         stat_reward: str = "pbrs",
         num_workers: int | None = None,
+        ladder_every: int = 0,
+        ladder_opponents: Sequence[str] = (),
+        ladder_seeds: int = 64,
+        ladder_seed: int = 0,
+        ladder_batch_size: int = 32,
     ) -> None:
         if num_workers is not None and num_workers < 1:
             raise ValueError(f"num_workers must be >= 1, got {num_workers!r}")
+        if int(ladder_every) < 0:
+            raise ValueError(f"ladder_every must be >= 0, got {ladder_every!r}")
+        if int(ladder_seeds) < 1:
+            raise ValueError(f"ladder_seeds must be >= 1, got {ladder_seeds!r}")
         self.device = torch.device(device)
         self.num_envs = num_envs
         self.num_workers = min(num_envs, 8) if num_workers is None else int(num_workers)
+        self.ladder_every = int(ladder_every)
+        self.ladder_seeds = int(ladder_seeds)
+        self.ladder_seed = int(ladder_seed)
+        self.ladder_batch_size = int(ladder_batch_size)
+        ordered_ladder_opps: list[str] = ["rule_bot"]
+        for spec in ladder_opponents:
+            if spec not in ordered_ladder_opps:
+                if spec not in SCRIPTED_PLAYERS and not os.path.isfile(spec):
+                    raise FileNotFoundError(f"Ladder opponent checkpoint does not exist: {spec}")
+                ordered_ladder_opps.append(spec)
+        self.ladder_opponents: list[str] = ordered_ladder_opps
+        self._ladder_opponent_cache: dict[str, ActorCriticNetwork] = {}
         self.rollout_steps = rollout_steps
         self.total_generations = total_generations
         self.start_generation = start_generation
@@ -486,6 +645,98 @@ class PPOTrainer:
             print(f"Building fresh critic from actor at generation {loaded_generation}")
 
         return self.start_generation
+
+    def init_from_dir(self, init_dir: str) -> dict[str, Any]:
+        """Initialize actor and critic weights from ``init_dir`` for a fresh run at generation 0.
+
+        Resets both optimizers to empty state and never modifies ``init_dir``.
+        """
+        info = resolve_init_from_dir(init_dir)
+        actor_sd = torch.load(info["actor_path"], map_location=self.device)
+        if not isinstance(actor_sd, dict):
+            raise ValueError(f"Actor checkpoint '{info['actor_path']}' is not a state_dict.")
+        self.policy.load_state_dict(actor_sd, strict=True)
+
+        critic_payload = torch.load(info["critic_path"], map_location=self.device)
+        critic_sd = _extract_critic_state_dict(
+            critic_payload, info["critic_path"], expected_generation=info["generation"]
+        )
+        self.critic.load_state_dict(critic_sd, strict=True)
+
+        self.optimizer = optim.Adam(self.policy.parameters(), lr=self.learning_rate, eps=1e-5, foreach=True)
+        self.critic_optimizer = optim.Adam(self.critic.parameters(), lr=self.learning_rate, eps=1e-5, foreach=True)
+        self.start_generation = 0
+        self._critic_loaded_from_checkpoint = True
+        return info
+
+    def run_training_ladder(self, generation: int, ckpt_path: str) -> list[dict[str, Any]]:
+        """Evaluate the current policy on the fixed ladder, append to ``ladder.jsonl``, and update ``best_checkpoint.pt``."""
+        cuda_devices = [self.device] if self.device.type == "cuda" else []
+        with torch.random.fork_rng(devices=cuda_devices):
+            opponents: list[tuple[str | ActorCriticNetwork, str]] = []
+            for spec in self.ladder_opponents:
+                if spec in SCRIPTED_PLAYERS:
+                    opponents.append((spec, spec))
+                else:
+                    if spec not in self._ladder_opponent_cache:
+                        model = ActorCriticNetwork().to(self.device)
+                        model.load_state_dict(torch.load(spec, map_location=self.device))
+                        model.eval()
+                        self._ladder_opponent_cache[spec] = model
+                    opponents.append((self._ladder_opponent_cache[spec], spec))
+
+        rows = run_ladder_evaluation(
+            self.policy,
+            opponents,
+            num_seeds=self.ladder_seeds,
+            seed=self.ladder_seed,
+            max_episode_ticks=self.max_episode_ticks,
+            device=str(self.device),
+            greedy=False,
+            greedy_move=False,
+            sudden_death_start=SUDDEN_DEATH_START_TICK,
+            double_ko_tiebreak=True,
+            batch_size=self.ladder_batch_size,
+        )
+
+        ladder_path = os.path.join(self.checkpoint_dir, "ladder.jsonl")
+        logged_rows: list[dict[str, Any]] = []
+        with open(ladder_path, "a", encoding="utf-8") as fh:
+            for r in rows:
+                entry = {
+                    "generation": int(generation),
+                    "opponent": r["opponent"],
+                    "seeds": int(r["seeds"]),
+                    "matches": int(r["matches"]),
+                    "wins": int(r["wins"]),
+                    "losses": int(r["losses"]),
+                    "draws": int(r["draws"]),
+                    "margin": float(r["margin"]),
+                    "standard_error": float(r["standard_error"]),
+                    "before_sudden_death": float(r["before_sudden_death"]),
+                    "seconds": float(r["seconds"]),
+                }
+                fh.write(json.dumps(entry) + "\n")
+                logged_rows.append(entry)
+
+        best_update = update_best_rule_bot_checkpoint(
+            self.checkpoint_dir,
+            generation=generation,
+            checkpoint_path=ckpt_path,
+            ladder_rows=logged_rows,
+        )
+        for entry in logged_rows:
+            print(
+                f" [Ladder Gen {generation:04d}] vs {entry['opponent']}: "
+                f"W/L/D {entry['wins']}/{entry['losses']}/{entry['draws']} | "
+                f"Margin {entry['margin']:+.3f} +- {entry['standard_error']:.3f} ({entry['seconds']:.1f}s)"
+            )
+        if best_update is not None:
+            print(
+                f" New best_checkpoint.pt at Gen {generation:04d} "
+                f"(rule_bot margin {best_update['margin']:+.3f} +- {best_update['standard_error']:.3f})"
+            )
+        return logged_rows
 
     @property
     def bit_weights(self) -> list[float]:
@@ -1226,6 +1477,8 @@ class PPOTrainer:
             )
             if metrics.get("replay_path"):
                 print(f" Interest Replay Saved: {metrics['replay_path']} (Score: {metrics.get('highest_interest_score', 0.0):.1f})")
+            if self.ladder_every > 0 and (gen + 1) % self.ladder_every == 0:
+                self.run_training_ladder(gen, ckpt_path=metrics["checkpoint_path"])
             history.append(metrics)
 
         self.vec_env.close()
