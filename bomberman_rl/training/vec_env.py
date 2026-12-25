@@ -329,6 +329,14 @@ class HeuristicOpponent:
         return (move_act, bomb_act)
 
 
+def match_seed_sequence(run_seed: int, env_idx: int, generation: int) -> np.random.SeedSequence:
+    """Source of the match seeds that environment ``env_idx`` draws during ``generation`` of a run.
+
+    The generation is part of the entropy so that a resumed run plays new boards instead of those of generation 0.
+    """
+    return np.random.SeedSequence([int(run_seed), int(env_idx), int(generation)])
+
+
 class BombermanMatchEnv:
     """Single match environment encapsulating physics, ego-obs, rewards, and telemetry."""
 
@@ -347,6 +355,7 @@ class BombermanMatchEnv:
         stat_reward: str = "pbrs",
         seat0_heuristic: bool = False,
         return_frames: bool = True,
+        match_seed_seq: np.random.SeedSequence | None = None,
     ) -> None:
         """``audit_deaths`` keeps, per policy seat, a clone of the state and the executed action of its latest
         non-doomed decision, and classifies each policy-seat death as unforced when that action was already
@@ -359,6 +368,12 @@ class BombermanMatchEnv:
         self.decision_interval = decision_interval
         self.gamma = float(gamma)
         self.rng = np.random.RandomState(seed)
+        if match_seed_seq is not None:
+            self._match_seed_rng: np.random.Generator | None = np.random.default_rng(match_seed_seq)
+        elif seed is not None:
+            self._match_seed_rng = np.random.default_rng(np.random.SeedSequence(int(seed)))
+        else:
+            self._match_seed_rng = None
         self.opponent_mix = normalize_opponent_mix(opponent_mix)
         self.max_episode_ticks = max_episode_ticks
         self.sudden_death_start = sudden_death_start
@@ -433,6 +448,15 @@ class BombermanMatchEnv:
             self.opponent_checkpoint_path = None
         return self.opponent_type
 
+    def set_match_seed_sequence(self, match_seed_seq: np.random.SeedSequence) -> None:
+        """Draw the seeds of all following matches without an explicit seed from ``match_seed_seq``."""
+        self._match_seed_rng = np.random.default_rng(match_seed_seq)
+
+    def _next_match_seed(self) -> int | None:
+        if self._match_seed_rng is None:
+            return None
+        return int(self._match_seed_rng.integers(0, 2**63 - 1))
+
     def reset(
         self,
         seed: int | None = None,
@@ -441,10 +465,14 @@ class BombermanMatchEnv:
         if seed is not None:
             self.rng = np.random.RandomState(seed)
             self.rule_bot.rng = np.random.default_rng(seed)
+            self._match_seed_rng = np.random.default_rng(np.random.SeedSequence(int(seed)))
+            board_seed: int | None = seed
+        else:
+            board_seed = self._next_match_seed()
         if past_checkpoint_paths is not None:
             self.past_checkpoint_paths = list(past_checkpoint_paths)
 
-        self.env.reset_raw(seed=seed)
+        self.env.reset_raw(seed=board_seed)
         self.reward_tracker.reset(self.env.state)
         self.sample_opponent(self.past_checkpoint_paths)
         self._match_stats = MatchStats(heuristic_opponent=self.opponent_type == "heuristic")
@@ -1028,7 +1056,7 @@ class BombermanMatchEnv:
                 final_1["critic"] = final_bits[1]
 
             # Auto-reset environment for the next match
-            self.env.reset_raw()
+            self.env.reset_raw(seed=self._next_match_seed())
             self.reward_tracker.reset(self.env.state)
             self.sample_opponent(self.past_checkpoint_paths)
             self._match_stats = MatchStats(heuristic_opponent=self.opponent_type == "heuristic")
@@ -1092,6 +1120,7 @@ class SyncVectorEnv:
         # In-process SyncVectorEnv has no IPC pipe, so keep frames/states by default for in-process callers and tests.
         self.return_frames = True if return_frames is None else bool(return_frames)
         self._generation = int(start_generation)
+        self._run_seed = seed
         self.envs = [
             BombermanMatchEnv(
                 seed=None if seed is None else seed + i,
@@ -1104,6 +1133,7 @@ class SyncVectorEnv:
                 double_ko_tiebreak=double_ko_tiebreak,
                 stat_reward=stat_reward,
                 return_frames=self.return_frames,
+                match_seed_seq=None if seed is None else match_seed_sequence(seed, i, start_generation),
             )
             for i in range(num_envs)
         ]
@@ -1116,6 +1146,9 @@ class SyncVectorEnv:
 
     def set_generation(self, generation: int) -> None:
         self._generation = int(generation)
+        if self._run_seed is not None:
+            for i, env in enumerate(self.envs):
+                env.set_match_seed_sequence(match_seed_sequence(self._run_seed, i, self._generation))
 
     def fetch_episode(self, env_idx: int) -> ReplayEpisode | None:
         rec = self._finished_recorders[env_idx]
@@ -1304,6 +1337,7 @@ def _worker_fn(
     env_indices: Sequence[int] | None = None,
     seeds: Sequence[int | None] | None = None,
     start_generation: int = 0,
+    run_seed: int | None = None,
 ) -> None:
     idxs = (0,) if env_indices is None else tuple(int(i) for i in env_indices)
     env_seeds = (seed,) if seeds is None else tuple(seeds)
@@ -1320,6 +1354,9 @@ def _worker_fn(
             double_ko_tiebreak=double_ko_tiebreak,
             stat_reward=stat_reward,
             return_frames=return_frames,
+            match_seed_seq=(
+                None if run_seed is None else match_seed_sequence(run_seed, idxs[j], start_generation)
+            ),
         )
         for j in range(k)
     ]
@@ -1425,6 +1462,9 @@ def _worker_fn(
                 pipe.send(("ok", True))
             elif cmd == "set_generation":
                 generation = int(data)
+                if run_seed is not None:
+                    for idx, env in zip(idxs, envs):
+                        env.set_match_seed_sequence(match_seed_sequence(run_seed, idx, generation))
                 pipe.send(("ok", True))
             elif cmd == "fetch_episode":
                 local_idx = int(data)
@@ -1493,6 +1533,7 @@ class AsyncVectorEnv:
                     child_pipe, w_seeds[0], escape_guidance_prob, max_episode_ticks, gamma, opponent_mix,
                     decision_interval, sudden_death_start, double_ko_tiebreak, stat_reward,
                     self.record_replays, self.return_frames, env_indices, w_seeds, int(start_generation),
+                    seed,
                 ),
                 daemon=True,
             )

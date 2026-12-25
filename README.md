@@ -151,8 +151,9 @@ python train.py --sync --num-envs 4
 | `--checkpoint-dir` | `str` | `./checkpoints` | Target directory for saving model weight snapshots (`.pt`). |
 | `--replays-dir` | `str` | `./replays` | Target directory for automated showcase replays (`.npz`). |
 | `--showcase-interval` | `int` | `10` | Frequency (generations) between automated match recordings. |
-| `--resume` | `str` | `None` | Resume training from checkpoint file path or `'latest'`. When omitted, unarchived training data from stopped runs is removed to start clean. |
+| `--resume` | `str` | `None` | Resume training from checkpoint file path or `'latest'`. Without `--resume`, starting in non-empty checkpoint/replay folders stops with an error unless `--archive-first` or `--reset-checkpoints` is passed. |
 | `--archive-first` | flag | `False` | Automatically archive previous checkpoints and replays to `./archives` before training. |
+| `--reset-checkpoints` | flag | `False` | Explicitly delete existing checkpoints and replays and start fresh from Gen 0. |
 | `--device` | `str` | `cuda`/`cpu` | Compute device (`cpu` or `cuda`). Auto-detects CUDA when available. |
 | `--critic-calibration-generations` | `int` | `0` | Number of initial generations that freeze the actor and the whole critic while the privileged-bit weights are calibrated in closed form. |
 | `--critic-warmup-generations` | `int` | `0` | Number of critic-only generations that follow the calibration generations; the actor stays frozen. |
@@ -161,7 +162,7 @@ python train.py --sync --num-envs 4
 | `--sudden-death-start` | `int` | `2400` | Tick of the first sudden-death fill event of every match (`-1` disables sudden death). See Sudden Death. |
 | `--double-ko-tiebreak` | `{on,off}` | `on` | Resolve same-tick double eliminations by self-elimination then upgrade level. See Double-KO Tie-Break. |
 | `--stat-reward` | `{gain,pbrs}` | `gain` | Stat shaping of the reward. `gain` pays the first step of each stat without discount or terminal payback; `pbrs` is the potential-based shaping. See Reward Function. |
-| `--seed` | `int` | `42` | Global random seed for reproducible initialization. |
+| `--seed` | `int` | `42` | Global random seed. `train.py` seeds PyTorch and NumPy via `seed_everything(seed)`, and each environment derives the match seeds of every generation from `(seed, env_idx, generation)` via `np.random.SeedSequence` (independent of `--num-workers`), so a resumed run plays new boards. A resumed run does not continue the random stream of the previous run. |
 
 ### Self-Play & Checkpointing Workflow
 
@@ -182,7 +183,7 @@ python train.py --sync --num-envs 4
 
    **Update regime:** `--gae-lambda 0.8 --num-epochs 2 --minibatch-size 256` shortens the PPO update (fewer epochs over larger minibatches) and shortens the advantage horizon; with `--critic-epochs` unset the critic takes `--num-epochs` epochs.
 
-   **Resume:** a resume that loads `critic_latest.pt` keeps `critic_head` and `bit_head` exactly as saved. The actor's `optimizer_latest.pt` is loaded only when its parameter layout matches the current actor; otherwise one line is printed and the actor starts with empty Adam state. `optimizer_latest.pt` is written in the current layout every generation, so the next resume loads it.
+   **Resume:** a resume that loads `critic_latest.pt` keeps `critic_head` and `bit_head` exactly as saved. The actor's `optimizer_latest.pt` is loaded only when its parameter layout matches the current actor; otherwise one line is printed and the actor starts with empty Adam state. `optimizer_latest.pt` is written in the current layout every generation, so the next resume loads it. A resumed run does not continue the random stream of the run before it; each start writes its own non-overwritten `run_settings_*.json` file next to the checkpoints.
 
    `metrics.jsonl` reports `critic_phase_code` (0 calibration, 1 warm-up, 2 joint), `critic_updated`, and the four weights `bit_w_self_doomed`, `bit_w_opp_doomed`, `bit_w_self_kill_op`, `bit_w_opp_kill_op` at the end of each generation; the weights are the read-out for drift of the calibrated values during joint training. It also reports the placement statistics `n_self_kill_op` (learning samples with the self kill-op bit set), `place_given_self_kill_op` (share of them that place a bomb; `null` without any) and `place_base_rate` (share of all learning samples that place a bomb). The printed critic line shows the same three values.
 2. **Opponent Sampling:** At every episode reset each environment draws its opponent from the league mix: 70% the current policy, 20% a past checkpoint (the latest policy when none exists), 10% the heuristic baseline. The mix is configurable through the `opponent_mix` argument of `PPOTrainer`, `SyncVectorEnv` and `AsyncVectorEnv` as `(latest, checkpoint, heuristic)` probabilities.

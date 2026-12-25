@@ -685,7 +685,7 @@ def test_clean_existing_in_ppo_trainer() -> None:
 
 
 def test_train_cli_cleans_directories_without_resume(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify train.py CLI removes previous training data when started without --resume."""
+    """Verify train.py CLI refuses silent deletion without --resume and cleans only with --reset-checkpoints."""
     import train
 
     temp_dir = tempfile.mkdtemp()
@@ -713,24 +713,27 @@ def test_train_cli_cleans_directories_without_resume(monkeypatch: pytest.MonkeyP
                 pass
 
         monkeypatch.setattr(train, "PPOTrainer", DummyTrainer)
-        monkeypatch.setattr(
-            sys,
-            "argv",
-            [
-                "train.py",
-                "--checkpoint-dir",
-                ckpt_dir,
-                "--replays-dir",
-                replays_dir,
-                "--total-generations",
-                "1",
-            ],
-        )
+        base_argv = [
+            "train.py",
+            "--checkpoint-dir",
+            ckpt_dir,
+            "--replays-dir",
+            replays_dir,
+            "--total-generations",
+            "1",
+        ]
+        monkeypatch.setattr(sys, "argv", base_argv)
 
+        with pytest.raises(FileExistsError):
+            train.main()
+        assert os.path.exists(stale_ckpt)
+        assert os.path.exists(stale_replay)
+
+        monkeypatch.setattr(sys, "argv", base_argv + ["--reset-checkpoints"])
         exit_code = train.main()
         assert exit_code == 0
 
-        # Assert stale files were removed
+        # Assert stale files were removed only when --reset-checkpoints was supplied
         assert not os.path.exists(stale_ckpt)
         assert not os.path.exists(stale_replay)
     finally:
