@@ -3,6 +3,10 @@
 
 from __future__ import annotations
 import argparse
+from datetime import datetime
+import json
+import os
+import subprocess
 import sys
 import torch
 
@@ -12,6 +16,7 @@ from bomberman_rl.training import (
     ActorCriticNetwork,
     archive_training_data,
     clean_training_data,
+    seed_everything,
 )
 from bomberman_rl.training.vec_env import DEFAULT_OPPONENT_MIX, normalize_opponent_mix
 
@@ -126,7 +131,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--resume",
         type=str,
         default=None,
-        help="Resume training from checkpoint file path or 'latest'. If not specified, unarchived training data from stopped runs is removed to start clean (default: None)",
+        help="Resume training from checkpoint file path or 'latest'. Without --resume, non-empty checkpoint/replay folders stop with an error unless --archive-first or --reset-checkpoints is passed (default: None)",
     )
     parser.add_argument(
         "--archive-first",
@@ -201,12 +206,72 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def prepare_training_dirs(args: argparse.Namespace) -> None:
-    """Archive, clean, or reset checkpoint/replay directories according to CLI flags.
+RUN_SETTINGS_PREFIX: str = "run_settings_"
 
-    Fresh runs move (``--archive-first``) or delete previous artifacts. Resumed runs with
-    ``--archive-first`` copy a snapshot so the active checkpoint pool stays loadable.
-    ``--reset-checkpoints`` clears ``args.resume`` and removes previous artifacts.
+
+def _list_existing_training_files(
+    directory: str,
+    keep_samples: tuple[str, ...] = (".gitkeep",),
+) -> list[str]:
+    """Return existing checkpoint/replay artifacts in ``directory``, ignoring dotfiles and run-settings JSONs."""
+    if not os.path.isdir(directory):
+        return []
+    found: list[str] = []
+    for fname in sorted(os.listdir(directory)):
+        if fname in keep_samples or fname.startswith("."):
+            continue
+        if fname.startswith(RUN_SETTINGS_PREFIX) and fname.endswith(".json"):
+            continue
+        found.append(fname)
+    return found
+
+
+def _get_git_commit(repo_dir: str | None = None) -> str | None:
+    target = repo_dir if repo_dir is not None else os.path.dirname(os.path.abspath(__file__))
+    try:
+        return subprocess.check_output(
+            ["git", "-C", target, "rev-parse", "HEAD"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip()
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
+def save_run_settings(args: argparse.Namespace, repo_dir: str | None = None) -> str:
+    """Write all CLI arguments and git commit to a unique JSON file in ``checkpoint_dir``, never overwriting."""
+    os.makedirs(args.checkpoint_dir, exist_ok=True)
+    serialized_args: dict[str, object] = {}
+    for k, v in vars(args).items():
+        serialized_args[k] = list(v) if isinstance(v, tuple) else v
+    payload = {
+        "started_at": datetime.now().isoformat(timespec="microseconds"),
+        "git_commit": _get_git_commit(repo_dir),
+        "args": serialized_args,
+    }
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    base_name = f"{RUN_SETTINGS_PREFIX}{ts}"
+    suffix = 0
+    while True:
+        fname = f"{base_name}.json" if suffix == 0 else f"{base_name}_{suffix:02d}.json"
+        path = os.path.join(args.checkpoint_dir, fname)
+        try:
+            with open(path, "x", encoding="utf-8") as fh:
+                json.dump(payload, fh, indent=2, sort_keys=True)
+                fh.write("\n")
+            return path
+        except FileExistsError:
+            suffix += 1
+
+
+def prepare_training_dirs(args: argparse.Namespace) -> None:
+    """Check, archive, or reset checkpoint/replay directories according to CLI flags.
+
+    A fresh start (``args.resume is None``) refuses to proceed if ``checkpoint_dir`` or
+    ``replays_dir`` already contains checkpoints or replays, unless ``--archive-first`` or
+    ``--reset-checkpoints`` is explicitly passed. Resumed runs with ``--archive-first`` copy a
+    snapshot so the active checkpoint pool stays loadable; ``--reset-checkpoints`` clears
+    ``args.resume`` and removes previous artifacts.
     """
     if args.resume is None:
         if args.archive_first:
@@ -220,13 +285,25 @@ def prepare_training_dirs(args: argparse.Namespace) -> None:
                     print(f"Compressed bundle: {res['archive_tar']}")
             else:
                 print("No previous training data found to archive.")
-        else:
+        elif args.reset_checkpoints:
             res = clean_training_data(
                 checkpoint_dir=args.checkpoint_dir,
                 replays_dir=args.replays_dir,
             )
             if res["cleaned"]:
-                print(f"Removed previous training data ({res['files_count']} files) to ensure clean directories for new training.")
+                print(f"Reset: removed previous training data ({res['files_count']} files).")
+        else:
+            ckpt_files = _list_existing_training_files(args.checkpoint_dir)
+            replay_files = _list_existing_training_files(args.replays_dir)
+            total = len(ckpt_files) + len(replay_files)
+            if total > 0:
+                raise FileExistsError(
+                    f"Refusing to start a fresh run without --resume because existing training data was found "
+                    f"({total} file(s) total: {len(ckpt_files)} in '{args.checkpoint_dir}', "
+                    f"{len(replay_files)} in '{args.replays_dir}'). "
+                    f"Nothing was deleted. Pass --archive-first to archive existing files, "
+                    f"--reset-checkpoints to delete them explicitly, or --resume to continue training."
+                )
     else:
         if args.reset_checkpoints:
             args.resume = None
@@ -251,6 +328,8 @@ def prepare_training_dirs(args: argparse.Namespace) -> None:
 def main() -> int:
     args = parse_args()
     prepare_training_dirs(args)
+    save_run_settings(args)
+    seed_everything(args.seed)
 
     trainer = PPOTrainer(
         num_envs=args.num_envs,

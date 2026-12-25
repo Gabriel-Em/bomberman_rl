@@ -64,6 +64,17 @@ ESCAPE_GUIDANCE_ANNEAL_GENERATIONS: int = 100
 SELF_KILL_OP_BIT: int = 2
 
 
+def seed_everything(seed: int | None) -> None:
+    """Seed the global NumPy and PyTorch random generators. No-op when ``seed`` is ``None``."""
+    if seed is None:
+        return
+    s = int(seed)
+    np.random.seed(s)
+    torch.manual_seed(s)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(s)
+
+
 def escape_guidance_prob_for_generation(generation: int) -> float:
     """Linearly anneal escape-guidance masking from 0.5 at gen 0 to 0.0 at gen 100."""
     progress = min(1.0, max(0.0, generation / ESCAPE_GUIDANCE_ANNEAL_GENERATIONS))
@@ -141,7 +152,13 @@ def match_end_reason(stats: MatchStats, *, done: bool = True, truncated: bool = 
 
 
 class PPOTrainer:
-    """Vectorized Self-Play PPO Trainer with League Opponent Pool."""
+    """Vectorized Self-Play PPO Trainer with League Opponent Pool.
+
+    Does not mutate the global NumPy or PyTorch RNGs; callers who want a repeatable run must
+    call ``seed_everything(seed)`` before constructing ``PPOTrainer(seed=seed)``. Match board
+    seeds are derived independently per environment from ``(seed, env_idx)`` via
+    ``np.random.SeedSequence`` (or OS entropy when ``seed`` is ``None``).
+    """
 
     def __init__(
         self,
@@ -170,7 +187,7 @@ class PPOTrainer:
         clean_existing: bool = False,
         device: str = "cpu",
         use_async: bool = False,
-        seed: int = 42,
+        seed: int | None = 42,
         show_telemetry: bool = False,
         max_episode_ticks: int = MAX_TICKS,
         opponent_mix: Sequence[float] = DEFAULT_OPPONENT_MIX,
@@ -516,7 +533,7 @@ class PPOTrainer:
             },
         )
 
-        showcase_seed = self.seed + generation * 1000 + 7
+        showcase_seed = None if self.seed is None else self.seed + generation * 1000 + 7
         env = BombermanMatchEnv(
             seed=showcase_seed,
             escape_guidance_prob=0.0,

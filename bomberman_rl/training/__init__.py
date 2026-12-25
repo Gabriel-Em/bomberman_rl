@@ -24,6 +24,7 @@ from bomberman_rl.training.diagnostics import (
 from bomberman_rl.training.ppo_trainer import (
     PPOTrainer,
     escape_guidance_prob_for_generation,
+    seed_everything,
 )
 from bomberman_rl.training.archive import archive_training_data, clean_training_data
 
@@ -46,6 +47,7 @@ __all__ = [
     "critic_health_metrics",
     "PPOTrainer",
     "escape_guidance_prob_for_generation",
+    "seed_everything",
     "archive_training_data",
     "clean_training_data",
 ]
