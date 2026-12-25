@@ -170,8 +170,8 @@ class RewardTracker:
         win_0 = win_1 = loss_0 = loss_1 = draw_0 = draw_1 = 0.0
         brick_0 = brick_1 = pbrs_0 = pbrs_1 = gain_0 = gain_1 = 0.0
 
-        # Bricks can only transition from BRICK -> EMPTY via flames (sudden death turns them into PILLAR).
-        if state_after.flame_timer.any():
+        # Only flames with an owner bit can pay brick destruction reward.
+        if state_after.flame_owner_mask.any():
             destroyed = (state_before.grid == TileType.BRICK) & (state_after.grid == TileType.EMPTY)
             if destroyed.any():
                 owners = state_after.flame_owner_mask[destroyed]

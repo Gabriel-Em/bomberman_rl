@@ -97,7 +97,7 @@ def _replay_golden_with_vec_env(
 
                 obs_0, rews_0, terms, truncs, infos, mask_0, obs_1, mask_1 = venv.step(acts_0, acts_1)
 
-                if record_replays:
+                if record_replays and vec_cls is AsyncVectorEnv:
                     for info in infos:
                         assert "frames" not in info
                         assert "state_before" not in info

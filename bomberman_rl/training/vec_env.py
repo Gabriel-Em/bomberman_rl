@@ -1089,7 +1089,8 @@ class SyncVectorEnv:
     ) -> None:
         self.num_envs = num_envs
         self.record_replays = bool(record_replays)
-        self.return_frames = (not self.record_replays) if return_frames is None else bool(return_frames)
+        # In-process SyncVectorEnv has no IPC pipe, so keep frames/states by default for in-process callers and tests.
+        self.return_frames = True if return_frames is None else bool(return_frames)
         self._generation = int(start_generation)
         self.envs = [
             BombermanMatchEnv(
