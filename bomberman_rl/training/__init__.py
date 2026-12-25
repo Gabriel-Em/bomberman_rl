@@ -24,7 +24,11 @@ from bomberman_rl.training.diagnostics import (
 from bomberman_rl.training.ppo_trainer import (
     PPOTrainer,
     escape_guidance_prob_for_generation,
+    resolve_init_from_dir,
     seed_everything,
+    sha256_file,
+    update_best_rule_bot_checkpoint,
+    validate_init_from_dir,
 )
 from bomberman_rl.training.archive import archive_training_data, clean_training_data
 
@@ -47,7 +51,11 @@ __all__ = [
     "critic_health_metrics",
     "PPOTrainer",
     "escape_guidance_prob_for_generation",
+    "resolve_init_from_dir",
     "seed_everything",
+    "sha256_file",
+    "update_best_rule_bot_checkpoint",
+    "validate_init_from_dir",
     "archive_training_data",
     "clean_training_data",
 ]
