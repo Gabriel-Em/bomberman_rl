@@ -694,3 +694,34 @@ def test_fit_critic_only_preserves_actor_bytes_and_linear_baseline(tmp_path: Pat
     assert (out_dir / "critic_latest.pt").is_file()
     assert summary["actor_sha256"] == _sha256(src_actor)
     assert summary["val_critic_explained_variance"] > 0.0
+
+
+@pytest.mark.parametrize("flag, expected", [("off", [0.0, 0.0]), ("on", [0.5, 0.495]), (None, [0.5, 0.495])])
+def test_escape_guidance_can_be_switched_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flag: str | None, expected: list[float]
+) -> None:
+    """`off` masks no action for guidance from generation 0 on; the default keeps the anneal from 0.5 over 100 generations."""
+    import train
+    from bomberman_rl.training.vec_env import SyncVectorEnv
+
+    env_probs: list[float] = []
+    build, update = SyncVectorEnv.__init__, SyncVectorEnv.set_escape_guidance
+
+    def recording_build(self: SyncVectorEnv, *args: Any, **kwargs: Any) -> None:
+        env_probs.append(kwargs["escape_guidance_prob"])
+        build(self, *args, **kwargs)
+
+    def recording_update(self: SyncVectorEnv, prob: float) -> None:
+        env_probs.append(prob)
+        update(self, prob)
+
+    monkeypatch.setattr(SyncVectorEnv, "__init__", recording_build)
+    monkeypatch.setattr(SyncVectorEnv, "set_escape_guidance", recording_update)
+    argv = ["train.py", "--device", "cpu", "--sync", "--num-envs", "2", "--rollout-steps", "8", "--total-generations", "2",
+            "--num-epochs", "1", "--minibatch-size", "16", "--checkpoint-dir", str(tmp_path / "ck"),
+            "--replays-dir", str(tmp_path / "rp")]
+    monkeypatch.setattr(sys, "argv", argv + ([] if flag is None else ["--escape-guidance", flag]))
+    assert train.main() == 0
+    rows = [json.loads(line) for line in (tmp_path / "ck" / "metrics.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert [r["escape_guidance_prob"] for r in rows] == pytest.approx(expected)
+    assert env_probs == pytest.approx([expected[0], *expected])

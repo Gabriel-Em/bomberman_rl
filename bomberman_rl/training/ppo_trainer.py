@@ -339,6 +339,7 @@ class PPOTrainer:
         ladder_seeds: int = 64,
         ladder_seed: int = 0,
         ladder_batch_size: int = 32,
+        escape_guidance: bool = True,
     ) -> None:
         if num_workers is not None and num_workers < 1:
             raise ValueError(f"num_workers must be >= 1, got {num_workers!r}")
@@ -353,6 +354,8 @@ class PPOTrainer:
         self.ladder_seeds = int(ladder_seeds)
         self.ladder_seed = int(ladder_seed)
         self.ladder_batch_size = int(ladder_batch_size)
+        # Off for a policy that already escapes on its own: under guidance it is not trained on the escapes it needs.
+        self.escape_guidance = bool(escape_guidance)
         ordered_ladder_opps: list[str] = ["rule_bot"]
         for spec in ladder_opponents:
             if spec not in ordered_ladder_opps:
@@ -494,7 +497,7 @@ class PPOTrainer:
         vec_kwargs: dict[str, Any] = dict(
             num_envs=num_envs,
             seed=seed,
-            escape_guidance_prob=escape_guidance_prob_for_generation(start_generation),
+            escape_guidance_prob=self._escape_guidance_prob(start_generation),
             max_episode_ticks=self.max_episode_ticks,
             gamma=self.gamma,
             opponent_mix=self.opponent_mix,
@@ -668,6 +671,9 @@ class PPOTrainer:
         self.start_generation = 0
         self._critic_loaded_from_checkpoint = True
         return info
+
+    def _escape_guidance_prob(self, generation: int) -> float:
+        return escape_guidance_prob_for_generation(generation) if self.escape_guidance else 0.0
 
     def run_training_ladder(self, generation: int, ckpt_path: str) -> list[dict[str, Any]]:
         """Evaluate the current policy on the fixed ladder, append to ``ladder.jsonl``, and update ``best_checkpoint.pt``."""
@@ -902,8 +908,8 @@ class PPOTrainer:
         finished_episodes = 0
         sample_episode: ReplayEpisode | None = None
 
-        # Escape guidance is a pure function of the generation index
-        escape_guidance_prob = escape_guidance_prob_for_generation(generation)
+        # Escape guidance is a pure function of the generation index, or off
+        escape_guidance_prob = self._escape_guidance_prob(generation)
         self.vec_env.set_escape_guidance(escape_guidance_prob)
         self.vec_env.set_generation(generation)
 

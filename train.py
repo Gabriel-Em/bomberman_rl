@@ -223,6 +223,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Resolve same-tick double eliminations by self-elimination then upgrade level (default: on)",
     )
     parser.add_argument(
+        "--escape-guidance",
+        choices=("on", "off"),
+        default="on",
+        help="Force escape moves on part of the endangered decisions, from 50%% at generation 0 down to none at "
+        "generation 100. Use off with --init-from a policy that already escapes by itself (default: on)",
+    )
+    parser.add_argument(
         "--stat-reward",
         choices=("pbrs", "gain"),
         default="gain",
@@ -414,6 +421,7 @@ def main() -> int:
         ladder_opponents=args.ladder_opponents,
         ladder_seeds=args.ladder_seeds,
         ladder_seed=args.ladder_seed,
+        escape_guidance=(args.escape_guidance == "on"),
     )
 
     if args.init_from is not None:

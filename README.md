@@ -161,6 +161,9 @@ python train.py --sync --num-envs 4
 | `--sync` | flag | `False` | Run synchronous vector env instead of asynchronous multi-process. |
 | `--sudden-death-start` | `int` | `2400` | Tick of the first sudden-death fill event of every match (`-1` disables sudden death). See Sudden Death. |
 | `--double-ko-tiebreak` | `{on,off}` | `on` | Resolve same-tick double eliminations by self-elimination then upgrade level. See Double-KO Tie-Break. |
+| `--init-from` | `str` | `None` | Start a fresh run at generation 0 from the actor and critic in this folder, with empty optimizers. Not with `--resume`. |
+| `--escape-guidance` | `{on,off}` | `on` | Force escape moves on part of the endangered decisions, annealed from 50% at generation 0 to none at generation 100. Use `off` with `--init-from` a policy that already escapes by itself. |
+| `--ladder-every` | `int` | `0` | Play the current policy against `rule_bot` and `--ladder-opponents` after every N-th generation (`--ladder-seeds` boards, both seats). Results go to `ladder.jsonl`; the best generation is kept as `best_checkpoint.pt`. 0 disables. |
 | `--stat-reward` | `{gain,pbrs}` | `gain` | Stat shaping of the reward. `gain` pays the first step of each stat without discount or terminal payback; `pbrs` is the potential-based shaping. See Reward Function. |
 | `--seed` | `int` | `42` | Global random seed. `train.py` seeds PyTorch and NumPy via `seed_everything(seed)`, and each environment derives the match seeds of every generation from `(seed, env_idx, generation)` via `np.random.SeedSequence` (independent of `--num-workers`), so a resumed run plays new boards. A resumed run does not continue the random stream of the previous run. |
 
