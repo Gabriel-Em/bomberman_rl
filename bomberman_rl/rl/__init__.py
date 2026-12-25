@@ -41,6 +41,12 @@ from bomberman_rl.rl.action_filter import (
     SafetyActionFilter,
     is_bomb_placement_safe,
 )
+from bomberman_rl.rl.rule_bot import (
+    RuleBot,
+    MaskedRandomBot,
+    GOOD_POWERUPS,
+    DEBUFF_POWERUPS,
+)
 
 __all__ = [
     "SPATIAL_CHANNELS",
@@ -78,4 +84,8 @@ __all__ = [
     "REWARD_COMPONENTS",
     "SafetyActionFilter",
     "is_bomb_placement_safe",
+    "RuleBot",
+    "MaskedRandomBot",
+    "GOOD_POWERUPS",
+    "DEBUFF_POWERUPS",
 ]

@@ -8,8 +8,9 @@ default 70% / 20% / 10%):
 """
 
 from __future__ import annotations
+import math
 import multiprocessing as mp
-from typing import Any, Callable, NamedTuple
+from typing import Any, Callable, NamedTuple, Sequence
 import numpy as np
 import torch
 
@@ -44,6 +45,7 @@ from bomberman_rl.rl.action_filter import (
     prune_committed_fatal_actions,
 )
 from bomberman_rl.rl.lookahead import inert_opponent_survives
+from bomberman_rl.rl.rule_bot import RuleBot
 from bomberman_rl.rl.threats import placement_dooms
 from bomberman_rl.training.diagnostics import MatchStats, is_true_trade
 
@@ -64,8 +66,26 @@ UPGRADE_POWERUPS: dict[str, PowerUpType] = {
 # 180-degree ego flip.
 _OPPOSITE_MOVE: tuple[int, ...] = (0, 2, 1, 4, 3)
 
-# Opponent distribution as (latest policy, past checkpoint, heuristic) probabilities.
-DEFAULT_OPPONENT_MIX: tuple[float, float, float] = (0.7, 0.2, 0.1)
+# Opponent distribution as (latest policy, past checkpoint, heuristic, rule_bot) probabilities.
+DEFAULT_OPPONENT_MIX: tuple[float, float, float, float] = (0.7, 0.2, 0.1, 0.0)
+
+
+def normalize_opponent_mix(opponent_mix: Sequence[float]) -> tuple[float, float, float, float]:
+    """Validate and normalize a 3- or 4-entry opponent mix to ``(latest, checkpoint, heuristic, rule_bot)``.
+
+    A 3-entry mix means ``rule_bot = 0.0``. All entries must be finite, non-negative, and sum to 1.
+    """
+    vals = tuple(float(x) for x in opponent_mix)
+    if len(vals) == 3:
+        vals = (vals[0], vals[1], vals[2], 0.0)
+    elif len(vals) != 4:
+        raise ValueError(f"opponent_mix must have 3 or 4 entries, got {len(vals)}")
+    if any(not math.isfinite(x) or x < 0.0 for x in vals):
+        raise ValueError(f"opponent_mix entries must be finite and >= 0, got {vals!r}")
+    total = sum(vals)
+    if not math.isclose(total, 1.0, rel_tol=0.0, abs_tol=1e-6):
+        raise ValueError(f"opponent_mix entries must sum to 1.0, got {total!r} ({vals!r})")
+    return vals
 
 BUFF_TYPES: set[PowerUpType] = {
     PowerUpType.BLAST_UP,
@@ -229,12 +249,13 @@ class BombermanMatchEnv:
         checkpoint_dir: str = "./checkpoints",
         max_episode_ticks: int = MAX_TICKS,
         gamma: float = DEFAULT_GAMMA,
-        opponent_mix: tuple[float, float, float] = DEFAULT_OPPONENT_MIX,
+        opponent_mix: Sequence[float] = DEFAULT_OPPONENT_MIX,
         decision_interval: int = DECISION_INTERVAL_TICKS,
         audit_deaths: bool = False,
         sudden_death_start: int | None = None,
         double_ko_tiebreak: bool = False,
         stat_reward: str = "pbrs",
+        seat0_heuristic: bool = False,
     ) -> None:
         """``audit_deaths`` keeps, per policy seat, a clone of the state and the executed action of its latest
         non-doomed decision, and classifies each policy-seat death as unforced when that action was already
@@ -247,11 +268,12 @@ class BombermanMatchEnv:
         self.decision_interval = decision_interval
         self.gamma = float(gamma)
         self.rng = np.random.RandomState(seed)
-        self.opponent_mix = tuple(float(x) for x in opponent_mix)
+        self.opponent_mix = normalize_opponent_mix(opponent_mix)
         self.max_episode_ticks = max_episode_ticks
         self.sudden_death_start = sudden_death_start
         self._late_tick = None if sudden_death_start is None else sudden_death_start + FILL_LAST_OFFSET - 60
         self.double_ko_tiebreak = bool(double_ko_tiebreak)
+        self.seat0_heuristic = bool(seat0_heuristic)
         self.env = BombermanEnv(
             seed=seed,
             max_ticks=max_episode_ticks,
@@ -265,10 +287,12 @@ class BombermanMatchEnv:
             enabled=True, escape_guidance_prob=escape_guidance_prob, rng=np.random.default_rng(seed)
         )
         self.heuristic = HeuristicOpponent(seed=seed)
+        self.rule_bot = RuleBot(seed=seed, action_filter=self.action_filter, decision_interval=decision_interval)
+        self._last_mask_1: dict[str, np.ndarray] | None = None
         self.checkpoint_dir = checkpoint_dir
 
         self.past_checkpoint_paths: list[str] = []
-        self.opponent_type = "latest"  # "latest", "checkpoint", or "heuristic"
+        self.opponent_type = "latest"  # "latest", "checkpoint", "heuristic", or "rule_bot"
         self.opponent_checkpoint_path: str | None = None
         self.checkpoint_model: Any = None
 
@@ -291,14 +315,14 @@ class BombermanMatchEnv:
         self.past_checkpoint_paths = list(past_checkpoint_paths) if past_checkpoint_paths else []
 
     def sample_opponent(self, past_checkpoint_paths: list[str] | None = None) -> str:
-        """Sample an opponent type from ``opponent_mix`` (latest, past checkpoint, heuristic).
+        """Sample an opponent type from ``opponent_mix`` (latest, past checkpoint, heuristic, rule_bot).
 
         A checkpoint draw falls back to the latest policy when no checkpoint exists."""
         if past_checkpoint_paths is not None:
             self.past_checkpoint_paths = list(past_checkpoint_paths)
 
         u = self.rng.random()
-        latest_p, checkpoint_p, _ = self.opponent_mix
+        latest_p, checkpoint_p, heuristic_p, rule_bot_p = self.opponent_mix
         if u < latest_p:
             self.opponent_type = "latest"
             self.opponent_checkpoint_path = None
@@ -309,8 +333,11 @@ class BombermanMatchEnv:
             else:
                 self.opponent_type = "latest"
                 self.opponent_checkpoint_path = None
-        else:
+        elif rule_bot_p == 0.0 or u < latest_p + checkpoint_p + heuristic_p:
             self.opponent_type = "heuristic"
+            self.opponent_checkpoint_path = None
+        else:
+            self.opponent_type = "rule_bot"
             self.opponent_checkpoint_path = None
         return self.opponent_type
 
@@ -321,6 +348,7 @@ class BombermanMatchEnv:
     ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray], dict[str, np.ndarray], dict[str, np.ndarray], dict[str, Any]]:
         if seed is not None:
             self.rng = np.random.RandomState(seed)
+            self.rule_bot.rng = np.random.default_rng(seed)
         if past_checkpoint_paths is not None:
             self.past_checkpoint_paths = list(past_checkpoint_paths)
 
@@ -335,6 +363,7 @@ class BombermanMatchEnv:
         danger = compute_danger_map(self.env.state, out=self._danger)
         obs_0, obs_1 = self.obs_builder.build_both(self.env.state, copy=False, danger_map=danger)
         mask_0, mask_1 = self._decision_masks(danger)
+        self._last_mask_1 = mask_1
         obs_0["critic"] = self._critic_bits[0].copy()
         obs_1["critic"] = self._critic_bits[1].copy()
 
@@ -378,6 +407,7 @@ class BombermanMatchEnv:
         danger = compute_danger_map(state, out=self._danger)
         obs_0, obs_1 = self.obs_builder.build_both(state, copy=False, danger_map=danger)
         mask_0, mask_1 = self._decision_masks(danger)
+        self._last_mask_1 = mask_1
         (
             stats.p0_decisions, stats.p0_pruned_decisions, stats.p0_doomed_decisions,
             stats.p1_decisions, stats.p1_pruned_decisions, stats.p1_doomed_decisions,
@@ -407,7 +437,7 @@ class BombermanMatchEnv:
                 flame_end=flame_end, next_threat=next_threat,
             )
             doomed[seat] = seat_doom
-            if seat == 1 and self.opponent_type == "heuristic":
+            if (seat == 1 and self.opponent_type == "heuristic") or (seat == 0 and self.seat0_heuristic):
                 masks.append(base)
             else:
                 masks.append(pruned_masks)
@@ -450,7 +480,7 @@ class BombermanMatchEnv:
                 flame_end=flame_end, next_threat=next_threat,
             )
             self._doomed[seat] = doomed
-            if seat == 1 and self.opponent_type == "heuristic":
+            if (seat == 1 and self.opponent_type == "heuristic") or (seat == 0 and self.seat0_heuristic):
                 masks.append(base)
             else:
                 if seat == 0:
@@ -494,7 +524,11 @@ class BombermanMatchEnv:
         """Flag each dead policy seat's death as unforced when its latest non-doomed decision was fatal against an
         inert opponent (a death with no such decision counts as unforced)."""
         stats = self._match_stats
-        seats = (0,) if self.opponent_type == "heuristic" else (0, 1)
+        seats = tuple(
+            s
+            for s in (0, 1)
+            if not (s == 0 and self.seat0_heuristic) and not (s == 1 and self.opponent_type == "heuristic")
+        )
         for seat in seats:
             if self.env.state.players[seat].alive:
                 continue
@@ -514,8 +548,8 @@ class BombermanMatchEnv:
                 stats.p1_unforced_death = unforced
                 stats.p1_unforced_divergent = divergent
 
-    def _heuristic_ego_action(self) -> tuple[int, int]:
-        move, bomb = self.heuristic.act(self.env.state, 1)
+    def _heuristic_ego_action(self, seat: int = 1) -> tuple[int, int]:
+        move, bomb = self.heuristic.act(self.env.state, seat)
         return int(move), int(bomb)
 
     def _record_chosen_move(self, seat: int, move: int) -> None:
@@ -706,12 +740,40 @@ class BombermanMatchEnv:
         heuristic opponent chooses a fresh action every tick. The returned reward is the per-tick reward
         sequence discounted by ``gamma ** j``. Stops early when the episode ends.
         """
-        # Resolve Player 1 action if not provided externally or if heuristic
+        # Resolve Player 0 heuristic action when seat0_heuristic is enabled
+        p0_heuristic = False
+        if self.seat0_heuristic and (
+            action_p0 is None
+            or (
+                isinstance(action_p0, (tuple, list, np.ndarray))
+                and len(action_p0) >= 2
+                and action_p0[0] == -1
+                and action_p0[1] == -1
+            )
+        ):
+            action_p0 = self.heuristic.act(self.env.state, 0)
+            p0_heuristic = True
+
+        # Resolve Player 1 action if not provided externally or if heuristic / rule_bot
         p1_heuristic = False
         if action_p1 is None or (isinstance(action_p1, (tuple, list, np.ndarray)) and len(action_p1) >= 2 and action_p1[0] == -1 and action_p1[1] == -1):
             if self.opponent_type == "heuristic":
                 action_p1 = self.heuristic.act(self.env.state, 1)
                 p1_heuristic = True
+            elif self.opponent_type == "rule_bot":
+                mask_1 = self._last_mask_1
+                if mask_1 is None:
+                    danger = compute_danger_map(self.env.state, out=self._danger)
+                    _, mask_1 = self._decision_masks(danger)
+                action_p1 = self.rule_bot.act(
+                    self.env.state,
+                    1,
+                    mask_1,
+                    danger=self._danger,
+                    action_filter=self.action_filter,
+                    decision_interval=self.decision_interval,
+                    opp_is_doomed=self._doomed[0],
+                )
             else:
                 action_p1 = (int(MoveAction.NOOP), int(BombAction.NOOP))
         elif self.opponent_type == "heuristic" and isinstance(action_p1, (tuple, list, np.ndarray)) and action_p1[0] == 0 and action_p1[1] == 0:
@@ -726,14 +788,15 @@ class BombermanMatchEnv:
         # A placing decision does not move: the placer ends the decision on its own bomb tile.
         place = int(BombAction.PLACE_BOMB)
         noop = int(MoveAction.NOOP)
-        if ego0_bomb == place:
+        if ego0_bomb == place and not p0_heuristic:
             ego0_move = noop
         if ego1_bomb == place and not p1_heuristic:
             ego1_move = noop
         self._record_chosen_move(0, ego0_move)
         self._record_chosen_move(1, ego1_move)
         if self.audit_deaths:
-            self._save_audit_decision(0, ego0_move, ego0_bomb == place)
+            if not self.seat0_heuristic:
+                self._save_audit_decision(0, ego0_move, ego0_bomb == place)
             if self.opponent_type != "heuristic":
                 self._save_audit_decision(1, flip_action_to_world((ego1_move, 0), 1)[0], ego1_bomb == place)
 
@@ -747,12 +810,14 @@ class BombermanMatchEnv:
 
         for j in range(self.decision_interval):
             state = self.env.state
+            if j > 0 and p0_heuristic:
+                ego0_move, ego0_bomb = self._heuristic_ego_action(0)
             if j > 0 and p1_heuristic:
-                ego1_move, ego1_bomb = self._heuristic_ego_action()
+                ego1_move, ego1_bomb = self._heuristic_ego_action(1)
 
             exec0_move = ego0_move
-            exec0_bomb = ego0_bomb if j == 0 else int(BombAction.NOOP)
-            if exec0_move != noop and move_enters_flame(state, 0, exec0_move):
+            exec0_bomb = ego0_bomb if (j == 0 or p0_heuristic) else int(BombAction.NOOP)
+            if not p0_heuristic and exec0_move != noop and move_enters_flame(state, 0, exec0_move):
                 exec0_move = noop
 
             exec1_move = ego1_move
@@ -817,6 +882,7 @@ class BombermanMatchEnv:
         danger = compute_danger_map(self.env.state, out=self._danger)
         obs_0, obs_1 = self.obs_builder.build_both(self.env.state, copy=False, danger_map=danger)
         mask_0, mask_1 = self._decision_masks(danger)
+        self._last_mask_1 = mask_1
         obs_0["critic"] = self._critic_bits[0].copy()
         obs_1["critic"] = self._critic_bits[1].copy()
 
@@ -854,7 +920,7 @@ class SyncVectorEnv:
         escape_guidance_prob: float = 0.0,
         max_episode_ticks: int = MAX_TICKS,
         gamma: float = DEFAULT_GAMMA,
-        opponent_mix: tuple[float, float, float] = DEFAULT_OPPONENT_MIX,
+        opponent_mix: Sequence[float] = DEFAULT_OPPONENT_MIX,
         decision_interval: int = DECISION_INTERVAL_TICKS,
         sudden_death_start: int | None = None,
         double_ko_tiebreak: bool = False,
@@ -1021,7 +1087,7 @@ def _worker_fn(
     escape_guidance_prob: float,
     max_episode_ticks: int = MAX_TICKS,
     gamma: float = DEFAULT_GAMMA,
-    opponent_mix: tuple[float, float, float] = DEFAULT_OPPONENT_MIX,
+    opponent_mix: Sequence[float] = DEFAULT_OPPONENT_MIX,
     decision_interval: int = DECISION_INTERVAL_TICKS,
     sudden_death_start: int | None = None,
     double_ko_tiebreak: bool = False,
@@ -1073,7 +1139,7 @@ class AsyncVectorEnv:
         escape_guidance_prob: float = 0.0,
         max_episode_ticks: int = MAX_TICKS,
         gamma: float = DEFAULT_GAMMA,
-        opponent_mix: tuple[float, float, float] = DEFAULT_OPPONENT_MIX,
+        opponent_mix: Sequence[float] = DEFAULT_OPPONENT_MIX,
         decision_interval: int = DECISION_INTERVAL_TICKS,
         sudden_death_start: int | None = None,
         double_ko_tiebreak: bool = False,

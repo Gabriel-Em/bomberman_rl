@@ -13,6 +13,23 @@ from bomberman_rl.training import (
     archive_training_data,
     clean_training_data,
 )
+from bomberman_rl.training.vec_env import DEFAULT_OPPONENT_MIX, normalize_opponent_mix
+
+
+def _parse_opponent_mix(text: str) -> tuple[float, float, float, float]:
+    parts = [p.strip() for p in text.split(",")]
+    if len(parts) != 4:
+        raise argparse.ArgumentTypeError(
+            f"--opponent-mix expects 4 comma-separated floats a,b,c,d (latest,checkpoint,heuristic,rule_bot), got {text!r}"
+        )
+    try:
+        vals = [float(p) for p in parts]
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid float in --opponent-mix {text!r}") from exc
+    try:
+        return normalize_opponent_mix(vals)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -156,6 +173,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "payback, 'pbrs' is potential-based with the discount (default: gain)",
     )
     parser.add_argument(
+        "--opponent-mix",
+        type=_parse_opponent_mix,
+        default=DEFAULT_OPPONENT_MIX,
+        help="Opponent mix as a,b,c,d (latest,checkpoint,heuristic,rule_bot), summing to 1 "
+        "(default: 0.7,0.2,0.1,0.0)",
+    )
+    parser.add_argument(
         "--show-telemetry",
         action="store_true",
         default=False,
@@ -236,6 +260,7 @@ def main() -> int:
         sudden_death_start=None if args.sudden_death_start < 0 else args.sudden_death_start,
         double_ko_tiebreak=(args.double_ko_tiebreak == "on"),
         stat_reward=args.stat_reward,
+        opponent_mix=args.opponent_mix,
     )
 
     if args.resume is not None:

@@ -9,12 +9,13 @@ still occur.
 """
 
 from __future__ import annotations
-from typing import Any
+from typing import Any, Sequence
 import numpy as np
 import torch
 
 from bomberman_rl.engine.config import FILL_LAST_OFFSET, MAX_TICKS, BombAction
 from bomberman_rl.rl.observation import compute_danger_map
+from bomberman_rl.rl.rule_bot import MaskedRandomBot, RuleBot
 from bomberman_rl.rl.threats import placement_dooms
 from bomberman_rl.training.diagnostics import (
     BehaviorDiagnostics,
@@ -27,6 +28,78 @@ from bomberman_rl.training.network import ActorCriticNetwork
 from bomberman_rl.training.vec_env import UPGRADE_POWERUPS, BombermanMatchEnv
 
 HEURISTIC_SENTINEL: tuple[int, int] = (-1, -1)
+SCRIPTED_PLAYERS: frozenset[str] = frozenset({"heuristic", "rule_bot", "random"})
+
+
+def compute_paired_margin_se(seed_margins: Sequence[float] | np.ndarray) -> tuple[float, float]:
+    """Return ``(mean_margin, standard_error)`` computed over per-seed margins (ddof=1 when n > 1)."""
+    arr = np.asarray(seed_margins, dtype=np.float64)
+    if arr.size == 0:
+        return 0.0, 0.0
+    mean = float(arr.mean())
+    if arr.size <= 1:
+        return mean, 0.0
+    se = float(arr.std(ddof=1) / np.sqrt(arr.size))
+    return mean, se
+
+
+def _mirror_match_stats(m: MatchStats) -> MatchStats:
+    """Return a copy of ``MatchStats`` with seat 0 and seat 1 fields swapped."""
+    winner = 1 if m.winner == 0 else (0 if m.winner == 1 else None)
+    return MatchStats(
+        winner=winner,
+        draw=m.draw,
+        p0_suicide=m.p1_suicide,
+        p1_suicide=m.p0_suicide,
+        p0_killed_by_opponent=m.p1_killed_by_opponent,
+        p1_killed_by_opponent=m.p0_killed_by_opponent,
+        timeout=m.timeout,
+        ticks=m.ticks,
+        bricks_destroyed=m.bricks_destroyed,
+        p0_buffs_collected=m.p1_buffs_collected,
+        p0_debuffs_collected=m.p1_debuffs_collected,
+        p1_buffs_collected=m.p0_buffs_collected,
+        p1_debuffs_collected=m.p0_debuffs_collected,
+        debuffs_spawned=m.debuffs_spawned,
+        debuffs_avoided=max(0, m.debuffs_spawned - m.p1_debuffs_collected),
+        kicks_executed=m.kicks_executed,
+        chain_detonations=m.chain_detonations,
+        p0_bombs_placed=m.p1_bombs_placed,
+        p1_bombs_placed=m.p0_bombs_placed,
+        p0_moves=m.p1_moves,
+        p0_reversals=m.p1_reversals,
+        p1_moves=m.p0_moves,
+        p1_reversals=m.p0_reversals,
+        p0_decisions=m.p1_decisions,
+        p1_decisions=m.p0_decisions,
+        p0_pruned_decisions=m.p1_pruned_decisions,
+        p1_pruned_decisions=m.p0_pruned_decisions,
+        p0_doomed_decisions=m.p1_doomed_decisions,
+        p1_doomed_decisions=m.p0_doomed_decisions,
+        p0_died=m.p1_died,
+        p1_died=m.p0_died,
+        p0_unforced_death=m.p1_unforced_death,
+        p1_unforced_death=m.p0_unforced_death,
+        p0_unforced_divergent=m.p1_unforced_divergent,
+        p1_unforced_divergent=m.p0_unforced_divergent,
+        p0_fill_death=m.p1_fill_death,
+        p1_fill_death=m.p0_fill_death,
+        both_alive_late=m.both_alive_late,
+        double_ko=m.double_ko,
+        tiebreak=m.tiebreak,
+        buffs_spawned=m.buffs_spawned,
+        kick_spawned=m.kick_spawned,
+        p0_kick_collected=m.p1_kick_collected,
+        p1_kick_collected=m.p0_kick_collected,
+        p0_powerups_burned=m.p1_powerups_burned,
+        p1_powerups_burned=m.p0_powerups_burned,
+        double_ko_true_trade=m.double_ko_true_trade,
+        p0_costly_debuffs=m.p1_costly_debuffs,
+        p1_costly_debuffs=m.p0_costly_debuffs,
+        p0_stat_gain=m.p1_stat_gain,
+        p1_stat_gain=m.p0_stat_gain,
+        heuristic_opponent=m.heuristic_opponent,
+    )
 
 
 def _stack_obs(obs_list: list[dict[str, np.ndarray]], key: str) -> np.ndarray:
@@ -205,6 +278,8 @@ def evaluate_policy(
     double_ko_tiebreak: bool = False,
     p0_boost: tuple[str, ...] = (),
     boost_tick: int = 0,
+    swap_seats: bool = False,
+    batch_size: int | None = None,
 ) -> dict[str, float]:
     """Play ``num_matches`` full matches with masks identical to training (escape guidance 0).
 
@@ -247,22 +322,56 @@ def evaluate_policy(
         raise ValueError("num_matches must be positive")
     if greedy and greedy_move:
         raise ValueError("greedy and greedy_move are mutually exclusive")
-    if isinstance(opponent, str) and opponent not in ("self", "heuristic"):
-        raise ValueError(f"opponent must be 'self', 'heuristic' or a policy, got {opponent!r}")
+    if isinstance(opponent, str) and opponent not in ("self", "heuristic", "rule_bot", "random"):
+        raise ValueError(
+            f"opponent must be 'self', 'heuristic', 'rule_bot', 'random' or a policy, got {opponent!r}"
+        )
     p0_boost = tuple(p0_boost)
     unknown = [name for name in p0_boost if name not in UPGRADE_POWERUPS]
     if unknown:
         raise ValueError(f"unknown upgrade(s) {unknown}; expected names from {sorted(UPGRADE_POWERUPS)}")
     if boost_tick < 0:
         raise ValueError(f"boost_tick must be >= 0, got {boost_tick}")
+    if swap_seats:
+        opp_player: str | ActorCriticNetwork = policy if (isinstance(opponent, str) and opponent == "self") else opponent
+        return evaluate_swapped_matchup(
+            policy,
+            opp_player,
+            num_seeds=num_matches,
+            seed=seed,
+            max_episode_ticks=max_episode_ticks,
+            device=device,
+            greedy=greedy,
+            greedy_move=greedy_move,
+            sudden_death_start=sudden_death_start,
+            double_ko_tiebreak=double_ko_tiebreak,
+            subject_boost=p0_boost,
+            boost_tick=boost_tick,
+            batch_size=batch_size,
+        )
+
     boost_enabled = bool(p0_boost)
     boosted = [False] * num_matches
 
     heuristic_opponent = isinstance(opponent, str) and opponent == "heuristic"
+    rule_bot_opponent = isinstance(opponent, str) and opponent == "rule_bot"
+    random_opponent = isinstance(opponent, str) and opponent == "random"
     opponent_policy: ActorCriticNetwork | None = (
-        None if heuristic_opponent else (policy if isinstance(opponent, str) else opponent)
+        None
+        if (heuristic_opponent or rule_bot_opponent or random_opponent)
+        else (policy if isinstance(opponent, str) else opponent)
     )
     opponent_mix = (0.0, 0.0, 1.0) if heuristic_opponent else (1.0, 0.0, 0.0)
+    rule_bots = (
+        [RuleBot(rng=np.random.default_rng(np.random.SeedSequence([seed + i, 1]))) for i in range(num_matches)]
+        if rule_bot_opponent
+        else None
+    )
+    random_bots = (
+        [MaskedRandomBot(rng=np.random.default_rng(np.random.SeedSequence([seed + i, 1]))) for i in range(num_matches)]
+        if random_opponent
+        else None
+    )
 
     policy_dev = torch.device(device)
     was_training = (policy.training, opponent_policy.training if opponent_policy is not None else False)
@@ -343,8 +452,23 @@ def evaluate_policy(
 
                 for pos, i in enumerate(active):
                     a0 = (int(acts_0[pos, 0]), int(acts_0[pos, 1]))
-                    a1 = HEURISTIC_SENTINEL if acts_1 is None else (int(acts_1[pos, 0]), int(acts_1[pos, 1]))
                     env = envs[i]
+                    if acts_1 is not None:
+                        a1 = (int(acts_1[pos, 0]), int(acts_1[pos, 1]))
+                    elif rule_bots is not None:
+                        a1 = rule_bots[i].act(
+                            env.env.state,
+                            1,
+                            mask_1[i],
+                            danger=env._danger,
+                            action_filter=env.action_filter,
+                            decision_interval=env.decision_interval,
+                            opp_is_doomed=env._doomed[0],
+                        )
+                    elif random_bots is not None:
+                        a1 = random_bots[i].act(env.env.state, 1, mask_1[i])
+                    else:
+                        a1 = HEURISTIC_SENTINEL
 
                     # C8: P0 combat decision tracking
                     p0 = env.env.state.players[0]
@@ -394,3 +518,304 @@ def evaluate_policy(
     if boost_enabled:
         out["boost_applied_rate"] = sum(boosted) / num_matches
     return out
+
+
+def _validate_player_spec(player: str | ActorCriticNetwork) -> None:
+    if isinstance(player, str) and player not in SCRIPTED_PLAYERS:
+        raise ValueError(f"player must be one of {sorted(SCRIPTED_PLAYERS)} or an ActorCriticNetwork, got {player!r}")
+
+
+def _run_seat_leg(
+    player_0: str | ActorCriticNetwork,
+    player_1: str | ActorCriticNetwork,
+    seeds: Sequence[int],
+    *,
+    max_episode_ticks: int = MAX_TICKS,
+    device: str = "cpu",
+    greedy: bool = False,
+    greedy_move: bool = False,
+    sudden_death_start: int | None = None,
+    double_ko_tiebreak: bool = False,
+    boost_seat: int | None = None,
+    boost_upgrades: tuple[str, ...] = (),
+    boost_tick: int = 0,
+    batch_size: int = 32,
+    audit_deaths: bool = False,
+    torch_seed: int = 0,
+) -> list[MatchStats]:
+    """Run one leg of matches with ``player_0`` in seat 0 and ``player_1`` in seat 1 across ``seeds``."""
+    _validate_player_spec(player_0)
+    _validate_player_spec(player_1)
+    n = len(seeds)
+    if n == 0:
+        return []
+
+    net_0 = player_0 if isinstance(player_0, ActorCriticNetwork) else None
+    net_1 = player_1 if isinstance(player_1, ActorCriticNetwork) else None
+    dev = torch.device(device)
+    was_train_0 = net_0.training if net_0 is not None else False
+    was_train_1 = net_1.training if net_1 is not None else False
+    if net_0 is not None:
+        net_0.to(dev).eval()
+    if net_1 is not None and net_1 is not net_0:
+        net_1.to(dev).eval()
+
+    seat0_heuristic = isinstance(player_0, str) and player_0 == "heuristic"
+    seat1_heuristic = isinstance(player_1, str) and player_1 == "heuristic"
+    opponent_mix = (0.0, 0.0, 1.0, 0.0) if seat1_heuristic else (1.0, 0.0, 0.0, 0.0)
+    move_greedy = True if greedy_move else None
+    chunk = max(1, int(batch_size))
+    all_stats: list[MatchStats] = []
+
+    cuda_devices = [dev] if dev.type == "cuda" else []
+    try:
+        with torch.random.fork_rng(devices=cuda_devices), torch.no_grad():
+            torch.manual_seed(torch_seed)
+            for start in range(0, n, chunk):
+                chunk_seeds = list(seeds[start : start + chunk])
+                m = len(chunk_seeds)
+                envs = [
+                    BombermanMatchEnv(
+                        seed=s,
+                        escape_guidance_prob=0.0,
+                        max_episode_ticks=max_episode_ticks,
+                        opponent_mix=opponent_mix,
+                        audit_deaths=audit_deaths,
+                        sudden_death_start=sudden_death_start,
+                        double_ko_tiebreak=double_ko_tiebreak,
+                        seat0_heuristic=seat0_heuristic,
+                    )
+                    for s in chunk_seeds
+                ]
+                bots_0: list[Any] | None = None
+                bots_1: list[Any] | None = None
+                if player_0 == "rule_bot":
+                    bots_0 = [RuleBot(rng=np.random.default_rng(np.random.SeedSequence([s, 0]))) for s in chunk_seeds]
+                elif player_0 == "random":
+                    bots_0 = [MaskedRandomBot(rng=np.random.default_rng(np.random.SeedSequence([s, 0]))) for s in chunk_seeds]
+                if player_1 == "rule_bot":
+                    bots_1 = [RuleBot(rng=np.random.default_rng(np.random.SeedSequence([s, 1]))) for s in chunk_seeds]
+                elif player_1 == "random":
+                    bots_1 = [MaskedRandomBot(rng=np.random.default_rng(np.random.SeedSequence([s, 1]))) for s in chunk_seeds]
+
+                obs_0: list[Any] = [None] * m
+                obs_1: list[Any] = [None] * m
+                mask_0: list[Any] = [None] * m
+                mask_1: list[Any] = [None] * m
+                done_stats: list[MatchStats | None] = [None] * m
+                boosted = [False] * m
+
+                for i, (env, s) in enumerate(zip(envs, chunk_seeds)):
+                    o0, m0, o1, m1, _ = env.reset(seed=s)
+                    obs_0[i] = {k: v.copy() for k, v in o0.items()}
+                    obs_1[i] = {k: v.copy() for k, v in o1.items()}
+                    mask_0[i] = m0
+                    mask_1[i] = m1
+
+                for _ in range(max_episode_ticks + 1):
+                    active = [i for i in range(m) if done_stats[i] is None]
+                    if not active:
+                        break
+
+                    if boost_upgrades and boost_seat is not None:
+                        for i in active:
+                            env = envs[i]
+                            st = env.env.state
+                            if not boosted[i] and st.tick >= boost_tick and st.players[boost_seat].alive:
+                                boosted[i] = True
+                                o0, m0, o1, m1 = env.apply_upgrades(boost_seat, boost_upgrades)
+                                obs_0[i] = {k: v.copy() for k, v in o0.items()}
+                                obs_1[i] = {k: v.copy() for k, v in o1.items()}
+                                mask_0[i] = m0
+                                mask_1[i] = m1
+
+                    acts_0_net = (
+                        _policy_actions(net_0, obs_0, mask_0, active, greedy, move_greedy)
+                        if net_0 is not None
+                        else None
+                    )
+                    acts_1_net = (
+                        _policy_actions(net_1, obs_1, mask_1, active, greedy, move_greedy)
+                        if net_1 is not None
+                        else None
+                    )
+
+                    for pos, i in enumerate(active):
+                        env = envs[i]
+                        if acts_0_net is not None:
+                            a0 = (int(acts_0_net[pos, 0]), int(acts_0_net[pos, 1]))
+                        elif bots_0 is not None:
+                            if isinstance(bots_0[i], RuleBot):
+                                a0 = bots_0[i].act(
+                                    env.env.state,
+                                    0,
+                                    mask_0[i],
+                                    danger=env._danger,
+                                    action_filter=env.action_filter,
+                                    decision_interval=env.decision_interval,
+                                    opp_is_doomed=env._doomed[1],
+                                )
+                            else:
+                                a0 = bots_0[i].act(env.env.state, 0, mask_0[i])
+                        else:
+                            a0 = HEURISTIC_SENTINEL
+
+                        if acts_1_net is not None:
+                            a1 = (int(acts_1_net[pos, 0]), int(acts_1_net[pos, 1]))
+                        elif bots_1 is not None:
+                            if isinstance(bots_1[i], RuleBot):
+                                a1 = bots_1[i].act(
+                                    env.env.state,
+                                    1,
+                                    mask_1[i],
+                                    danger=env._danger,
+                                    action_filter=env.action_filter,
+                                    decision_interval=env.decision_interval,
+                                    opp_is_doomed=env._doomed[0],
+                                )
+                            else:
+                                a1 = bots_1[i].act(env.env.state, 1, mask_1[i])
+                        else:
+                            a1 = HEURISTIC_SENTINEL
+
+                        o0, _, term, trunc, info, m0, o1, m1 = env.step(a0, a1)
+                        if term or trunc:
+                            done_stats[i] = info["match_stats"]
+                        else:
+                            obs_0[i] = {k: v.copy() for k, v in o0.items()}
+                            obs_1[i] = {k: v.copy() for k, v in o1.items()}
+                            mask_0[i] = m0
+                            mask_1[i] = m1
+
+                all_stats.extend(s for s in done_stats if s is not None)
+    finally:
+        if net_0 is not None:
+            net_0.train(was_train_0)
+        if net_1 is not None and net_1 is not net_0:
+            net_1.train(was_train_1)
+
+    return all_stats
+
+
+def evaluate_swapped_matchup(
+    subject: str | ActorCriticNetwork,
+    opponent: str | ActorCriticNetwork,
+    num_seeds: int,
+    seed: int = 0,
+    *,
+    max_episode_ticks: int = MAX_TICKS,
+    device: str = "cpu",
+    greedy: bool = False,
+    greedy_move: bool = False,
+    sudden_death_start: int | None = None,
+    double_ko_tiebreak: bool = False,
+    subject_boost: tuple[str, ...] = (),
+    boost_tick: int = 0,
+    batch_size: int | None = None,
+) -> dict[str, float]:
+    """Play ``num_seeds`` seeds once in each seat (``2 * num_seeds`` matches) and report paired margin and SE.
+
+    ``subject`` and ``opponent`` may each be an ``ActorCriticNetwork`` or one of
+    ``"rule_bot"``, ``"random"``, ``"heuristic"``.
+    """
+    if num_seeds <= 0:
+        raise ValueError("num_seeds must be positive")
+    if greedy and greedy_move:
+        raise ValueError("greedy and greedy_move are mutually exclusive")
+    _validate_player_spec(subject)
+    _validate_player_spec(opponent)
+
+    seeds = [seed + i for i in range(num_seeds)]
+    effective_batch = 32 if batch_size is None else max(1, int(batch_size))
+
+    # Leg 0: subject in seat 0, opponent in seat 1
+    leg0 = _run_seat_leg(
+        subject,
+        opponent,
+        seeds,
+        max_episode_ticks=max_episode_ticks,
+        device=device,
+        greedy=greedy,
+        greedy_move=greedy_move,
+        sudden_death_start=sudden_death_start,
+        double_ko_tiebreak=double_ko_tiebreak,
+        boost_seat=0 if subject_boost else None,
+        boost_upgrades=subject_boost,
+        boost_tick=boost_tick,
+        batch_size=effective_batch,
+        torch_seed=seed,
+    )
+    # Leg 1: opponent in seat 0, subject in seat 1 (same seeds)
+    leg1 = _run_seat_leg(
+        opponent,
+        subject,
+        seeds,
+        max_episode_ticks=max_episode_ticks,
+        device=device,
+        greedy=greedy,
+        greedy_move=greedy_move,
+        sudden_death_start=sudden_death_start,
+        double_ko_tiebreak=double_ko_tiebreak,
+        boost_seat=1 if subject_boost else None,
+        boost_upgrades=subject_boost,
+        boost_tick=boost_tick,
+        batch_size=effective_batch,
+        torch_seed=seed + 1,
+    )
+
+    seed_margins: list[float] = []
+    combined_stats: list[MatchStats] = []
+    for s0, s1 in zip(leg0, leg1):
+        r0 = 1.0 if s0.winner == 0 else (-1.0 if s0.winner == 1 else 0.0)
+        r1 = 1.0 if s1.winner == 1 else (-1.0 if s1.winner == 0 else 0.0)
+        seed_margins.append(0.5 * (r0 + r1))
+        combined_stats.append(s0)
+        combined_stats.append(_mirror_match_stats(s1))
+
+    margin, margin_se = compute_paired_margin_se(seed_margins)
+    total = float(len(combined_stats))
+    wins = sum(1 for m in combined_stats if m.winner == 0)
+    losses = sum(1 for m in combined_stats if m.winner == 1)
+    draws = sum(1 for m in combined_stats if m.winner is None)
+
+    before_sd = (
+        sum(1 for m in combined_stats if m.ticks < sudden_death_start) / total
+        if sudden_death_start is not None
+        else 0.0
+    )
+
+    subj_buffs = sum(m.p0_buffs_collected for m in combined_stats) / total
+    subj_debuffs = sum(m.p0_debuffs_collected for m in combined_stats) / total
+    opp_buffs = sum(m.p1_buffs_collected for m in combined_stats) / total
+    opp_debuffs = sum(m.p1_debuffs_collected for m in combined_stats) / total
+    subj_bombs = sum(m.p0_bombs_placed for m in combined_stats) / total
+    opp_bombs = sum(m.p1_bombs_placed for m in combined_stats) / total
+
+    summary = summarize_evaluation_metrics(
+        combined_stats,
+        heuristic_opponent=(subject == "heuristic" or opponent == "heuristic"),
+        sudden_death_enabled=sudden_death_start is not None,
+    )
+    summary.update(
+        {
+            "p0_win": wins / total,
+            "p0_loss": losses / total,
+            "draw": draws / total,
+            "win": wins / total,
+            "loss": losses / total,
+            "margin": margin,
+            "margin_se": margin_se,
+            "seeds": float(num_seeds),
+            "total_matches": total,
+            "before_sudden_death": before_sd,
+            "subject_items_per_match": subj_buffs + subj_debuffs,
+            "opponent_items_per_match": opp_buffs + opp_debuffs,
+            "subject_buffs_per_match": subj_buffs,
+            "subject_debuffs_per_match": subj_debuffs,
+            "opponent_buffs_per_match": opp_buffs,
+            "opponent_debuffs_per_match": opp_debuffs,
+            "subject_bombs_per_match": subj_bombs,
+            "opponent_bombs_per_match": opp_bombs,
+        }
+    )
+    return summary
