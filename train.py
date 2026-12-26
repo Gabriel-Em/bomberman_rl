@@ -89,6 +89,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Adam learning rate (default: 3e-4)",
     )
     parser.add_argument(
+        "--lr-final",
+        type=float,
+        default=None,
+        help="Let the learning rate of actor and critic fall linearly from --lr at generation 0 to this value at the "
+        "last generation of --total-generations (default: constant --lr)",
+    )
+    parser.add_argument(
         "--num-epochs",
         type=int,
         default=4,
@@ -430,6 +437,7 @@ def main() -> int:
         ladder_seed=args.ladder_seed,
         escape_guidance=(args.escape_guidance == "on"),
         fixed_opponents=args.fixed_opponents,
+        final_learning_rate=args.lr_final,
     )
 
     if args.init_from is not None:

@@ -788,3 +788,62 @@ def test_fixed_opponents_refuse_missing_and_unusable_files(tmp_path: Path) -> No
     torch.save(CriticNetwork().state_dict(), critic_file)
     with pytest.raises(RuntimeError, match="state_dict"):
         PPOTrainer(num_envs=1, fixed_opponents=[str(critic_file)], **dirs)
+
+
+def test_learning_rate_falls_linearly_to_the_final_value(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """--lr 1e-3 --lr-final 1e-4 over 4 generations: 1e-3, 7e-4, 4e-4, 1e-4, in both optimizers, also after a resume."""
+    import train
+    from bomberman_rl.training.ppo_trainer import PPOTrainer
+
+    used: dict[int, tuple[float, float]] = {}
+
+    class Capturing(PPOTrainer):
+        def train_generation(self, generation: int) -> dict[str, Any]:
+            result = super().train_generation(generation)
+            used[generation] = (self.optimizer.param_groups[0]["lr"], self.critic_optimizer.param_groups[0]["lr"])
+            return result
+
+    monkeypatch.setattr(train, "PPOTrainer", Capturing)
+    base = [
+        "train.py", "--sync", "--device", "cpu", "--num-envs", "1", "--rollout-steps", "4", "--num-epochs", "1",
+        "--minibatch-size", "8", "--seed", "11", "--lr", "1e-3",
+        "--checkpoint-dir", str(tmp_path / "ck"), "--replays-dir", str(tmp_path / "rp"),
+    ]
+    want = {0: 1e-3, 1: 7e-4, 2: 4e-4, 3: 1e-4}
+
+    monkeypatch.setattr(sys, "argv", [*base, "--total-generations", "4", "--lr-final", "1e-4"])
+    assert train.main() == 0
+    assert {g: pair[0] for g, pair in used.items()} == pytest.approx(want)
+    assert all(actor == critic for actor, critic in used.values())
+    records = [json.loads(line) for line in (tmp_path / "ck" / "metrics.jsonl").read_text().splitlines()]
+    assert [r["learning_rate"] for r in records] == pytest.approx(list(want.values()))
+
+    for name in ("checkpoint_gen_0003.pt", "critic_gen_0003.pt"):
+        (tmp_path / "ck" / name).unlink()
+    used.clear()
+    monkeypatch.setattr(sys, "argv", [*base, "--total-generations", "4", "--lr-final", "1e-4", "--resume",
+                                      str(tmp_path / "ck" / "checkpoint_gen_0002.pt")])
+    assert train.main() == 0
+    assert used == {3: pytest.approx((1e-4, 1e-4))}
+
+
+def test_learning_rate_is_constant_without_a_final_value(tmp_path: Path) -> None:
+    from bomberman_rl.training.ppo_trainer import PPOTrainer
+
+    trainer = PPOTrainer(num_envs=1, rollout_steps=4, total_generations=2, learning_rate=2e-4, num_epochs=1, minibatch_size=8,
+                         checkpoint_dir=str(tmp_path / "ck"), replays_dir=str(tmp_path / "rp"))
+    try:
+        history = trainer.train()
+    finally:
+        trainer.close()
+    assert trainer.optimizer.param_groups[0]["lr"] == trainer.critic_optimizer.param_groups[0]["lr"] == 2e-4
+    assert all("learning_rate" not in record for record in history)
+
+
+@pytest.mark.parametrize("bad", [0.0, -1e-5, float("nan"), float("inf"), 5e-4])
+def test_final_learning_rate_must_be_positive_and_not_above_the_start(bad: float, tmp_path: Path) -> None:
+    from bomberman_rl.training.ppo_trainer import PPOTrainer
+
+    with pytest.raises(ValueError, match="final_learning_rate"):
+        PPOTrainer(num_envs=1, learning_rate=3e-4, final_learning_rate=bad,
+                   checkpoint_dir=str(tmp_path / "ck"), replays_dir=str(tmp_path / "rp"))

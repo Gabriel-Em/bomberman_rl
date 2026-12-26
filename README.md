@@ -145,6 +145,7 @@ python train.py --sync --num-envs 4
 | `--num-envs` | `int` | `8` | Number of parallel game environments on CPU workers. |
 | `--rollout-steps` | `int` | `128` | Decision steps collected per environment per generation (each decision spans up to 8 physics ticks). |
 | `--lr` | `float` | `3e-4` | Learning rate for Adam optimizer. |
+| `--lr-final` | `float` | `None` | Let the learning rate of actor and critic fall linearly from `--lr` at generation 0 to this value at the last generation of `--total-generations`. Constant without it. |
 | `--num-epochs` | `int` | `4` | PPO optimization epochs per generation. |
 | `--minibatch-size` | `int` | `64` | Minibatch size for gradient descent steps. |
 | `--gae-lambda` | `float` | `0.95` | Lambda of the generalized advantage estimator; lower values trade variance for bias. |
