@@ -341,6 +341,7 @@ class PPOTrainer:
         ladder_batch_size: int = 32,
         escape_guidance: bool = True,
         fixed_opponents: Sequence[str] = (),
+        final_learning_rate: float | None = None,
     ) -> None:
         if num_workers is not None and num_workers < 1:
             raise ValueError(f"num_workers must be >= 1, got {num_workers!r}")
@@ -374,6 +375,11 @@ class PPOTrainer:
             raise ValueError("critic_calibration_generations must be non-negative")
         self.calibration = BitCalibration()
         self.learning_rate = learning_rate
+        if final_learning_rate is not None and not 0.0 < final_learning_rate <= learning_rate:
+            raise ValueError(
+                f"final_learning_rate must be above 0 and at most the learning rate {learning_rate}, got {final_learning_rate}"
+            )
+        self.final_learning_rate = final_learning_rate
         self.gamma = gamma
         self.decision_interval = decision_interval
         # Discount per decision step: one decision spans decision_interval ticks of per-tick gamma
@@ -888,11 +894,21 @@ class PPOTrainer:
         self.critic.train()
         return save_path
 
+    def _learning_rate_at(self, generation: int, final: float) -> float:
+        """Linear from ``learning_rate`` at generation 0 to ``final`` at the last generation of the run."""
+        progress = min(1.0, generation / max(1, self.total_generations - 1))
+        return self.learning_rate + progress * (final - self.learning_rate)
+
     def train_generation(self, generation: int) -> dict[str, Any]:
         """Execute rollouts for 1 generation and perform PPO updates."""
         self.policy.train()
         self.critic.train()
         self.diagnostics.reset()
+
+        if self.final_learning_rate is not None:
+            scheduled_lr = self._learning_rate_at(generation, self.final_learning_rate)
+            for group in (*self.optimizer.param_groups, *self.critic_optimizer.param_groups):
+                group["lr"] = scheduled_lr
 
         if generation == self.start_generation and not self._critic_loaded_from_checkpoint:
             # Sync critic_head if caller or test fixture explicitly altered policy.critic_head after init
@@ -1450,6 +1466,8 @@ class PPOTrainer:
                     json_record[k] = v
             json_record["generation"] = gen
             json_record["seconds"] = elapsed
+            if self.final_learning_rate is not None:
+                json_record["learning_rate"] = self.optimizer.param_groups[0]["lr"]
             metrics_path = os.path.join(self.checkpoint_dir, "metrics.jsonl")
             with open(metrics_path, "a", encoding="utf-8") as f:
                 f.write(json.dumps(json_record) + "\n")
