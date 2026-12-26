@@ -340,6 +340,7 @@ class PPOTrainer:
         ladder_seed: int = 0,
         ladder_batch_size: int = 32,
         escape_guidance: bool = True,
+        fixed_opponents: Sequence[str] = (),
     ) -> None:
         if num_workers is not None and num_workers < 1:
             raise ValueError(f"num_workers must be >= 1, got {num_workers!r}")
@@ -426,6 +427,13 @@ class PPOTrainer:
         # Checkpoint cache for historical opponent pool
         self._checkpoint_cache: dict[str, ActorCriticNetwork] = {}
         self._heuristic_opponent = HeuristicOpponent(seed=seed)
+        # When given, these files replace the run's own past checkpoints as opponents. Loaded here so that a bad
+        # file stops the run before the first generation.
+        self.fixed_opponents: list[str] = list(fixed_opponents)
+        for path in self.fixed_opponents:
+            if not os.path.isfile(path):
+                raise FileNotFoundError(f"Fixed opponent checkpoint does not exist: {path}")
+            self.get_opponent_policy(path)
 
         # Persistent environment state across generations
         self._last_obs_0: dict[str, np.ndarray] | None = None
@@ -913,8 +921,8 @@ class PPOTrainer:
         self.vec_env.set_escape_guidance(escape_guidance_prob)
         self.vec_env.set_generation(generation)
 
-        # Candidate pool of past checkpoints (up to 20 most recent prior to this generation)
-        past_checkpoints = self.get_past_checkpoints(max_generation=generation - 1)[-20:]
+        # Candidate pool of checkpoints: the fixed opponents, or up to 20 most recent prior to this generation
+        past_checkpoints = self.fixed_opponents or self.get_past_checkpoints(max_generation=generation - 1)[-20:]
         self.vec_env.set_opponent_pool(past_checkpoints)
 
         # Initialize or continue persistent environments across generation boundaries

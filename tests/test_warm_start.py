@@ -725,3 +725,66 @@ def test_escape_guidance_can_be_switched_off(
     rows = [json.loads(line) for line in (tmp_path / "ck" / "metrics.jsonl").read_text(encoding="utf-8").splitlines()]
     assert [r["escape_guidance_prob"] for r in rows] == pytest.approx(expected)
     assert env_probs == pytest.approx([expected[0], *expected])
+
+
+def _fixed_opponent_argv(tmp_path: Path, label: str, extra_args: list[str]) -> list[str]:
+    return [
+        "train.py", "--sync", "--device", "cpu", "--num-envs", "2", "--rollout-steps", "4",
+        "--total-generations", "3", "--num-epochs", "1", "--minibatch-size", "8", "--seed", "11",
+        "--opponent-mix", "0.0,1.0,0.0,0.0",
+        "--checkpoint-dir", str(tmp_path / label / "ck"), "--replays-dir", str(tmp_path / label / "rp"),
+    ] + extra_args
+
+
+def test_fixed_opponents_take_the_whole_checkpoint_share_in_every_generation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With --fixed-opponents the checkpoint share plays only the given files, from generation 0 on."""
+    import train
+    from bomberman_rl.training.ppo_trainer import PPOTrainer
+
+    fixed = []
+    for i in range(2):
+        path = tmp_path / f"fixed_{i}.pt"
+        torch.manual_seed(500 + i)
+        torch.save(ActorCriticNetwork().state_dict(), path)
+        fixed.append(str(path))
+
+    pools: list[list[str]] = []
+    opponents: set[tuple[str, str | None]] = set()
+
+    class Capturing(PPOTrainer):
+        def train_generation(self, generation: int) -> dict[str, Any]:
+            result = super().train_generation(generation)
+            for env in self.vec_env.envs:
+                pools.append(env.past_checkpoint_paths)
+                opponents.add((env.opponent_type, env.opponent_checkpoint_path))
+            return result
+
+    monkeypatch.setattr(train, "PPOTrainer", Capturing)
+
+    monkeypatch.setattr(sys, "argv", _fixed_opponent_argv(tmp_path, "fixed", ["--fixed-opponents", *fixed]))
+    assert train.main() == 0
+    assert pools == [fixed] * 6
+    assert opponents and all(kind == "checkpoint" and path in fixed for kind, path in opponents)
+
+    # Without the option the pool is empty at generation 0 and then holds the run's own checkpoints
+    pools.clear()
+    monkeypatch.setattr(sys, "argv", _fixed_opponent_argv(tmp_path, "own", []))
+    assert train.main() == 0
+    own = [str(tmp_path / "own" / "ck" / f"checkpoint_gen_{g:04d}.pt") for g in range(2)]
+    assert pools == [[], [], own[:1], own[:1], own, own]
+
+
+def test_fixed_opponents_refuse_missing_and_unusable_files(tmp_path: Path) -> None:
+    """A missing file or one that is not a policy network stops the run when the trainer is built."""
+    from bomberman_rl.training.ppo_trainer import PPOTrainer
+
+    dirs = {"checkpoint_dir": str(tmp_path / "ck"), "replays_dir": str(tmp_path / "rp")}
+    with pytest.raises(FileNotFoundError, match="missing.pt"):
+        PPOTrainer(num_envs=1, fixed_opponents=[str(tmp_path / "missing.pt")], **dirs)
+
+    critic_file = tmp_path / "critic.pt"
+    torch.save(CriticNetwork().state_dict(), critic_file)
+    with pytest.raises(RuntimeError, match="state_dict"):
+        PPOTrainer(num_envs=1, fixed_opponents=[str(critic_file)], **dirs)
