@@ -244,6 +244,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "(default: 0.7,0.2,0.1,0.0)",
     )
     parser.add_argument(
+        "--fixed-opponents",
+        nargs="+",
+        default=[],
+        help="Policy checkpoint files that play the whole checkpoint share of --opponent-mix, drawn uniformly, "
+        "in place of the run's own 20 most recent checkpoints",
+    )
+    parser.add_argument(
         "--show-telemetry",
         action="store_true",
         default=False,
@@ -422,6 +429,7 @@ def main() -> int:
         ladder_seeds=args.ladder_seeds,
         ladder_seed=args.ladder_seed,
         escape_guidance=(args.escape_guidance == "on"),
+        fixed_opponents=args.fixed_opponents,
     )
 
     if args.init_from is not None:
